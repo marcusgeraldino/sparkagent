@@ -1,15 +1,60 @@
-name: Release
+name: CI e Release
 
-# Push de uma tag `vX.Y.Z` gera o instalador NSIS e cria uma Release EM RASCUNHO (publicar é manual).
+# - push/PR em main: verificação (fmt, clippy, testes, build da interface).
+# - push de tag vX.Y.Z: a mesma verificação e, se passar, o instalador NSIS numa Release EM RASCUNHO.
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+  pull_request:
+    branches: [main]
 
 permissions:
   contents: read
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
-  windows-installer:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      # Rust stable (com rustfmt e clippy) já vem no runner windows-latest.
+      # O sherpa-onnx (spark-voice) baixa libs estáticas pré-compiladas no build; não precisa de LLVM/clang.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - run: npm ci
+
+      # O build.rs do Tauri exige o sidecar (externalBin) presente, até para clippy/test.
+      - name: Sidecar spark-mcp
+        run: npm run build:sidecar
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # Os testes #[ignore] (precisam de modelos de voz / claude) seguem ignorados.
+      - name: cargo test
+        run: cargo test --workspace
+
+      - name: Frontend
+        run: npm run build
+
+  release:
+    # Só em tags vX.Y.Z, e só se o job de verificação passou.
+    needs: check
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     timeout-minutes: 90
     permissions:

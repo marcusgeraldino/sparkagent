@@ -112,8 +112,8 @@ Valores padrão no código, sobrescritos opcionalmente por `%APPDATA%\com.spark.
   `package.json` de `@anthropic-ai/claude-code` (`.exe` nativo ou `node` + JS). Último recurso: `npm root -g`.
 - **NSIS:** instalação por usuário (`currentUser`), pt-BR e inglês, atalho no menu Iniciar. O desinstalador remove só o
   que o instalador pôs; `%APPDATA%\com.spark.assistant` (config e modelos) é mantido.
-- **CI/Release:** `.github/workflows/ci.yml` e `release.yml` (tag `v*` → Release em rascunho). Assinatura SignPath ainda
-  não ativa (passos documentados no `release.yml`).
+- **CI/Release:** `.github/workflows/build.yml`: verificação em push/PR; em tag `v*`, se passar, Release em rascunho. Assinatura SignPath ainda
+  não ativa (passos documentados no `build.yml`).
 
 ## Pendências conhecidas
 
