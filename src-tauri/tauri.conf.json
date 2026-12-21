@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build:sidecar && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -33,13 +33,35 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": [
+      "nsis"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "publisher": "Spark contributors",
+    "copyright": "Copyright © 2026 Spark contributors. GPL-3.0-or-later.",
+    "shortDescription": "Spark — assistente de IA para desktop",
+    "longDescription": "Spark é um assistente de IA para desktop, controlado por voz, que usa o Claude Code instalado na sua máquina.",
+    "licenseFile": "../LICENSE",
+    "category": "Utility",
+    "externalBin": [
+      "binaries/spark-mcp"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "PortugueseBR",
+          "English"
+        ],
+        "displayLanguageSelector": true,
+        "installerIcon": "icons/icon.ico"
+      }
+    }
   }
 }

@@ -3879,7 +3879,6 @@ dependencies = [
  "tauri-plugin-single-instance",
  "thiserror 2.0.21",
  "tokio",
- "which",
  "windows 0.62.2",
 ]
 
@@ -5062,15 +5061,6 @@ dependencies = [
  "thiserror 2.0.21",
  "windows 0.62.2",
  "windows-core 0.62.2",
-]
-
-[[package]]
-name = "which"
-version = "8.0.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02dcfab1bfc27ac683a5d3575510a6790986484b7ff56ccfc0aece0ec490f7db"
-dependencies = [
- "libc",
 ]
 
 [[package]]

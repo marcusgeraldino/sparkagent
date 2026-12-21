@@ -99,13 +99,26 @@ Valores padrão no código, sobrescritos opcionalmente por `%APPDATA%\com.spark.
   "turn_timeout_secs": 120, "confirmar_acoes": "auto" }
 ```
 
-## Pendências conhecidas (da revisão da Fase 0)
+## Distribuição (instalador, sidecar, Claude via npm)
 
-- **Instalador (NSIS):** o bundle ainda não inclui o `spark-mcp.exe`. Antes de distribuir, empacotar como `externalBin`
-  (sidecar com sufixo de target triple) e fazer o motor procurá-lo também no diretório de recursos, mostrando erro se não achar.
-- **Claude via shim `.ps1`:** se `claude_path` apontar para um `.ps1` (instalação via npm), o `CreateProcess` não o executa.
-  Resolver para o executável nativo ou para `node` + entrypoint. O `claude.exe` nativo (instalador oficial) funciona.
+- **Sidecar `spark-mcp`:** declarado em `bundle.externalBin` (`binaries/spark-mcp`). `npm run build:sidecar`
+  (`scripts/build-sidecar.mjs`) compila `spark-mcp` em release e copia para `src-tauri/binaries/spark-mcp-<triple>.exe`
+  (gitignored); o `beforeBuildCommand` do Tauri e a CI o chamam. O `build.rs` do Tauri exige o arquivo mesmo para
+  `cargo check/clippy/test`, então rode `npm run build:sidecar` uma vez depois de clonar. O instalador coloca o sidecar
+  como `spark-mcp.exe` **ao lado do `spark.exe`**, que é onde `find_mcp_exe` procura. Se não achar, o motor segue sem
+  ferramentas MCP e `EngineStatus.warning` leva o aviso à interface (indicador "sem ferramentas").
+- **Claude via npm:** `engine/claude_path.rs` resolve `claude_path` para um `Launcher` (programa + argumentos iniciais):
+  `claude.exe` nativo (PATH, `%APPDATA%\npm`, `~\.local\bin`) ou, para os shims `.cmd/.ps1` do npm, o `bin` do
+  `package.json` de `@anthropic-ai/claude-code` (`.exe` nativo ou `node` + JS). Último recurso: `npm root -g`.
+- **NSIS:** instalação por usuário (`currentUser`), pt-BR e inglês, atalho no menu Iniciar. O desinstalador remove só o
+  que o instalador pôs; `%APPDATA%\com.spark.assistant` (config e modelos) é mantido.
+- **CI/Release:** `.github/workflows/ci.yml` e `release.yml` (tag `v*` → Release em rascunho). Assinatura SignPath ainda
+  não ativa (passos documentados no `release.yml`).
+
+## Pendências conhecidas
+
 - **Volume real** ainda não validado numa máquina com saída de áudio ativa.
+- **Assinatura de código** (SignPath Foundation) pendente de aprovação.
 
 ## Fase 1: voz (contrato interface ⇄ núcleo)
 

@@ -5,7 +5,7 @@ import { initNodal } from "./nodal-renderer.js";
 
 // Contrato com o núcleo: ver docs/ARCHITECTURE.md.
 type EngineState = "starting" | "ready" | "busy" | "error" | "unavailable";
-type EngineStatus = { state: EngineState; model: string; detail: string | null };
+type EngineStatus = { state: EngineState; model: string; detail: string | null; warning?: string | null };
 
 type VoiceState = "loading" | "idle" | "listening" | "transcribing" | "speaking" | "off" | "error";
 type VoiceStatus = { state: VoiceState; detail: string | null };
@@ -208,6 +208,7 @@ function indicator(): Indicator {
   }
   if (v.state === "speaking") return ind("speaking", "falando");
   if (e?.state === "busy") return ind("thinking", "pensando");
+  if (e?.state === "ready" && e.warning) return ind("unavailable", "sem ferramentas", e.warning);
   if (e?.state === "ready") return ind("ready", "pronto");
   return ind("starting", "iniciando");
 }

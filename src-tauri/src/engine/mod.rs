@@ -1,6 +1,7 @@
 //! Motor de IA do Spark: mantém processos `claude` aquecidos (principal + reserva),
 //! executa um turno por vez e emite os eventos `spark://*` do contrato.
 
+mod claude_path;
 mod clock;
 mod config;
 mod job;
@@ -22,8 +23,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use turn::{TurnSignals, TurnSlot};
 
 const MSG_BUSY: &str = "Spark ainda está respondendo";
-const MSG_NOT_FOUND: &str =
-    "Claude CLI não encontrado — instale o Claude Code e rode `claude` uma vez para logar";
+const MSG_MCP_MISSING: &str = "Ferramentas do Spark (abrir apps, volume…) indisponíveis: spark-mcp.exe não foi encontrado ao lado do Spark. Reinstale o Spark.";
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
 /// Intervalo máximo entre revisões do prazo do turno (que se estende enquanto há confirmação pendente).
 const DEADLINE_TICK: Duration = Duration::from_secs(1);
@@ -45,6 +45,8 @@ pub struct EngineStatus {
     pub state: EngineState,
     pub model: String,
     pub detail: Option<String>,
+    /// Aviso que não impede o uso (ex.: `spark-mcp.exe` ausente: sem ferramentas). Persiste entre estados.
+    pub warning: Option<String>,
 }
 
 struct Core {
@@ -112,17 +114,26 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     };
     remove_stale_mcp_configs();
     let spec = build_spec(&cfg);
-    let status = match &spec {
-        Some(_) => EngineStatus {
-            state: EngineState::Starting,
-            model: cfg.model.clone(),
-            detail: None,
-        },
-        None => EngineStatus {
-            state: EngineState::Unavailable,
-            model: cfg.model.clone(),
-            detail: Some(MSG_NOT_FOUND.into()),
-        },
+    let warning = mcp_exe.is_none().then(|| MSG_MCP_MISSING.to_string());
+    let (status, spec) = match spec {
+        Ok(spec) => (
+            EngineStatus {
+                state: EngineState::Starting,
+                model: cfg.model.clone(),
+                detail: None,
+                warning: warning.clone(),
+            },
+            Some(spec),
+        ),
+        Err(e) => (
+            EngineStatus {
+                state: EngineState::Unavailable,
+                model: cfg.model.clone(),
+                detail: Some(e),
+                warning: warning.clone(),
+            },
+            None,
+        ),
     };
     let inner = Arc::new(Inner {
         app: app.clone(),
@@ -221,12 +232,15 @@ pub fn shutdown(app: &AppHandle) {
 
 // ───────────────────────── implementação ─────────────────────────
 
-fn build_spec(cfg: &Config) -> Option<SpawnSpec> {
-    let Some(claude) = process::resolve_claude(&cfg.claude_path) else {
-        log::warn!("claude '{}' não encontrado no PATH", cfg.claude_path);
-        return None;
+fn build_spec(cfg: &Config) -> Result<SpawnSpec, String> {
+    let claude = match process::resolve_claude(&cfg.claude_path) {
+        Ok(l) => l,
+        Err(e) => {
+            log::warn!("claude '{}': {e}", cfg.claude_path);
+            return Err(e);
+        }
     };
-    Some(SpawnSpec {
+    Ok(SpawnSpec {
         claude,
         model: cfg.model.clone(),
         system_prompt: cfg.system_prompt.clone(),
@@ -310,6 +324,7 @@ impl Inner {
             state,
             model: self.cfg.model.clone(),
             detail,
+            warning: c.status.warning.clone(),
         };
         if c.status != new {
             c.status = new.clone();
@@ -468,9 +483,13 @@ impl Inner {
                 return;
             }
             if c.spec.is_none() {
-                c.spec = build_spec(&self.cfg);
-                if c.spec.is_none() {
-                    return; // continua "unavailable"
+                match build_spec(&self.cfg) {
+                    Ok(spec) => c.spec = Some(spec),
+                    Err(e) => {
+                        // continua "unavailable", com o motivo atual
+                        self.set_status(&mut c, EngineState::Unavailable, Some(e));
+                        return;
+                    }
                 }
                 self.set_status(&mut c, EngineState::Starting, None);
             }

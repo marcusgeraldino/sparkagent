@@ -1,0 +1,56 @@
+# Política de privacidade
+
+**English summary.** Spark does not collect, store remotely or send any telemetry, analytics or crash reports, and it has
+no accounts or servers of its own. Data leaves your computer only because of something you do: (1) your questions
+(typed text, or the local transcription of what you said) are sent to Anthropic through your own Claude Code CLI, under
+Anthropic's terms and privacy policy; (2) web searches/page fetches that Claude performs to answer you; (3) the one-time
+download of the voice models from GitHub. Microphone audio is processed locally (wake word, speech recognition and
+speech synthesis are offline) and is never recorded to disk or sent anywhere.
+
+---
+
+Última atualização: 21/12/2026. Aplica-se ao Spark (https://github.com/marcusgeraldino/sparkagent).
+
+## O que o Spark NÃO faz
+
+- Não coleta telemetria, estatísticas de uso, relatórios de falha ou identificadores.
+- Não tem conta, servidor ou backend próprio. Não vende nem compartilha dados.
+- Não grava nem envia o áudio do microfone.
+
+## O que sai do seu computador, e por quê
+
+Os dados só saem por uma ação sua, e sempre por um destes caminhos:
+
+1. **Suas perguntas, para a Anthropic.** O texto digitado, ou a transcrição do que você falou, é enviado ao **Claude
+   Code CLI que você instalou e logou com a sua conta**, e este o envia à Anthropic. O Spark não vê nem guarda suas
+   credenciais. O tratamento desses dados segue os termos e a
+   [política de privacidade da Anthropic](https://www.anthropic.com/legal/privacy) e o seu plano.
+2. **Pesquisas na web feitas pelo Claude.** Para responder, o Claude pode pesquisar e ler páginas (ferramentas
+   `WebSearch`/`WebFetch`). Isso envia termos de busca e requisições a sites de terceiros, a partir do Claude.
+3. **Download dos modelos de voz, na primeira execução.** O Spark baixa arquivos públicos do GitHub, de
+   `https://github.com/k2-fsa/sherpa-onnx/releases/download/...` (palavra de ativação, detecção de voz, transcrição e
+   voz sintética). O GitHub vê o seu endereço IP, como em qualquer download. Nada é enviado além da requisição. Os
+   arquivos têm tamanho e formato verificados antes de serem usados. Não usamos o Hugging Face.
+
+Nenhum outro acesso à rede é feito pelo Spark.
+
+## Áudio do microfone
+
+A palavra de ativação ("Spark"), a transcrição e a voz sintética rodam **localmente**, com modelos offline. O áudio fica
+só na memória, enquanto é processado, e é descartado em seguida: não é gravado em disco nem enviado. Só o **texto** da
+transcrição segue para o Claude (caminho 1).
+
+## Dados locais
+
+Em `%APPDATA%\com.spark.assistant` (`C:\Users\<você>\AppData\Roaming\com.spark.assistant`):
+
+- `config.json`: suas preferências (opcional);
+- `models\`: os modelos de voz baixados.
+
+O Spark não guarda o histórico das conversas (o Claude é iniciado sem persistência de sessão). Arquivos temporários da
+integração com o Claude (configuração do `spark-mcp`, com um token aleatório de uso único) ficam na pasta temporária do
+usuário e são apagados ao encerrar. A desinstalação não remove a pasta de dados; apague-a manualmente se quiser.
+
+## Contato
+
+Dúvidas e pedidos: abra uma issue em https://github.com/marcusgeraldino/sparkagent/issues.

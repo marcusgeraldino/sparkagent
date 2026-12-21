@@ -1,6 +1,9 @@
 //! Processo `claude` persistente: spawn, leitura de stdout/stderr e envio de mensagens.
 //! Não depende do Tauri (usado também pelo teste real `#[ignore]`).
 
+use super::claude_path::Launcher;
+#[allow(unused_imports)]
+pub use super::claude_path::resolve_claude;
 use super::job;
 use super::parser::{Parsed, parse_line};
 use serde_json::json;
@@ -20,7 +23,7 @@ const STDERR_TAIL: usize = 20;
 
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
-    pub claude: PathBuf,
+    pub claude: Launcher,
     pub model: String,
     pub system_prompt: String,
     pub mcp_config: Option<PathBuf>,
@@ -52,11 +55,6 @@ pub struct Worker {
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     /// Job Object do worker (Windows): matar o job mata a árvore inteira dele.
     job: Option<job::Job>,
-}
-
-/// Resolve o executável no PATH (ou caminho explícito).
-pub fn resolve_claude(path: &str) -> Option<PathBuf> {
-    which::which(path).ok()
 }
 
 /// Ferramentas embutidas do Claude Code liberadas: só pesquisa e leitura de páginas (sem Bash, sem arquivos).
@@ -99,8 +97,9 @@ pub fn spawn(spec: &SpawnSpec, id: u64) -> Result<Worker, String> {
     if job::is_shutdown() {
         return Err("o Spark está encerrando".into());
     }
-    let mut cmd = Command::new(&spec.claude);
-    cmd.args(build_args(spec))
+    let mut cmd = Command::new(&spec.claude.program);
+    cmd.args(&spec.claude.prefix_args)
+        .args(build_args(spec))
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
