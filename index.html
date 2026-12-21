@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Spark</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+
+  <body>
+    <main class="card" id="card">
+      <div class="prompt">
+        <span class="spark-mark" aria-hidden="true"></span>
+        <input
+          id="prompt"
+          type="text"
+          placeholder="Pergunte ao Spark…"
+          aria-label="Pergunte ao Spark"
+          autocomplete="off"
+          spellcheck="false"
+          autofocus
+        />
+        <button
+          type="button"
+          class="mic"
+          id="mic"
+          aria-label="Falar com o Spark"
+          title="Falar com o Spark"
+          disabled
+        >
+          <svg class="mic-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2Z"
+            />
+          </svg>
+          <span class="meter" id="meter" aria-hidden="true" hidden
+            ><i></i><i></i><i></i><i></i><i></i
+          ></span>
+        </button>
+      </div>
+
+      <section class="answer" id="answer" tabindex="0" aria-label="Resposta">
+        <p class="empty" id="empty">Digite uma pergunta e pressione Enter.</p>
+        <div id="turn" hidden>
+          <div class="question" id="question"></div>
+          <div class="response" id="response"></div>
+          <div class="error-box" id="error" hidden></div>
+        </div>
+      </section>
+
+      <div class="status kind-starting" id="status" aria-live="polite">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="status-text" id="status-text">iniciando</span>
+        <span class="dots" id="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+        <svg id="speaker" class="speaker" viewBox="0 0 24 24" aria-hidden="true" hidden>
+          <path
+            fill="currentColor"
+            d="M3 10v4h4l5 4V6L7 10H3Zm13.5 2a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4Z"
+          />
+        </svg>
+        <button type="button" class="stop" id="voice-stop" hidden>parar</button>
+      </div>
+
+      <div class="download" id="download" hidden>
+        <span class="download-text" id="download-text"></span>
+        <span class="download-bar" id="download-bar"><i id="download-fill"></i></span>
+      </div>
+
+      <footer class="footer">
+        <span class="hints">Enter enviar · Esc fechar · Ctrl+L nova conversa · segure Ctrl+Espaço para falar</span>
+        <span class="model" id="model"></span>
+      </footer>
+    </main>
+  </body>
+</html>

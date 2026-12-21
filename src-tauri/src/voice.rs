@@ -1,0 +1,757 @@
+//! Integração da voz (`spark-voice`) com o motor e a interface.
+//! Contrato: `docs/ARCHITECTURE.md`, seção "Fase 1: voz".
+//!
+//! Fluxo: "Spark" / segurar Ctrl+Espaço / botão → transcrição local → `engine::ask_text` →
+//! os deltas desse turno são falados frase a frase.
+
+use serde::{Deserialize, Serialize};
+use spark_voice::{Voice, VoiceConfig, VoiceEvent};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Listener, Manager, State};
+
+const MODEL_IDS: &[&str] = &["kws-en", "vad", "asr-pt", "tts-pt"];
+/// Ferramenta MCP que o modelo chama quando o usuário encerra a conversa por voz.
+const END_TOOL: &str = "mcp__spark__encerrar_conversa";
+/// Pausa entre o fim da fala e voltar a ouvir (o eco do alto-falante some; o KWS também espera ~300 ms).
+const RESUME_DELAY: Duration = Duration::from_millis(350);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceState {
+    Loading,
+    Idle,
+    Listening,
+    Transcribing,
+    Speaking,
+    Off,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct VoiceStatus {
+    pub state: VoiceState,
+    pub detail: Option<String>,
+}
+
+/// Máquina de estados da conversa por voz. É PURA (sem IO) e vive atrás de UM mutex
+/// (`VoiceHub::conv`): validar e agir acontecem juntos, sob o mesmo lock.
+///
+/// Sessão = uma conversa por voz (do "Spark"/atalho/botão até o fim ou cancelamento). `session` muda
+/// a cada início e a cada cancelamento, então um evento/agendamento de uma sessão antiga nunca age
+/// na atual. Eventos do `spark-voice` emitidos ANTES do `Cancelled` correspondente pertencem à
+/// sessão cancelada e são descartados (`pending_cancels > 0`).
+#[derive(Debug, Default)]
+struct Conv {
+    session: u64,
+    /// Conversa contínua em andamento: depois de cada resposta falada, volta a ouvir.
+    conversation: bool,
+    /// O modelo chamou `encerrar_conversa` neste turno: não volta a ouvir depois da resposta.
+    end_requested: bool,
+    /// Turno do motor cuja resposta deve ser falada (0 = nenhum).
+    speak_turn: u64,
+    /// Turno que já falou algo (texto ou o aviso de pesquisa).
+    voiced_turn: u64,
+    /// `cancel()` enviados ao `Voice` cujo `Cancelled` ainda não chegou.
+    pending_cancels: u32,
+    /// Invalida retomadas agendadas.
+    resume_gen: u64,
+}
+
+impl Conv {
+    /// Nova sessão (palavra de ativação, atalho ou botão).
+    fn start(&mut self) -> u64 {
+        self.session += 1;
+        self.conversation = true;
+        self.end_requested = false;
+        self.speak_turn = 0;
+        self.resume_gen += 1;
+        self.session
+    }
+
+    /// Encerra a conversa contínua (a sessão segue válida para o que já está em curso).
+    fn end(&mut self) {
+        self.conversation = false;
+        self.end_requested = false;
+        self.resume_gen += 1;
+    }
+
+    /// Esc / `voice_cancel`. `voice_will_confirm`: há `Voice` que vai emitir `Cancelled`.
+    fn cancel(&mut self, voice_will_confirm: bool) {
+        self.end();
+        self.session += 1;
+        self.speak_turn = 0;
+        if voice_will_confirm {
+            self.pending_cancels += 1;
+        }
+    }
+
+    /// Chegou um `Cancelled`. `true` se não sobrou sessão nem cancelamento pendente (publicar Idle).
+    fn on_cancelled(&mut self) -> bool {
+        self.pending_cancels = self.pending_cancels.saturating_sub(1);
+        self.pending_cancels == 0 && !self.conversation
+    }
+
+    /// Eventos de sessão ainda não confirmados como cancelados: devem ser ignorados.
+    fn stale(&self) -> bool {
+        self.pending_cancels > 0
+    }
+
+    /// Sessão dona de um `Transcript` recém-chegado (None = descartar).
+    fn accept_transcript(&self) -> Option<u64> {
+        (self.pending_cancels == 0 && self.conversation).then_some(self.session)
+    }
+
+    /// Registra o turno do motor como o que deve ser falado, se a sessão ainda for a mesma.
+    fn register_turn(&mut self, session: u64, turn_id: u64) -> bool {
+        if session == self.session && self.pending_cancels == 0 && self.conversation {
+            self.speak_turn = turn_id;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Encerra a conversa só se ainda for a sessão `session`.
+    fn end_if_session(&mut self, session: u64) {
+        if self.session == session {
+            self.end();
+        }
+    }
+
+    fn is_speak_turn(&self, turn_id: u64) -> bool {
+        turn_id != 0 && turn_id == self.speak_turn
+    }
+
+    /// `done` do turno falado: devolve `true` uma única vez.
+    fn finish_turn(&mut self, turn_id: u64) -> bool {
+        if self.is_speak_turn(turn_id) {
+            self.speak_turn = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Erro do turno falado (ou erro geral do motor).
+    fn error_turn(&mut self, turn_id: Option<u64>) -> bool {
+        let cur = self.speak_turn;
+        if cur != 0 && turn_id.is_none_or(|t| t == cur) {
+            self.speak_turn = 0;
+            self.end(); // não fica preso num ciclo de erros
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resposta e fala terminaram: agenda a retomada (devolve a geração a validar depois).
+    fn plan_resume(&mut self) -> Option<u64> {
+        if !self.conversation || self.speak_turn != 0 || self.pending_cancels > 0 {
+            return None;
+        }
+        self.resume_gen += 1;
+        Some(self.resume_gen)
+    }
+
+    fn resume_valid(&self, generation: u64) -> bool {
+        self.resume_gen == generation
+            && self.conversation
+            && self.speak_turn == 0
+            && self.pending_cancels == 0
+    }
+}
+
+/// Estado gerenciado pelo Tauri.
+pub struct VoiceHub {
+    voice: Mutex<Option<Arc<Voice>>>,
+    status: Mutex<VoiceStatus>,
+    /// Único dono do estado da conversa. Ordem de locks: motor → `conv` → `status`;
+    /// nunca chamar o motor nem emitir eventos (que têm ouvintes aqui) com `conv` travado.
+    conv: Mutex<Conv>,
+}
+
+#[derive(Deserialize)]
+struct TurnText {
+    turn_id: u64,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct TurnTool {
+    turn_id: u64,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct TurnError {
+    turn_id: Option<u64>,
+}
+
+#[derive(Clone, Serialize)]
+struct ModelsProgress<'a> {
+    id: &'a str,
+    downloaded: u64,
+    total: Option<u64>,
+    done: bool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl VoiceHub {
+    fn voice(&self) -> Option<Arc<Voice>> {
+        lock(&self.voice).clone()
+    }
+
+    fn set_status(&self, app: &AppHandle, state: VoiceState, detail: Option<String>) {
+        let new = VoiceStatus { state, detail };
+        let mut cur = lock(&self.status);
+        if *cur != new {
+            *cur = new.clone();
+            drop(cur);
+            let _ = app.emit("spark://voice", new);
+        }
+    }
+
+    fn state(&self) -> VoiceState {
+        lock(&self.status).state
+    }
+}
+
+fn hub(app: &AppHandle) -> Option<tauri::State<'_, VoiceHub>> {
+    app.try_state::<VoiceHub>()
+}
+
+// ───────────────────────── setup ─────────────────────────
+
+pub fn setup(app: &AppHandle) {
+    app.manage(VoiceHub {
+        voice: Mutex::new(None),
+        status: Mutex::new(VoiceStatus {
+            state: VoiceState::Loading,
+            detail: Some("Preparando voz…".into()),
+        }),
+        conv: Mutex::new(Conv::default()),
+    });
+    listen_engine(app);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move { init(app).await });
+}
+
+async fn init(app: AppHandle) {
+    let Some(h) = hub(&app) else { return };
+    let models_dir = match app.path().app_data_dir() {
+        Ok(d) => d.join("models"),
+        Err(e) => {
+            h.set_status(
+                &app,
+                VoiceState::Off,
+                Some(format!("Sem pasta de dados: {e}")),
+            );
+            return;
+        }
+    };
+
+    let missing = MODEL_IDS
+        .iter()
+        .filter_map(|id| spark_models::spec(id))
+        .any(|s| !spark_models::is_ready(&models_dir, s));
+    if missing {
+        h.set_status(
+            &app,
+            VoiceState::Loading,
+            Some("Baixando modelos de voz (~740 MB, só na primeira vez)…".into()),
+        );
+        let progress_app = app.clone();
+        let res = spark_models::ensure_all(&models_dir, MODEL_IDS, move |p| {
+            let _ = progress_app.emit(
+                "spark://models",
+                ModelsProgress {
+                    id: &p.id,
+                    downloaded: p.downloaded,
+                    total: p.total,
+                    done: false,
+                },
+            );
+        })
+        .await;
+        let _ = app.emit(
+            "spark://models",
+            ModelsProgress {
+                id: "",
+                downloaded: 0,
+                total: None,
+                done: true,
+            },
+        );
+        if let Err(e) = res {
+            log::warn!("falha ao baixar modelos de voz: {e}");
+            h.set_status(
+                &app,
+                VoiceState::Off,
+                Some(format!("Voz indisponível: {e}")),
+            );
+            return;
+        }
+    }
+
+    h.set_status(
+        &app,
+        VoiceState::Loading,
+        Some("Carregando modelos de voz…".into()),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let voice = match Voice::start(VoiceConfig::new(models_dir), tx) {
+        Ok(v) => Arc::new(v),
+        Err(e) => {
+            log::warn!("voz não iniciou: {e}");
+            h.set_status(&app, VoiceState::Off, Some(e.to_string()));
+            return;
+        }
+    };
+    *lock(&h.voice) = Some(voice);
+
+    // Os eventos do spark-voice chegam por um canal síncrono: uma thread dedicada os repassa.
+    let ev_app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("spark-voice-events".into())
+        .spawn(move || {
+            for ev in rx {
+                on_voice_event(&ev_app, ev);
+            }
+        });
+    if let Err(e) = spawned {
+        h.set_status(
+            &app,
+            VoiceState::Off,
+            Some(format!("Falha ao iniciar a voz: {e}")),
+        );
+    }
+}
+
+// ───────────────────────── eventos ─────────────────────────
+
+/// Marca interna: o turno foi recusado porque a sessão de voz mudou (cancelada) — não é erro.
+const SESSION_GONE: &str = "\u{0}sessão de voz encerrada";
+
+fn on_voice_event(app: &AppHandle, ev: VoiceEvent) {
+    let Some(h) = hub(app) else { return };
+    // Tudo que veio antes do `Cancelled` pedido pertence à sessão cancelada.
+    if lock(&h.conv).stale()
+        && !matches!(
+            ev,
+            VoiceEvent::Cancelled | VoiceEvent::Ready | VoiceEvent::Error(_) | VoiceEvent::Level(_)
+        )
+    {
+        return;
+    }
+    match ev {
+        VoiceEvent::Ready => h.set_status(app, VoiceState::Idle, None),
+        VoiceEvent::WakeWord => {
+            // Interrompe o turno em andamento (`interrupt` no motor: a conversa é mantida) ANTES de
+            // aceitar a nova fala; senão a próxima transcrição receberia "ainda respondendo".
+            // O turno interrompido fica mudo no motor; a voz esquece o dono ANTES, para não falar
+            // restos do buffer nem encerrar a conversa que vai recomeçar.
+            lock(&h.conv).speak_turn = 0;
+            crate::engine::cancel_turn(app);
+            {
+                let mut c = lock(&h.conv);
+                c.start();
+                if let Some(v) = h.voice() {
+                    v.stop_speaking();
+                }
+            }
+            crate::show_overlay(app);
+            h.set_status(app, VoiceState::Listening, None);
+        }
+        VoiceEvent::Listening => h.set_status(app, VoiceState::Listening, None),
+        VoiceEvent::Level(level) => {
+            #[derive(Clone, Serialize)]
+            struct Level {
+                level: f32,
+            }
+            let _ = app.emit("spark://voice-level", Level { level });
+        }
+        VoiceEvent::Transcribing => h.set_status(app, VoiceState::Transcribing, None),
+        VoiceEvent::Transcript(text) => on_transcript(app, &h, text),
+        // Silêncio depois de começar a ouvir: encerra a conversa contínua.
+        VoiceEvent::NoSpeech => {
+            lock(&h.conv).end();
+            h.set_status(app, VoiceState::Idle, None);
+        }
+        VoiceEvent::SpeakingStarted => h.set_status(app, VoiceState::Speaking, None),
+        VoiceEvent::SpeakingFinished => {
+            if h.state() == VoiceState::Speaking {
+                h.set_status(app, VoiceState::Idle, None);
+            }
+            maybe_resume(app);
+        }
+        // O `Voice` confirmou o cancelamento: só agora o estado publicado volta a Idle.
+        VoiceEvent::Cancelled => {
+            let quiet = lock(&h.conv).on_cancelled();
+            if quiet {
+                h.set_status(app, VoiceState::Idle, None);
+            }
+        }
+        VoiceEvent::Error(msg) => h.set_status(app, VoiceState::Error, Some(msg)),
+    }
+}
+
+fn on_transcript(app: &AppHandle, h: &VoiceHub, text: String) {
+    let Some(session) = lock(&h.conv).accept_transcript() else {
+        h.set_status(app, VoiceState::Idle, None);
+        return;
+    };
+    h.set_status(app, VoiceState::Idle, None);
+    let text = text.trim().to_owned();
+    if text.is_empty() {
+        lock(&h.conv).end_if_session(session);
+        return;
+    }
+    log::debug!("transcrição: {text}");
+    // O motor chama o callback sob o lock dele, antes de executar o turno: o dono da fala é
+    // registrado (e a sessão revalidada) sem janela para perder delta/tool/done.
+    let res = crate::engine::ask_text(app, text.clone(), |turn_id| {
+        if lock(&h.conv).register_turn(session, turn_id) {
+            Ok(())
+        } else {
+            Err(SESSION_GONE.to_owned())
+        }
+    });
+    match res {
+        Ok(turn_id) => {
+            #[derive(Clone, Serialize)]
+            struct VoiceTurn {
+                turn_id: u64,
+                text: String,
+            }
+            let _ = app.emit("spark://voice-turn", VoiceTurn { turn_id, text });
+        }
+        Err(m) if m == SESSION_GONE => {} // cancelado no meio: descarta em silêncio
+        Err(message) => {
+            lock(&h.conv).end_if_session(session);
+            #[derive(Clone, Serialize)]
+            struct Err {
+                turn_id: Option<u64>,
+                message: String,
+            }
+            let _ = app.emit(
+                "spark://error",
+                Err {
+                    turn_id: None,
+                    message,
+                },
+            );
+        }
+    }
+}
+
+/// Fala os deltas do turno que veio por voz. Cada ouvinte valida e age sob o mesmo lock.
+fn listen_engine(app: &AppHandle) {
+    let a = app.clone();
+    app.listen("spark://delta", move |e| {
+        let Some(h) = hub(&a) else { return };
+        let Ok(p) = serde_json::from_str::<TurnText>(e.payload()) else {
+            return;
+        };
+        let mut c = lock(&h.conv);
+        if c.is_speak_turn(p.turn_id)
+            && let Some(v) = h.voice()
+        {
+            c.voiced_turn = p.turn_id;
+            v.speak(&p.text);
+        }
+    });
+    // Pesquisa na web leva alguns segundos: avisa por voz, uma vez, se ainda não disse nada no turno.
+    let a = app.clone();
+    app.listen("spark://tool", move |e| {
+        let Some(h) = hub(&a) else { return };
+        let Ok(p) = serde_json::from_str::<TurnTool>(e.payload()) else {
+            return;
+        };
+        let mut c = lock(&h.conv);
+        if !c.is_speak_turn(p.turn_id) {
+            return;
+        }
+        if p.name == END_TOOL {
+            c.end_requested = true;
+            return;
+        }
+        let is_web = matches!(p.name.as_str(), "WebSearch" | "WebFetch");
+        if is_web
+            && c.voiced_turn != p.turn_id
+            && let Some(v) = h.voice()
+        {
+            c.voiced_turn = p.turn_id;
+            v.speak("Vou pesquisar. ");
+        }
+    });
+    let a = app.clone();
+    app.listen("spark://done", move |e| {
+        let Some(h) = hub(&a) else { return };
+        let Ok(p) = serde_json::from_str::<TurnText>(e.payload()) else {
+            return;
+        };
+        let finished = {
+            let mut c = lock(&h.conv);
+            let f = c.finish_turn(p.turn_id);
+            if f && let Some(v) = h.voice() {
+                v.speak_end();
+            }
+            f
+        };
+        // Se a resposta já terminou de tocar (ou não tinha texto), nenhum SpeakingFinished virá.
+        if finished {
+            maybe_resume(&a);
+        }
+    });
+    let a = app.clone();
+    app.listen("spark://error", move |e| {
+        let Some(h) = hub(&a) else { return };
+        let Ok(p) = serde_json::from_str::<TurnError>(e.payload()) else {
+            return;
+        };
+        // Erro do turno falado (ou erro geral do motor): fala o que já estava no buffer e encerra.
+        let mut c = lock(&h.conv);
+        if c.error_turn(p.turn_id)
+            && let Some(v) = h.voice()
+        {
+            v.speak_end();
+        }
+    });
+}
+
+/// Conversa contínua: depois da resposta falada, volta a ouvir, a menos que o modelo tenha chamado
+/// `encerrar_conversa`. Chamado ao fim do turno e ao fim da fala; só age quando os dois acabaram.
+fn maybe_resume(app: &AppHandle) {
+    let Some(h) = hub(app) else { return };
+    let Some(generation) = lock(&h.conv).plan_resume() else {
+        return;
+    };
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(RESUME_DELAY).await;
+        let Some(h) = hub(&app) else { return };
+        let Some(v) = h.voice() else { return };
+        // Validar e agir sob o mesmo lock: um cancelamento não entra entre a checagem e o `listen`.
+        let mut c = lock(&h.conv);
+        if !c.resume_valid(generation)
+            || matches!(h.state(), VoiceState::Listening | VoiceState::Transcribing)
+        {
+            return;
+        }
+        if v.is_speaking() {
+            return; // o SpeakingFinished chama de novo
+        }
+        if c.end_requested {
+            c.end();
+            return;
+        }
+        v.listen();
+    });
+}
+
+// ───────────────────────── API para lib.rs e comandos ─────────────────────────
+
+/// Começa a ouvir agora (segurar o atalho ou botão). Devolve a sessão iniciada
+/// (`None` se não há voz carregada).
+pub fn listen_now(app: &AppHandle) -> Option<u64> {
+    let h = hub(app)?;
+    let v = h.voice()?;
+    let mut c = lock(&h.conv);
+    let session = c.start();
+    v.listen();
+    Some(session)
+}
+
+/// Começa a carregar o modelo de transcrição em segundo plano (overlay abriu / atalho pressionado).
+pub fn preload(app: &AppHandle) {
+    if let Some(v) = hub(app).and_then(|h| h.voice()) {
+        v.preload();
+    }
+}
+
+/// Soltou o atalho: encerra a captura e transcreve.
+pub fn finish_listening(app: &AppHandle) {
+    if let Some(v) = hub(app).and_then(|h| h.voice()) {
+        v.finish_listening();
+    }
+}
+
+/// Há motor de voz carregado e utilizável?
+pub fn available(app: &AppHandle) -> bool {
+    hub(app).is_some_and(|h| {
+        h.voice().is_some() && !matches!(h.state(), VoiceState::Loading | VoiceState::Off)
+    })
+}
+
+pub fn shutdown(app: &AppHandle) {
+    if let Some(h) = hub(app) {
+        lock(&h.conv).cancel(false);
+        // Soltar o `Voice` encerra as threads e fecha os dispositivos.
+        lock(&h.voice).take();
+    }
+}
+
+/// Encerra a sessão de voz inteira (conversa contínua inclusive): para a captura, a transcrição e a
+/// fala. O estado publicado só volta a Idle quando o `Voice` confirma com `Cancelled`.
+pub fn cancel(app: &AppHandle) {
+    let Some(h) = hub(app) else { return };
+    let voice = h.voice();
+    let mut c = lock(&h.conv);
+    c.cancel(voice.is_some());
+    if let Some(v) = voice {
+        v.cancel();
+        v.stop_speaking();
+    }
+}
+
+#[tauri::command]
+pub fn voice_listen(app: AppHandle) -> Result<(), String> {
+    if !available(&app) {
+        return Err(hub(&app)
+            .and_then(|h| lock(&h.status).detail.clone())
+            .unwrap_or_else(|| "Voz indisponível".into()));
+    }
+    // Um atalho segurado deixa de valer: o botão assume a captura.
+    crate::hotkey_invalidate();
+    listen_now(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn voice_cancel(app: AppHandle) {
+    crate::hotkey_invalidate(); // Esc também invalida um "segurar para falar" em andamento
+    cancel(&app);
+}
+
+#[tauri::command]
+pub fn voice_status(state: State<'_, VoiceHub>) -> VoiceStatus {
+    lock(&state.status).clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn started() -> (Conv, u64) {
+        let mut c = Conv::default();
+        let s = c.start();
+        (c, s)
+    }
+
+    #[test]
+    fn transcript_after_cancel_is_dropped() {
+        let (mut c, s) = started();
+        assert_eq!(c.accept_transcript(), Some(s));
+        c.cancel(true);
+        assert!(c.stale());
+        assert_eq!(
+            c.accept_transcript(),
+            None,
+            "Transcript enfileirado antes do Cancelled"
+        );
+        assert!(
+            !c.register_turn(s, 5),
+            "sessão cancelada não registra turno"
+        );
+        assert!(
+            c.on_cancelled(),
+            "confirmado e sem nova sessão: publicar Idle"
+        );
+        assert!(!c.stale());
+    }
+
+    #[test]
+    fn register_turn_checks_session() {
+        let (mut c, s1) = started();
+        let s2 = c.start();
+        assert!(!c.register_turn(s1, 1));
+        assert!(c.register_turn(s2, 2));
+        assert!(c.is_speak_turn(2));
+    }
+
+    #[test]
+    fn cancel_then_new_session_keeps_conversation_state() {
+        let (mut c, _) = started();
+        c.cancel(true);
+        let s2 = c.start(); // listen logo após o cancel
+        assert!(!c.on_cancelled(), "há sessão nova: não publicar Idle");
+        assert_eq!(c.accept_transcript(), Some(s2));
+    }
+
+    #[test]
+    fn cancel_without_voice_has_no_pending() {
+        let (mut c, _) = started();
+        c.cancel(false);
+        assert!(!c.stale());
+        assert!(c.speak_turn == 0 && !c.conversation);
+    }
+
+    #[test]
+    fn resume_is_invalidated_by_cancel_and_restart() {
+        let (mut c, _) = started();
+        let g = c.plan_resume().expect("conversa ativa");
+        assert!(c.resume_valid(g));
+        c.cancel(true);
+        assert!(!c.resume_valid(g));
+        assert_eq!(c.plan_resume(), None);
+
+        let (mut c, _) = started();
+        let g = c.plan_resume().unwrap();
+        c.start();
+        assert!(!c.resume_valid(g));
+    }
+
+    #[test]
+    fn resume_waits_for_turn_to_finish() {
+        let (mut c, s) = started();
+        assert!(c.register_turn(s, 9));
+        assert_eq!(c.plan_resume(), None, "turno ainda falando");
+        assert!(c.finish_turn(9));
+        assert!(!c.finish_turn(9), "done só vale uma vez");
+        assert!(c.plan_resume().is_some());
+    }
+
+    #[test]
+    fn error_turn_ends_conversation() {
+        let (mut c, s) = started();
+        c.register_turn(s, 3);
+        assert!(!c.error_turn(Some(4)), "erro de outro turno");
+        assert!(c.error_turn(Some(3)));
+        assert!(!c.conversation);
+        let (mut c, s) = started();
+        c.register_turn(s, 3);
+        assert!(c.error_turn(None), "erro geral do motor");
+    }
+
+    #[test]
+    fn done_of_interrupted_turn_is_ignored_by_voice() {
+        let (mut c, s) = started();
+        assert!(c.register_turn(s, 5));
+        // WakeWord: esquece o dono ANTES de o motor interromper e emitir o `done` do turno 5.
+        c.speak_turn = 0;
+        let s2 = c.start();
+        assert!(
+            !c.finish_turn(5),
+            "o done terminal do turno interrompido não é falado"
+        );
+        assert!(c.register_turn(s2, 6));
+        assert!(!c.finish_turn(5), "e não afeta o turno novo");
+        assert!(c.finish_turn(6));
+    }
+
+    #[test]
+    fn end_if_session_ignores_newer_session() {
+        let (mut c, s1) = started();
+        c.start();
+        c.end_if_session(s1);
+        assert!(
+            c.conversation,
+            "a sessão nova não pode ser encerrada pela antiga"
+        );
+    }
+}

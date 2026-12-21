@@ -1,0 +1,128 @@
+use std::path::{Path, PathBuf};
+
+/// Como o download vira arquivos em disco.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Arquivo `.tar.bz2`: a pasta de topo é removida e o conteúdo vai direto em `<models>/<id>/`.
+    TarBz2,
+    /// Arquivo solto: vai para `<models>/<id>/<nome do arquivo da URL>`.
+    File,
+}
+
+/// Um modelo do catálogo.
+///
+/// `required_files` são caminhos relativos a `<models>/<id>/`. Um caminho terminado em `/`
+/// precisa ser uma pasta; os demais precisam ser arquivos. Um modelo sem `required_files`
+/// nunca é considerado pronto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelSpec {
+    pub id: &'static str,
+    pub url: &'static str,
+    pub kind: Kind,
+    pub size_hint_mb: u32,
+    pub required_files: &'static [&'static str],
+    /// sha256 (hex, minúsculo) do arquivo baixado da URL, antes de extrair.
+    pub sha256: Option<&'static str>,
+    /// Teto de bytes baixados da URL. Passou disso, o download é abortado.
+    pub max_download_bytes: u64,
+    /// Teto de bytes gravados ao extrair um `.tar.bz2`. Não se aplica a `Kind::File`.
+    pub max_extracted_bytes: u64,
+    /// Teto de entradas (arquivos e pastas, incluindo a pasta de topo) de um `.tar.bz2`.
+    pub max_entries: u32,
+}
+
+/// Modelos usados pelo Spark (sherpa-onnx).
+pub const CATALOG: &[ModelSpec] = &[
+    ModelSpec {
+        id: "kws-en",
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2",
+        kind: Kind::TarBz2,
+        size_hint_mb: 18,
+        required_files: &[
+            "encoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+            "decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+            "joiner-epoch-12-avg-2-chunk-16-left-64.onnx",
+            "tokens.txt",
+        ],
+        sha256: Some("f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a"),
+        max_download_bytes: 21_200_000,
+        max_extracted_bytes: 24_200_000,
+        max_entries: 21,
+    },
+    ModelSpec {
+        id: "vad",
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+        kind: Kind::File,
+        size_hint_mb: 1,
+        required_files: &["silero_vad.onnx"],
+        sha256: Some("9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"),
+        max_download_bytes: 780_000,
+        max_extracted_bytes: 780_000,
+        max_entries: 1,
+    },
+    ModelSpec {
+        id: "asr-pt",
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
+        kind: Kind::TarBz2,
+        size_hint_mb: 488,
+        required_files: &[
+            "encoder.int8.onnx",
+            "decoder.int8.onnx",
+            "joiner.int8.onnx",
+            "tokens.txt",
+        ],
+        sha256: Some("a2bc508667e1016024d4a335627c1f3d866a0b9e70a2279fed299b18e756e3d1"),
+        max_download_bytes: 586_000_000,
+        max_extracted_bytes: 807_000_000,
+        max_entries: 15,
+    },
+    ModelSpec {
+        id: "tts-pt",
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_BR-faber-medium.tar.bz2",
+        kind: Kind::TarBz2,
+        size_hint_mb: 67,
+        required_files: &["pt_BR-faber-medium.onnx", "tokens.txt", "espeak-ng-data/"],
+        sha256: Some("7add3f923ad6bc25ca8a192805fd1a64d1b3893e4611c4a9719545a825039a83"),
+        max_download_bytes: 80_700_000,
+        max_extracted_bytes: 97_500_000,
+        max_entries: 480,
+    },
+];
+
+/// Procura um modelo pelo id.
+pub fn spec(id: &str) -> Option<&'static ModelSpec> {
+    CATALOG.iter().find(|s| s.id == id)
+}
+
+/// Pasta final de um modelo: `<models_dir>/<id>`.
+pub fn model_dir(models_dir: &Path, id: &str) -> PathBuf {
+    models_dir.join(id)
+}
+
+/// `true` quando todos os `required_files` existem em `<models_dir>/<id>/`.
+pub fn is_ready(models_dir: &Path, spec: &ModelSpec) -> bool {
+    let dir = model_dir(models_dir, spec.id);
+    !spec.required_files.is_empty() && missing_files(&dir, spec).is_empty()
+}
+
+/// Lista os `required_files` que não existem dentro de `dir`.
+pub(crate) fn missing_files(dir: &Path, spec: &ModelSpec) -> Vec<String> {
+    spec.required_files
+        .iter()
+        .filter(|rel| !required_present(dir, rel))
+        .map(|rel| rel.to_string())
+        .collect()
+}
+
+fn required_present(dir: &Path, rel: &str) -> bool {
+    match rel.strip_suffix('/') {
+        Some(folder) => dir.join(folder).is_dir(),
+        None => dir.join(rel).is_file(),
+    }
+}
+
+/// Nome do arquivo de uma URL (sem query string).
+pub(crate) fn file_name_from_url(url: &str) -> &str {
+    let path = url.split('?').next().unwrap_or(url);
+    path.rsplit('/').next().unwrap_or(path)
+}

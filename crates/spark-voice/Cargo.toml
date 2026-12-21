@@ -1,0 +1,14 @@
+[package]
+name = "spark-voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Spark: ativação por voz (KWS), transcrição (ASR) e fala (TTS), 100% local"
+
+[dependencies]
+# Bindings oficiais do sherpa-onnx; `static` (padrão) linka tudo no executável: sem DLLs de runtime.
+sherpa-onnx = { version = "=1.13.8", default-features = false, features = ["static"] }
+cpal = "0.18"
+log = "0.4"
+
+[dev-dependencies]

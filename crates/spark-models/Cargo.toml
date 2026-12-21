@@ -1,0 +1,22 @@
+[package]
+name = "spark-models"
+description = "Catálogo e download dos modelos de voz do Spark (sherpa-onnx)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# TLS puro Rust (rustls) com a loja de certificados do sistema; sem OpenSSL.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "http2"] }
+tokio = { version = "1", features = ["fs", "io-util", "net", "rt", "rt-multi-thread", "macros"] }
+# bzip2 em Rust puro (backend libbz2-rs-sys, sem C).
+bzip2 = { version = "0.5", default-features = false, features = ["libbz2-rs-sys"] }
+tar = "0.4"
+sha2 = "0.10"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[[example]]
+name = "fetch"
