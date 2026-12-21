@@ -50,6 +50,11 @@ jobs:
       - name: Sidecar spark-mcp
         run: npm run build:sidecar
 
+      # O rust-cache pode restaurar o build do sherpa-onnx-sys sem as libs nativas que o build.rs dele
+      # baixa ("could not find native static library"). Limpar só esse pacote força o build.rs a rodar de novo.
+      - name: Libs nativas do sherpa-onnx
+        run: cargo clean -p sherpa-onnx-sys
+
       - name: cargo fmt
         run: cargo fmt --all --check
 
@@ -104,6 +109,9 @@ jobs:
       # src-tauri/binaries/spark-mcp-<triple>.exe); o instalador o instala ao lado do spark.exe.
       # Falha cedo e com mensagem clara se a chave do atualizador não estiver configurada (sem ela o
       # `tauri build` com createUpdaterArtifacts só falharia no fim da compilação).
+      - name: Libs nativas do sherpa-onnx (ver job check)
+        run: cargo clean -p sherpa-onnx-sys --release
+
       - name: Conferir a chave do atualizador
         shell: bash
         env:
