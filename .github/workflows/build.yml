@@ -30,7 +30,12 @@ jobs:
 
       # Rust stable (com rustfmt e clippy) já vem no runner windows-latest.
       # O sherpa-onnx (spark-voice) baixa libs estáticas pré-compiladas no build; não precisa de LLVM/clang.
+      # O sherpa-onnx-sys baixa as libs nativas para target/sherpa-onnx-prebuilt; o rust-cache não guarda essa
+      # pasta por padrão e restaurava o build sem ela ("could not find native static library").
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-sherpa
+          cache-directories: target/sherpa-onnx-prebuilt
 
       - run: npm ci
 
@@ -79,7 +84,12 @@ jobs:
           node-version: 22
           cache: npm
 
+      # O sherpa-onnx-sys baixa as libs nativas para target/sherpa-onnx-prebuilt; o rust-cache não guarda essa
+      # pasta por padrão e restaurava o build sem ela ("could not find native static library").
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-sherpa
+          cache-directories: target/sherpa-onnx-prebuilt
 
       - run: npm ci
 
