@@ -51,7 +51,8 @@ fn lista_as_ferramentas() {
             "abrir_app",
             "definir_volume",
             "encerrar_conversa",
-            "obter_volume"
+            "obter_volume",
+            "ver_tela"
         ]
     );
 

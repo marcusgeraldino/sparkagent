@@ -122,6 +122,16 @@
                 <button type="button" class="settings-btn" id="audio-refresh">Atualizar lista</button>
               </div>
             </section>
+            <section class="settings-section" aria-labelledby="vision-title">
+              <h3 class="settings-section-title" id="vision-title">Visão</h3>
+              <div class="settings-check">
+                <input type="checkbox" id="screen-vision" aria-describedby="screen-vision-help" />
+                <label for="screen-vision">Deixar o Spark ver a tela</label>
+                <p class="settings-help" id="screen-vision-help">
+                  Guarda os últimos 10 s só na memória. As imagens vão para a Anthropic apenas quando o Spark olha a tela para responder.
+                </p>
+              </div>
+            </section>
             <section class="settings-section" aria-labelledby="updates-title">
               <h3 class="settings-section-title" id="updates-title">Atualizações</h3>
               <div class="settings-check">
@@ -166,7 +176,7 @@
             </div>
             <p class="confirm-detail" id="confirm-detail"></p>
             <p class="confirm-note" id="confirm-note" hidden>
-              Pedido feito depois de uma pesquisa na web. Confira o endereço.
+              Pedido feito depois de o Spark ler a web ou a sua tela. Confira o endereço.
             </p>
             <div class="confirm-foot">
               <span class="confirm-hint">Tab para Confirmar · Esc cancela</span>

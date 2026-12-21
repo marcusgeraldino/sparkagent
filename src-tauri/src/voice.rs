@@ -14,6 +14,7 @@ use tauri::{AppHandle, Emitter, Listener, Manager, State};
 const MODEL_IDS: &[&str] = &["kws-en", "vad", "asr-pt", "tts-pt"];
 /// Ferramenta MCP que o modelo chama quando o usuário encerra a conversa por voz.
 const END_TOOL: &str = "mcp__spark__encerrar_conversa";
+const SCREEN_TOOL: &str = "mcp__spark__ver_tela";
 /// Pausa entre o fim da fala e voltar a ouvir (o eco do alto-falante some; o KWS também espera ~300 ms).
 const RESUME_DELAY: Duration = Duration::from_millis(350);
 
@@ -702,13 +703,16 @@ fn listen_engine(app: &AppHandle) {
             c.end_requested = true;
             return;
         }
-        let is_web = matches!(p.name.as_str(), "WebSearch" | "WebFetch");
-        if is_web
-            && c.voiced_turn != p.turn_id
+        let notice = match p.name.as_str() {
+            "WebSearch" | "WebFetch" => "Vou pesquisar. ",
+            SCREEN_TOOL => "Vou olhar a tela. ",
+            _ => return,
+        };
+        if c.voiced_turn != p.turn_id
             && let Some(v) = h.voice()
         {
             c.voiced_turn = p.turn_id;
-            v.speak("Vou pesquisar. ");
+            v.speak(notice);
         }
     });
     let a = app.clone();
@@ -881,6 +885,11 @@ pub fn finish_listening(app: &AppHandle) {
 /// A opção "acordar o monitor" está ligada?
 pub fn wake_display_enabled(app: &AppHandle) -> bool {
     hub(app).is_none_or(|h| lock(&h.settings).wake_display)
+}
+
+/// A opção "visão da tela" está ligada?
+pub fn screen_vision_enabled(app: &AppHandle) -> bool {
+    hub(app).is_some_and(|h| lock(&h.settings).screen_vision)
 }
 
 /// Opções de atualização: (verificar sozinho, instalar sem perguntar).
@@ -1064,6 +1073,9 @@ pub async fn set_settings(
         new.input_device.as_deref().unwrap_or("padrão do Windows")
     );
     crate::display::touch(false); // a opção de acordar o monitor pode ter mudado
+    if old.screen_vision != new.screen_vision {
+        crate::vision::apply(&app, new.screen_vision);
+    }
     if let Some(v) = state.voice() {
         if old.output_device != new.output_device {
             v.set_output_device(new.output_device.clone());

@@ -212,7 +212,7 @@ function indicator(): Indicator {
   if (v.state === "listening") return ind("listening", "ouvindo");
   if (v.state === "transcribing") return ind("transcribing", "transcrevendo");
   if (session.turnActive) {
-    if (session.tool !== null) return ind("tool", `usando ferramenta ${session.tool}`);
+    if (session.tool !== null) return ind("tool", session.tool === "ver_tela" ? "vendo a sua tela" : `usando ferramenta ${session.tool}`);
     return ind("thinking", "pensando");
   }
   if (v.state === "speaking") return ind("speaking", "falando");

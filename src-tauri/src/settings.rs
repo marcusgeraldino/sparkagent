@@ -14,6 +14,9 @@ pub struct Settings {
     /// Acordar o monitor quando o usuário chama o Spark (o som pode sair pelo monitor, que some do
     /// Windows quando dorme). Padrão: ligado; arquivos antigos sem o campo ficam ligados.
     pub wake_display: bool,
+    /// Visão da tela: guardar os últimos segundos na memória e permitir o `ver_tela`. Padrão: desligado
+    /// (quem só atualiza o Spark não passa a ter a tela capturada sem escolher).
+    pub screen_vision: bool,
     /// Verificar atualizações sozinho (ao iniciar e a cada 24 h). Padrão: ligado.
     pub auto_update_check: bool,
     /// Instalar sem perguntar, só com o Spark ocioso e o overlay oculto. Padrão: desligado.
@@ -26,6 +29,7 @@ impl Default for Settings {
             output_device: None,
             input_device: None,
             wake_display: true,
+            screen_vision: false,
             auto_update_check: true,
             auto_update_install: false,
         }
@@ -156,6 +160,15 @@ mod tests {
         let merged = from_audio.keep_update_options(&a);
         assert_eq!(merged.output_device.as_deref(), Some("o"));
         assert!(!merged.auto_update_check && merged.auto_update_install);
+    }
+
+    #[test]
+    fn screen_vision_is_opt_in() {
+        let p = tmp("vision");
+        std::fs::write(&p, "{}").unwrap();
+        assert!(!load(&p).screen_vision, "arquivo antigo: desligada");
+        std::fs::write(&p, r#"{"screen_vision":true}"#).unwrap();
+        assert!(load(&p).screen_vision);
     }
 
     #[test]

@@ -18,7 +18,8 @@ pub const TIMEOUT: Duration = Duration::from_secs(35);
 /// Tamanho máximo (em caracteres) de `alvo` e `descricao`.
 pub const MAX_TEXTO: usize = 300;
 /// Limite da linha de resposta lida do núcleo.
-const MAX_RESPOSTA: u64 = 1024;
+/// (o `ver_tela` traz até 5 JPEGs em base64).
+const MAX_RESPOSTA: u64 = 16 * 1024 * 1024;
 const PREFIXO_PIPE: &str = r"\\.\pipe\";
 
 pub const MSG_RECUSADO: &str =
@@ -33,6 +34,7 @@ pub enum Acao {
     AbrirPasta,
     AbrirConfiguracoes,
     DefinirVolume,
+    VerTela,
 }
 
 /// O que será confirmado: já sanitizado e limitado.
@@ -85,6 +87,16 @@ impl Confirmacao {
                 entrada,
             ),
         }
+    }
+
+    /// Confirmação de `ver_tela` (`segundos` já limitado a 0–10).
+    pub fn de_tela(segundos: u8, entrada: serde_json::Value) -> Self {
+        let alvo = if segundos == 0 {
+            "a tela agora".to_owned()
+        } else {
+            format!("a tela agora e os últimos {segundos} s antes da pergunta")
+        };
+        Self::nova(Acao::VerTela, &alvo, "Ver a sua tela?", entrada)
     }
 
     /// Confirmação de `definir_volume` (nível já limitado a 0–100).
@@ -149,6 +161,18 @@ struct Resposta {
     aprovado: bool,
     #[serde(default)]
     motivo: Option<String>,
+    #[serde(default)]
+    imagens: Vec<Quadro>,
+    #[serde(default)]
+    erro: Option<String>,
+}
+
+/// Quadro da tela capturado pelo núcleo.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Quadro {
+    pub rotulo: String,
+    /// JPEG em base64.
+    pub dados: String,
 }
 
 /// Linha JSON do pedido (com `\n`).
@@ -165,12 +189,15 @@ fn linha_pedido(token: &str, c: &Confirmacao) -> String {
     l
 }
 
-/// Traduz a resposta do núcleo: `Ok` só se `aprovado` for `true`; o resto vira a mensagem ao modelo.
-fn interpretar(resposta: &str) -> Result<(), String> {
+/// Traduz a resposta do núcleo: `Ok` (com as imagens, no `ver_tela`) só se `aprovado` for `true`; o resto vira a mensagem ao modelo.
+fn interpretar(resposta: &str) -> Result<Vec<Quadro>, String> {
     let r: Resposta =
         serde_json::from_str(resposta.trim()).map_err(|_| MSG_NAO_CONFIRMADO.to_owned())?;
+    if let Some(e) = r.erro {
+        return Err(e);
+    }
     if r.aprovado {
-        return Ok(());
+        return Ok(r.imagens);
     }
     Err(match r.motivo.as_deref() {
         Some("usuario") => MSG_RECUSADO,
@@ -180,7 +207,7 @@ fn interpretar(resposta: &str) -> Result<(), String> {
 }
 
 /// Pede permissão ao núcleo usando o ambiente do processo. Sem canal configurado, nega.
-pub async fn pedir(c: &Confirmacao) -> Result<(), String> {
+pub async fn pedir(c: &Confirmacao) -> Result<Vec<Quadro>, String> {
     let (Some(pipe), Some(token), Some(pid)) = (
         std::env::var(ENV_PIPE).ok().filter(|v| !v.is_empty()),
         std::env::var(ENV_TOKEN).ok().filter(|v| !v.is_empty()),
@@ -208,7 +235,7 @@ pub async fn pedir_em(
     pid_esperado: u32,
     c: &Confirmacao,
     prazo: Duration,
-) -> Result<(), String> {
+) -> Result<Vec<Quadro>, String> {
     if !pipe.starts_with(PREFIXO_PIPE) || pipe.len() <= PREFIXO_PIPE.len() {
         return Err(format!("{MSG_NAO_CONFIRMADO} (canal inválido)"));
     }
@@ -373,6 +400,13 @@ mod tests {
                 Err(MSG_NAO_CONFIRMADO.to_owned())
             );
         }
+        // `ver_tela`: imagens na aprovação; `erro` nunca vira aprovação
+        let q = interpretar(r#"{"aprovado":true,"imagens":[{"rotulo":"r","dados":"ZA=="}]}"#);
+        assert_eq!(q.unwrap()[0].dados, "ZA==");
+        assert_eq!(
+            interpretar(r#"{"aprovado":true,"erro":"desligada"}"#),
+            Err("desligada".to_owned())
+        );
         // lixo ou resposta sem `aprovado` nunca aprova
         assert!(interpretar("").is_err());
         assert!(interpretar("{}").is_err());

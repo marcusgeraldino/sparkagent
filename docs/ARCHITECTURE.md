@@ -294,7 +294,7 @@ ao usuário (overlay ou voz). `obter_volume` e `encerrar_conversa` não passam p
   O núcleo só atende o token do worker **ativo com turno em andamento**; qualquer outro → `sem_turno`. O arquivo é
   apagado quando o worker é descartado (e os restos de execuções anteriores, na inicialização).
 - Protocolo: uma requisição por conexão, JSON por linha (máx. 4 KB, leitura em até 2 s).
-  - pedido: `{"token":"..","acao":"abrir_url"|"abrir_app"|"abrir_pasta"|"abrir_configuracoes"|"definir_volume","alvo":"<texto canônico>","descricao":"<frase curta pt-BR>"}`
+  - pedido: `{"token":"..","acao":"abrir_url"|"abrir_app"|"abrir_pasta"|"abrir_configuracoes"|"definir_volume"|"ver_tela","alvo":"<texto canônico>","descricao":"<frase curta pt-BR>"}`
   - resposta: `{"aprovado":true}` ou `{"aprovado":false,"motivo":"usuario"|"tempo"|"cancelado"|"sem_turno"|"invalido"}`
 - `alvo` e `descricao` são gerados pelo `spark-mcp` a partir do alvo **já classificado** (URL: host em destaque +
   URL normalizada, ex. `exemplo.com — https://exemplo.com/x`), nunca de texto livre do modelo; são limitados a 300
@@ -330,6 +330,21 @@ eventos tardios do `drive` antigo não recriam estado.
 
 **Autenticação do cliente:** além do token, o servidor lê `GetNamedPipeClientProcessId` e exige que o processo seja
 descendente (cadeia de pais via Toolhelp) do processo `claude` do worker dono do token; senão → `invalido`.
+
+### Visão da tela (`ver_tela`, `src-tauri/src/vision.rs`)
+
+- O **núcleo** captura (GDI, thread de prioridade mínima, ~1 quadro/s, maior lado 1568 px, JPEG) o monitor da janela em
+  primeiro plano e guarda os últimos 10 s **só na RAM**. Quadros iguais não são recodificados. O overlay é excluído das
+  capturas (`set_content_protected`), e por isso também não aparece em prints ou compartilhamento de tela.
+- No início do turno o histórico é **congelado** (`freeze`), e solto no fim: `segundos` conta a partir da pergunta.
+- `ver_tela {segundos?: 0..10}` passa pelo mesmo canal, com token, PID, barreira e política. Aprovado, a resposta traz
+  `"imagens":[{"rotulo","dados"(base64)}]` (até 4 do passado + a de agora); falha do núcleo vem em `"erro"`. Nada vai para
+  arquivo temporário nem para o log. Se o turno acabou durante a captura, as imagens não saem.
+- Contaminação: depois da web, `ver_tela` pergunta. Depois de `ver_tela`, as **outras** ações perguntam (o que está na tela
+  pode conter instruções); olhar a tela de novo, não.
+- Risco residual: `WebSearch`/`WebFetch` não passam pelo canal. Um texto malicioso na tela poderia tentar levar o modelo a
+  pôr dados dela numa URL; só o prompt de sistema orienta contra isso.
+- `settings.json`: `screen_vision` (padrão `false`: o usuário liga em Configurações → Visão). Desligar apaga os quadros na hora e para a captura.
 
 ### Eventos
 

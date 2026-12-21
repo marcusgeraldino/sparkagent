@@ -5,7 +5,9 @@ no accounts or servers of its own. Data leaves your computer only because of som
 (typed text, or the local transcription of what you said) are sent to Anthropic through your own Claude Code CLI, under
 Anthropic's terms and privacy policy; (2) web searches/page fetches that Claude performs to answer you; (3) the one-time
 download of the voice models from GitHub; (4) a periodic check for new versions on GitHub (can be turned off in
-Settings → Updates). Microphone audio is processed locally (wake word, speech recognition and
+Settings → Updates); (5) screenshots, sent to Anthropic the same way as your questions, only when Spark looks at the
+screen to answer you. To allow "what just appeared?", the last 10 seconds of the screen are kept in memory only, never on
+disk (off by default; enabled in Settings → Vision). Microphone audio is processed locally (wake word, speech recognition and
 speech synthesis are offline) and is never recorded to disk or sent anywhere.
 
 ---
@@ -41,6 +43,15 @@ Os dados só saem por uma ação sua, e sempre por um destes caminhos:
    confere com a chave pública embutida no Spark. **Dá para desligar**: Configurações → Atualizações → "Verificar
    atualizações automaticamente" (então o Spark não faz essa consulta; o botão "Verificar agora" a faz só quando você
    clica).
+
+5. **Imagens da tela, para a Anthropic, quando o Spark olha a tela (desligado por padrão).** Nada da tela é capturado
+   até você ligar Configurações → Visão → "Deixar o Spark ver a tela". Com isso ligado, se a sua pergunta depende do que está na tela, o
+   Claude pode chamar a ferramenta `ver_tela`; aí até 5 imagens do monitor em uso seguem pelo mesmo caminho das perguntas
+   (item 1). Elas mostram **tudo o que estiver visível**, inclusive conversas e senhas à mostra. O Spark indica quando está
+   vendo a tela e pede confirmação se a conversa já leu a web (ou sempre, com `"confirmar_acoes": "sempre"`).
+   Para responder sobre o que acabou de passar, os últimos 10 segundos da tela ficam **só na memória** (os que
+   antecederam a pergunta, até o fim da resposta), nunca em disco. Ao desligar a opção, a captura para e os
+   quadros são apagados na hora.
 
 Nenhum outro acesso à rede é feito pelo Spark.
 

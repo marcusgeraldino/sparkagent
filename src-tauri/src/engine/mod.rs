@@ -3,10 +3,10 @@
 
 mod claude_path;
 mod clock;
-mod config;
+pub(crate) mod config;
 mod job;
-mod parser;
-mod process;
+pub(crate) mod parser;
+pub(crate) mod process;
 mod turn;
 
 use crate::confirm::{self, Hub};
@@ -631,6 +631,7 @@ impl Inner {
                     }
                     c.busy = true;
                     let signals = c.turn.begin(turn_id);
+                    crate::vision::freeze(turn_id);
                     if let Some(t) = &token {
                         self.confirm.begin_turn(turn_id, t, pid);
                     }
@@ -675,6 +676,7 @@ impl Inner {
             .await;
         // O turno acabou (qualquer desfecho): confirmação pendente = negada; ações novas = sem turno.
         self.confirm.end_turn(turn_id);
+        crate::vision::unfreeze(turn_id);
 
         let mut need_warm = false;
         {

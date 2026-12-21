@@ -12,6 +12,7 @@
 //!
 //! Ordem de locks: motor → `Hub` → voz (`voice_begin` roda sob o `Hub`; `voice_ended` depois dele).
 
+use crate::vision::Quadro;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -47,6 +48,7 @@ pub enum Acao {
     AbrirPasta,
     AbrirConfiguracoes,
     DefinirVolume,
+    VerTela,
 }
 
 /// `config.json`: `"confirmar_acoes": "auto" | "sempre"`. Valor desconhecido = `sempre` (mais seguro).
@@ -97,6 +99,12 @@ pub struct Response {
     pub aprovado: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub motivo: Option<&'static str>,
+    /// Só no `ver_tela` aprovado.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub imagens: Vec<Quadro>,
+    /// Falha ao executar no núcleo (mensagem para o modelo).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub erro: Option<String>,
 }
 
 impl Response {
@@ -104,6 +112,8 @@ impl Response {
         Self {
             aprovado: true,
             motivo: None,
+            imagens: Vec::new(),
+            erro: None,
         }
     }
 
@@ -111,6 +121,15 @@ impl Response {
         Self {
             aprovado: false,
             motivo: Some(m.as_str()),
+            imagens: Vec::new(),
+            erro: None,
+        }
+    }
+
+    fn failed(erro: String) -> Self {
+        Self {
+            erro: Some(erro),
+            ..Self::denied(Motivo::Invalido)
         }
     }
 
@@ -215,15 +234,18 @@ pub fn needs_ask(mode: ConfirmMode, contaminado: bool) -> bool {
 enum Gate {
     Open,
     Volume,
+    Screen,
 }
 
 const TOOL_OPEN: &str = "mcp__spark__abrir_app";
 const TOOL_VOLUME: &str = "mcp__spark__definir_volume";
+const TOOL_SCREEN: &str = "mcp__spark__ver_tela";
 
 impl Gate {
     fn of(a: Acao) -> Self {
         match a {
             Acao::DefinirVolume => Gate::Volume,
+            Acao::VerTela => Gate::Screen,
             _ => Gate::Open,
         }
     }
@@ -232,6 +254,7 @@ impl Gate {
         match name {
             TOOL_OPEN => Some(Gate::Open),
             TOOL_VOLUME => Some(Gate::Volume),
+            TOOL_SCREEN => Some(Gate::Screen),
             _ => None,
         }
     }
@@ -247,6 +270,8 @@ const AFIRMATIVAS: &[&str] = &[
     "pode sim",
     "pode abrir",
     "pode mudar",
+    "pode ver",
+    "pode olhar",
     "confirma",
     "confirmo",
     "confirmado",
@@ -308,6 +333,8 @@ struct TurnCtx {
 struct WorkerFlags {
     /// Leu a web desde que nasceu (até reset/promoção, que descartam o worker).
     web: bool,
+    /// Viu a tela (`ver_tela`): o que estava nela também é conteúdo não confiável.
+    tela: bool,
     /// PID do processo `claude` do worker (raiz da árvore a que o `spark-mcp` deve pertencer).
     pid: Option<u32>,
     /// Créditos (barreira): `tool_use` completos de ferramentas de ação vistos no stdout NO TURNO
@@ -393,6 +420,9 @@ impl State {
         if matches!(name, "WebSearch" | "WebFetch") {
             self.workers.entry(token.to_owned()).or_default().web = true;
         }
+        if name == TOOL_SCREEN {
+            self.workers.entry(token.to_owned()).or_default().tela = true;
+        }
     }
 
     /// `tool_use` completo (mensagem `assistant`) lido do stdout. Além de contaminar (web), as
@@ -429,8 +459,13 @@ impl State {
         self.retired.insert(token.to_owned());
     }
 
-    pub fn contaminated(&self, token: &str) -> bool {
-        self.workers.get(token).is_some_and(|w| w.web)
+    /// O contexto do worker tem conteúdo não confiável que importa para `acao`? A web vale para tudo. A
+    /// tela vale para as ações no PC, mas não para olhar a tela de novo (senão toda pergunta de sequência
+    /// sobre ela pediria confirmação, sem expor nada de um tipo novo).
+    pub fn contaminated(&self, token: &str, acao: Acao) -> bool {
+        self.workers
+            .get(token)
+            .is_some_and(|w| w.web || (w.tela && acao != Acao::VerTela))
     }
 
     /// PID do `claude` do worker dono do turno atual, se `token` for o dele.
@@ -486,7 +521,7 @@ impl State {
         if self.pending.is_some() {
             return Admit::Deny(Motivo::Cancelado);
         }
-        if needs_ask(mode, self.contaminated(token)) {
+        if needs_ask(mode, self.contaminated(token, acao)) {
             return Admit::Ask(turn_id);
         }
         let gate = Gate::of(acao);
@@ -579,6 +614,23 @@ pub trait Ui: Send + Sync + 'static {
     fn voice_ended(&self, id: u64);
     /// O processo `client_pid` (do outro lado do pipe) é descendente de `root_pid` (o `claude` do worker)?
     fn client_belongs(&self, client_pid: u32, root_pid: u32) -> bool;
+    /// Motivo (para o modelo) de o `ver_tela` não poder rodar agora; evita perguntar à toa.
+    fn screen_unavailable(&self) -> Option<String> {
+        None
+    }
+    /// Captura a tela (bloqueante). Só é chamado depois da aprovação.
+    fn screen_frames(&self, _segundos: u8) -> Result<Vec<Quadro>, String> {
+        Err("captura de tela indisponível".into())
+    }
+}
+
+/// `segundos` do `ver_tela`, limitado a 0–10.
+fn screen_seconds(entrada: &serde_json::Value) -> u8 {
+    entrada
+        .get("segundos")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0)
+        .clamp(0, crate::vision::MAX_SECONDS.into()) as u8
 }
 
 pub struct Hub {
@@ -695,9 +747,36 @@ impl Hub {
         self.resolve_with(|st| st.resolve_current(via, Instant::now()))
     }
 
-    /// Trata um pedido do `spark-mcp` até a decisão final. `client_pid`: processo do outro lado do
-    /// pipe (ausente = negado).
+    /// Trata um pedido do `spark-mcp`: decide e, no `ver_tela` aprovado, captura e anexa as imagens.
     pub async fn handle(&self, req: Request, client_pid: Option<u32>) -> Response {
+        if req.acao != Acao::VerTela {
+            return self.decide(req, client_pid).await;
+        }
+        if let Some(m) = self.ui.screen_unavailable() {
+            return Response::failed(m);
+        }
+        let token = req.token.clone();
+        let segundos = screen_seconds(&req.entrada);
+        let mut resp = self.decide(req, client_pid).await;
+        if !resp.aprovado {
+            return resp;
+        }
+        let ui = self.ui.clone();
+        let frames = tokio::task::spawn_blocking(move || ui.screen_frames(segundos)).await;
+        // Turno cancelado durante a captura: as imagens não saem.
+        if let Err(m) = self.lock().worker_pid(&token) {
+            return Response::denied(m);
+        }
+        match frames {
+            Ok(Ok(q)) => resp.imagens = q,
+            Ok(Err(m)) => return Response::failed(m),
+            Err(_) => return Response::failed("Falha ao capturar a tela.".into()),
+        }
+        resp
+    }
+
+    /// Decide um pedido. `client_pid`: processo do outro lado do pipe (ausente = negado).
+    async fn decide(&self, req: Request, client_pid: Option<u32>) -> Response {
         let titulo = sanitize(&req.descricao);
         let detalhe = sanitize(&req.alvo);
         if titulo.is_empty() || detalhe.is_empty() {
@@ -1044,6 +1123,14 @@ impl Ui for TauriUi {
     fn client_belongs(&self, client_pid: u32, root_pid: u32) -> bool {
         is_descendant_os(client_pid, root_pid)
     }
+
+    fn screen_unavailable(&self) -> Option<String> {
+        (!crate::vision::enabled()).then(|| crate::vision::MSG_OFF.into())
+    }
+
+    fn screen_frames(&self, segundos: u8) -> Result<Vec<Quadro>, String> {
+        crate::vision::frames(segundos)
+    }
 }
 
 /// Cria o `Hub` e o registra como estado do Tauri. Deve rodar antes do motor.
@@ -1266,15 +1353,16 @@ mod tests {
     fn open_in(tool_acao: Acao) -> serde_json::Value {
         match tool_acao {
             Acao::DefinirVolume => json!({"nivel": 10}),
+            Acao::VerTela => json!({"segundos": 5}),
             _ => json!({"alvo": "x"}),
         }
     }
 
     fn tool_de(a: Acao) -> &'static str {
-        if a == Acao::DefinirVolume {
-            "mcp__spark__definir_volume"
-        } else {
-            TOOL
+        match a {
+            Acao::DefinirVolume => "mcp__spark__definir_volume",
+            Acao::VerTela => "mcp__spark__ver_tela",
+            _ => TOOL,
         }
     }
 
@@ -1359,7 +1447,7 @@ mod tests {
         // o `drive` antigo ainda lê eventos do worker descartado
         s.observe_tool(T, "WebFetch");
         s.observe_call(T, TOOL, &json!({"alvo":"x"}), true);
-        assert!(!s.contaminated(T), "nada recria a entrada");
+        assert!(!s.contaminated(T, Acao::AbrirApp), "nada recria a entrada");
         assert!(!s.workers.contains_key(T));
         assert!(s.retired.contains(T));
     }
@@ -1556,6 +1644,9 @@ mod tests {
     struct FakeUi {
         events: Mutex<Vec<(&'static str, serde_json::Value)>>,
         voice: Mutex<Vec<(&'static str, u64)>>,
+        /// `segundos` de cada captura feita.
+        shots: Mutex<Vec<u8>>,
+        vision_off: bool,
     }
 
     impl Ui for FakeUi {
@@ -1573,6 +1664,16 @@ mod tests {
         }
         fn client_belongs(&self, _c: u32, _r: u32) -> bool {
             true
+        }
+        fn screen_unavailable(&self) -> Option<String> {
+            self.vision_off.then(|| "desligada".into())
+        }
+        fn screen_frames(&self, segundos: u8) -> Result<Vec<Quadro>, String> {
+            self.shots.lock().unwrap().push(segundos);
+            Ok(vec![Quadro {
+                rotulo: "Tela agora:".into(),
+                dados: "ZA==".into(),
+            }])
         }
     }
 
@@ -1607,6 +1708,166 @@ mod tests {
             Response::approved()
         );
         assert!(nomes(&ui).is_empty(), "nada perguntado");
+    }
+
+    #[tokio::test]
+    async fn ver_tela_aprovado_traz_imagens_e_repete_sem_perguntar() {
+        let ui = Arc::new(FakeUi::default());
+        let hub = Hub::new(ui.clone(), ConfirmMode::Auto);
+        hub.begin_turn(1, T, Some(100));
+        for _ in 0..2 {
+            hub.observe_tool(T, "mcp__spark__ver_tela");
+            credito_hub(&hub, Acao::VerTela);
+            let r = hub.handle(req(Acao::VerTela), CLIENT).await;
+            assert!(r.aprovado && r.imagens.len() == 1, "{r:?}");
+            assert!(r.to_line().contains("\"imagens\""));
+        }
+        assert_eq!(*ui.shots.lock().unwrap(), [5, 5]);
+        assert!(nomes(&ui).is_empty(), "nada perguntado");
+    }
+
+    #[tokio::test]
+    async fn ver_tela_negado_ou_desligado_nao_captura() {
+        // Depois da web, pergunta; sem resposta, nega e não captura.
+        let ui = Arc::new(FakeUi::default());
+        let curto = Duration::from_millis(60);
+        let hub = Hub::with_timeouts(ui.clone(), ConfirmMode::Auto, curto, curto);
+        hub.begin_turn(1, T, Some(100));
+        hub.observe_tool(T, "WebFetch");
+        credito_hub(&hub, Acao::VerTela);
+        let r = hub.handle(req(Acao::VerTela), CLIENT).await;
+        assert_eq!(r, Response::denied(Motivo::Tempo));
+        assert!(nomes(&ui).contains(&"spark://confirm"));
+        assert!(ui.shots.lock().unwrap().is_empty());
+        // Desligada: nem pergunta.
+        let ui = Arc::new(FakeUi {
+            vision_off: true,
+            ..Default::default()
+        });
+        let hub = Hub::new(ui.clone(), ConfirmMode::Sempre);
+        hub.begin_turn(1, T, Some(100));
+        let r = hub.handle(req(Acao::VerTela), CLIENT).await;
+        assert_eq!((r.aprovado, r.erro.as_deref()), (false, Some("desligada")));
+        assert!(nomes(&ui).is_empty() && ui.shots.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ver_a_tela_contamina_as_acoes_mas_nao_novas_olhadas() {
+        let mut s = st(T);
+        s.observe_tool(T, "mcp__spark__ver_tela");
+        for a in [Acao::AbrirUrl, Acao::AbrirPasta, Acao::DefinirVolume] {
+            assert!(s.contaminated(T, a), "{a:?}");
+        }
+        assert!(!s.contaminated(T, Acao::VerTela));
+        s.observe_tool(T, "WebSearch");
+        assert!(s.contaminated(T, Acao::VerTela));
+    }
+
+    #[test]
+    fn segundos_do_ver_tela_sao_limitados() {
+        for (v, e) in [
+            (json!({}), 0),
+            (json!({"segundos": 4}), 4),
+            (json!({"segundos": 99}), 10),
+            (json!({"segundos": -3}), 0),
+            (json!({"segundos": "x"}), 0),
+        ] {
+            assert_eq!(screen_seconds(&v), e, "{v}");
+        }
+    }
+
+    /// Ponta a ponta com o claude REAL e imagens sintéticas (a tela do usuário não é enviada). Requer
+    /// `cargo build -p spark-mcp`. Rodar: `cargo test -p spark --lib -- --ignored --nocapture real_ver_tela`
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore]
+    async fn real_ver_tela() {
+        use crate::engine::{config::DEFAULT_SYSTEM_PROMPT, parser::Parsed, process};
+        use base64::Engine as _;
+        struct Cores;
+        impl Ui for Cores {
+            fn emit(&self, e: &'static str, _: serde_json::Value) {
+                panic!("não devia perguntar: {e}");
+            }
+            fn show_overlay(&self) {}
+            fn voice_begin(&self, _: u64, _: u64, _: &str) {}
+            fn voice_ended(&self, _: u64) {}
+            fn client_belongs(&self, c: u32, r: u32) -> bool {
+                is_descendant_os(c, r)
+            }
+            fn screen_frames(&self, s: u8) -> Result<Vec<Quadro>, String> {
+                println!("ver_tela pediu {s} s");
+                let cor = |rotulo: &str, rgb: [u8; 3]| {
+                    let mut j = Vec::new();
+                    jpeg_encoder::Encoder::new(&mut j, 80)
+                        .encode(
+                            &rgb.repeat(1568 * 882),
+                            1568,
+                            882,
+                            jpeg_encoder::ColorType::Rgb,
+                        )
+                        .unwrap();
+                    Quadro {
+                        rotulo: rotulo.into(),
+                        dados: base64::engine::general_purpose::STANDARD.encode(j),
+                    }
+                };
+                let mut q = vec![cor("Tela agora:", [220, 20, 20])];
+                if s > 0 {
+                    q.insert(0, cor("Tela 4 s antes da pergunta:", [20, 180, 20]));
+                }
+                Ok(q)
+            }
+        }
+        let hub = Hub::new(Arc::new(Cores), ConfirmMode::Auto);
+        let pipe = new_pipe_name().unwrap();
+        serve(&pipe, hub.clone()).unwrap();
+        let exe =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/debug/spark-mcp.exe");
+        let cfg = std::env::temp_dir().join(format!("spark-visao-{}.json", std::process::id()));
+        let env = json!({"SPARK_CONFIRM_PIPE": pipe, "SPARK_CONFIRM_TOKEN": T,
+            "SPARK_CONFIRM_PID": std::process::id().to_string()});
+        let mcp = json!({"mcpServers": {"spark": {"command": exe, "args": [], "env": env}}});
+        std::fs::write(&cfg, mcp.to_string()).unwrap();
+        let _cfg = process::TempFile(cfg.clone());
+        let spec = process::SpawnSpec {
+            claude: process::resolve_claude("claude").unwrap(),
+            model: "haiku".into(),
+            system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
+            mcp_config: Some(cfg),
+        };
+        let mut w = process::spawn(&spec, 1).unwrap();
+        let mut io = w.io.take().unwrap();
+        for (turn, pergunta, esperado) in [
+            (1, "Que cor está na minha tela?", "vermelh"),
+            (
+                2,
+                "O que apareceu na tela uns 4 segundos atrás? Que cor era?",
+                "verde",
+            ),
+        ] {
+            let t0 = Instant::now();
+            hub.begin_turn(turn, T, w.pid());
+            io.send(pergunta).await.unwrap();
+            let texto = loop {
+                let ev = tokio::time::timeout(Duration::from_secs(45), io.rx.recv());
+                match ev.await.expect("prazo").expect("claude encerrou") {
+                    Parsed::ToolStart(n) => hub.observe_tool(T, &n),
+                    Parsed::ToolCalls(cs) => {
+                        for (n, i) in cs {
+                            println!("  {n} {i}");
+                            hub.observe_call(T, &n, &i, true);
+                        }
+                    }
+                    Parsed::Result(r) => break r.text,
+                    _ => {}
+                }
+            };
+            hub.end_turn(turn);
+            println!("[{:?}] {pergunta} -> {texto}", t0.elapsed());
+            assert!(texto.to_lowercase().contains(esperado));
+        }
+        w.kill();
     }
 
     async fn espera_pendente(hub: &Hub) {

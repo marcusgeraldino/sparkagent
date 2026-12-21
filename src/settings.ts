@@ -11,6 +11,7 @@ type AudioSettings = {
   output_device: string | null;
   input_device: string | null;
   wake_display: boolean;
+  screen_vision: boolean;
   auto_update_check: boolean;
   auto_update_install: boolean;
 };
@@ -41,6 +42,7 @@ const backBtn = byId<HTMLButtonElement>("settings-back");
 const outputSelect = byId<HTMLSelectElement>("audio-output");
 const inputSelect = byId<HTMLSelectElement>("audio-input");
 const wakeDisplayBox = byId<HTMLInputElement>("wake-display");
+const screenVisionBox = byId<HTMLInputElement>("screen-vision");
 const autoCheckBox = byId<HTMLInputElement>("update-auto-check");
 const autoInstallBox = byId<HTMLInputElement>("update-auto-install");
 const updateInfoEl = byId<HTMLElement>("update-info");
@@ -57,6 +59,7 @@ let settings: AudioSettings = {
   output_device: null,
   input_device: null,
   wake_display: true,
+  screen_vision: false,
   auto_update_check: true,
   auto_update_install: false,
 }; // último valor confirmado pelo núcleo
@@ -75,6 +78,7 @@ function syncControls(): void {
   outputSelect.disabled = saving;
   inputSelect.disabled = saving;
   wakeDisplayBox.disabled = saving;
+  screenVisionBox.disabled = saving;
   autoCheckBox.disabled = saving;
   autoInstallBox.disabled = saving;
   updateCheckBtn.disabled = checking;
@@ -143,6 +147,7 @@ async function loadDevices(announce: boolean): Promise<void> {
     settings = current;
     renderSelects();
     wakeDisplayBox.checked = settings.wake_display;
+    screenVisionBox.checked = settings.screen_vision;
     autoCheckBox.checked = settings.auto_update_check;
     autoInstallBox.checked = settings.auto_update_install;
     if (announce) showFeedback("Lista atualizada", "ok");
@@ -181,8 +186,8 @@ async function changeDevice(kind: "output" | "input"): Promise<void> {
   }
 }
 
-async function changeWakeDisplay(): Promise<void> {
-  const next: AudioSettings = { ...settings, wake_display: wakeDisplayBox.checked };
+async function changeOption(key: "wake_display" | "screen_vision", box: HTMLInputElement): Promise<void> {
+  const next: AudioSettings = { ...settings, [key]: box.checked };
   saving = true;
   syncControls();
   hideFeedback();
@@ -191,7 +196,7 @@ async function changeWakeDisplay(): Promise<void> {
     settings = next;
     showFeedback("Salvo", "ok");
   } catch (err) {
-    wakeDisplayBox.checked = settings.wake_display;
+    box.checked = settings[key];
     showFeedback(errorText(err), "error");
   } finally {
     saving = false;
@@ -305,7 +310,8 @@ export function initSettings(options: SettingsDeps): void {
   backBtn.addEventListener("click", () => closeSettings());
   outputSelect.addEventListener("change", () => void changeDevice("output"));
   inputSelect.addEventListener("change", () => void changeDevice("input"));
-  wakeDisplayBox.addEventListener("change", () => void changeWakeDisplay());
+  wakeDisplayBox.addEventListener("change", () => void changeOption("wake_display", wakeDisplayBox));
+  screenVisionBox.addEventListener("change", () => void changeOption("screen_vision", screenVisionBox));
   autoCheckBox.addEventListener("change", () => void changeUpdateOptions());
   autoInstallBox.addEventListener("change", () => void changeUpdateOptions());
   updateCheckBtn.addEventListener("click", () => void checkForUpdates());

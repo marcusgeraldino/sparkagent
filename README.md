@@ -22,8 +22,10 @@ Código aberto, sem telemetria.
 - **Voz 100 % local:** palavra de ativação ("Spark"), transcrição (português) e fala. O áudio do microfone não sai do
   computador.
 - **Ações no computador** pelo servidor MCP `spark-mcp`: abrir aplicativos conhecidos, sites e pastas, ver e ajustar o
-  volume, encerrar a conversa por voz. Nada de executar comandos ou mexer em arquivos.
-- **Confirmação de ações:** quando o Claude leu a web na conversa (conteúdo que pode conter instruções maliciosas),
+  volume, ver a tela, encerrar a conversa por voz. Nada de executar comandos ou mexer em arquivos.
+- **Visão da tela** (desligada por padrão; ligue em Configurações → Visão)**:** pergunte "o que é este erro?" ou "o que acabou de aparecer?". Os últimos 10 s ficam só na memória e
+  as imagens só são enviadas quando o Spark olha a tela para responder.
+- **Confirmação de ações:** quando o Claude leu a web ou a tela na conversa (conteúdo que pode conter instruções maliciosas),
   qualquer ação passa por uma confirmação, por clique, teclado ou voz. Detalhes em
   [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 - Respostas faladas frase a frase quando a pergunta foi feita por voz.
@@ -100,7 +102,7 @@ desligar a proteção.
 Tudo em `%APPDATA%\com.spark.assistant` (normalmente `C:\Users\<você>\AppData\Roaming\com.spark.assistant`):
 
 - `config.json` (opcional): modelo (`"model": "haiku"`), caminho do Claude (`"claude_path"`), `confirmar_acoes`, etc.
-- `settings.json`: dispositivos de áudio e atualizações (`{ "output_device": null, "input_device": null, "wake_display": true, "auto_update_check": true, "auto_update_install": false }`;
+- `settings.json`: dispositivos de áudio e atualizações (`{ "output_device": null, "input_device": null, "wake_display": true, "screen_vision": false, "auto_update_check": true, "auto_update_install": false }`;
   `null` = acompanhar o padrão do Windows; `wake_display` = acordar o monitor quando você chama o Spark, útil quando o som sai
   pelo monitor e ele desliga sozinho; `auto_update_check`/`auto_update_install` = as duas opções de *Atualizações*). Normalmente mudado pela interface; apague o arquivo para voltar ao padrão.
 - `models\`: modelos de voz (~740 MB). **Para liberar o espaço, apague essa pasta**; o Spark baixa de novo se precisar.

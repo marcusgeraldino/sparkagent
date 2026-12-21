@@ -6,6 +6,7 @@ mod display;
 mod engine;
 mod settings;
 mod updater;
+mod vision;
 mod voice;
 
 use std::sync::Mutex;
@@ -404,6 +405,7 @@ pub fn run() {
             engine::setup(app.handle())?;
             voice::setup(app.handle());
             display::setup(app.handle());
+            vision::setup(app.handle(), voice::screen_vision_enabled(app.handle()));
             updater::setup(app.handle());
             updater::attach_tray(app.handle(), tray_menu);
             Ok(())
