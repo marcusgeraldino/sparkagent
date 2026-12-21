@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Spark">
+<defs><radialGradient id="halo"><stop offset="0" stop-color="#68d6ff" stop-opacity=".75"/><stop offset="1" stop-color="#68d6ff" stop-opacity="0"/></radialGradient></defs>
+<path d="M230.42 73.54 A116 45 -28 0 0 25.58 182.46" fill="none" stroke="#269fff" stroke-width="6" stroke-linecap="round"/>
+<path d="M182.46 230.42 A116 45 62 0 0 73.54 25.58" fill="none" stroke="#45bdff" stroke-width="6" stroke-linecap="round"/>
+<path d="M128.00 52.00 L193.82 90.00 L193.82 166.00 L128.00 204.00 L62.18 166.00 L62.18 90.00Z" fill="#0f355f" stroke="#269fff" stroke-width="5" stroke-linejoin="round"/>
+<path d="M128.00 60.00 L186.89 94.00 L150.74 144.33 A28 28 0 0 0 153.52 116.47Z" fill="#1b5f9c"/>
+<path d="M186.89 94.00 L186.89 162.00 L125.23 155.86 A28 28 0 0 0 150.74 144.33Z" fill="#174f86"/>
+<path d="M186.89 162.00 L128.00 196.00 L102.48 139.53 A28 28 0 0 0 125.23 155.86Z" fill="#124070"/>
+<path d="M128.00 196.00 L69.11 162.00 L105.26 111.67 A28 28 0 0 0 102.48 139.53Z" fill="#0f355f"/>
+<path d="M69.11 162.00 L69.11 94.00 L130.77 100.14 A28 28 0 0 0 105.26 111.67Z" fill="#13457a"/>
+<path d="M69.11 94.00 L128.00 60.00 L153.52 116.47 A28 28 0 0 0 130.77 100.14Z" fill="#1a5a94"/>
+<path d="M128.00 60.00 L153.52 116.47 M186.89 94.00 L150.74 144.33 M186.89 162.00 L125.23 155.86 M128.00 196.00 L102.48 139.53 M69.11 162.00 L105.26 111.67 M69.11 94.00 L130.77 100.14" fill="none" stroke="#76deff" stroke-width="4.5" stroke-linecap="round"/>
+<circle cx="128" cy="128" r="28" fill="#081a2e" stroke="#76deff" stroke-width="5"/>
+<circle cx="128" cy="128" r="25.5" fill="url(#halo)"/>
+<clipPath id="c"><path d="M128.00 52.00 L193.82 90.00 L193.82 166.00 L128.00 204.00 L62.18 166.00 L62.18 90.00Z"/></clipPath>
+<path d="M230.42 73.54 A116 45 -28 0 1 25.58 182.46" fill="none" stroke="#0b2441" stroke-width="12.6" clip-path="url(#c)"/>
+<path d="M230.42 73.54 A116 45 -28 0 1 25.58 182.46" fill="none" stroke="#269fff" stroke-width="6" stroke-linecap="round"/>
+<path d="M182.46 230.42 A116 45 62 0 1 73.54 25.58" fill="none" stroke="#0b2441" stroke-width="12.6" clip-path="url(#c)"/>
+<path d="M182.46 230.42 A116 45 62 0 1 73.54 25.58" fill="none" stroke="#45bdff" stroke-width="6" stroke-linecap="round"/>
+<circle cx="128" cy="128" r="13.5" fill="#269fff"/><circle cx="128" cy="128" r="8.9" fill="#8ae6ff"/>
+<circle cx="217.02" cy="63.24" r="18.4" fill="url(#halo)"/><circle cx="217.02" cy="63.24" r="10.5" fill="#269fff"/><circle cx="215.13" cy="61.14" r="6.1" fill="#a9ecff"/>
+<circle cx="40.95" cy="193.38" r="18.4" fill="url(#halo)"/><circle cx="40.95" cy="193.38" r="10.5" fill="#269fff"/><circle cx="39.06" cy="191.28" r="6.1" fill="#a9ecff"/>
+<circle cx="90.41" cy="24.53" r="18.4" fill="url(#halo)"/><circle cx="90.41" cy="24.53" r="10.5" fill="#269fff"/><circle cx="88.52" cy="22.43" r="6.1" fill="#a9ecff"/>
+</svg>
