@@ -10,6 +10,7 @@ import {
   onAudioDevice,
   toggleSettings,
 } from "./settings.js";
+import { initUpdates } from "./updates.js";
 
 // Contrato com o núcleo: ver docs/ARCHITECTURE.md.
 type EngineState = "starting" | "ready" | "busy" | "error" | "unavailable";
@@ -748,6 +749,7 @@ async function init(): Promise<void> {
   bindKeys();
   bindConfirmKeys();
   initSettings({ onToggle: render });
+  void initUpdates();
   window.addEventListener("focus", () => syncMotion(true));
   window.addEventListener("blur", () => syncMotion(false));
   document.addEventListener("visibilitychange", () => syncMotion());

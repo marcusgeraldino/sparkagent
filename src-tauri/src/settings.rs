@@ -14,6 +14,10 @@ pub struct Settings {
     /// Acordar o monitor quando o usuário chama o Spark (o som pode sair pelo monitor, que some do
     /// Windows quando dorme). Padrão: ligado; arquivos antigos sem o campo ficam ligados.
     pub wake_display: bool,
+    /// Verificar atualizações sozinho (ao iniciar e a cada 24 h). Padrão: ligado.
+    pub auto_update_check: bool,
+    /// Instalar sem perguntar, só com o Spark ocioso e o overlay oculto. Padrão: desligado.
+    pub auto_update_install: bool,
 }
 
 impl Default for Settings {
@@ -22,6 +26,8 @@ impl Default for Settings {
             output_device: None,
             input_device: None,
             wake_display: true,
+            auto_update_check: true,
+            auto_update_install: false,
         }
     }
 }
@@ -34,6 +40,14 @@ impl Settings {
                 *d = None;
             }
         }
+        self
+    }
+
+    /// Copia as opções de atualização de `other`: o painel de áudio envia o objeto inteiro e não pode
+    /// sobrescrever o que o painel de atualizações mudou por conta própria.
+    pub fn keep_update_options(mut self, other: &Settings) -> Self {
+        self.auto_update_check = other.auto_update_check;
+        self.auto_update_install = other.auto_update_install;
         self
     }
 }
@@ -110,6 +124,38 @@ mod tests {
         assert_eq!(s.output_device.as_deref(), Some("wasapi:{x}"));
         assert_eq!(s.input_device, None);
         assert!(s.wake_display, "arquivo antigo sem o campo: ligado");
+    }
+
+    #[test]
+    fn old_file_keeps_update_defaults() {
+        let p = tmp("old-update");
+        std::fs::write(&p, r#"{"wake_display":false,"input_device":"x"}"#).unwrap();
+        let s = load(&p);
+        assert!(s.auto_update_check, "arquivo antigo: verificação ligada");
+        assert!(
+            !s.auto_update_install,
+            "arquivo antigo: instalar sozinho desligado"
+        );
+    }
+
+    #[test]
+    fn update_options_roundtrip_and_are_kept_by_audio_saves() {
+        let p = tmp("update-opts");
+        let a = Settings {
+            auto_update_check: false,
+            auto_update_install: true,
+            ..Settings::default()
+        };
+        save(&p, &a).unwrap();
+        assert_eq!(load(&p), a);
+        // Um envio do painel de áudio (valores antigos) não desfaz as opções de atualização.
+        let from_audio = Settings {
+            output_device: Some("o".into()),
+            ..Settings::default()
+        };
+        let merged = from_audio.keep_update_options(&a);
+        assert_eq!(merged.output_device.as_deref(), Some("o"));
+        assert!(!merged.auto_update_check && merged.auto_update_install);
     }
 
     #[test]

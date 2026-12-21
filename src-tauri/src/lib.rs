@@ -5,6 +5,7 @@ mod confirm;
 mod display;
 mod engine;
 mod settings;
+mod updater;
 mod voice;
 
 use std::sync::Mutex;
@@ -286,7 +287,7 @@ fn hide_overlay(app: AppHandle) {
     }
 }
 
-fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+fn build_tray(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let open = MenuItem::with_id(
         app,
         "open",
@@ -315,6 +316,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 tauri::async_runtime::spawn(async move { engine::reset(&app).await });
             }
             "quit" => app.exit(0),
+            id if updater::is_tray_item(id) => updater::tray_clicked(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -328,7 +330,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             }
         })
         .build(app)?;
-    Ok(())
+    Ok(menu)
 }
 
 /// Log em arquivo: `%LOCALAPPDATA%\com.spark.assistant\logs\spark.log`, nível info, ~500 KB por arquivo e UM
@@ -360,6 +362,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(log_plugin())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         // Uma segunda instância só abre o overlay da que já está rodando.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_overlay(app)
@@ -374,7 +377,7 @@ pub fn run() {
                 .build(),
         )
         .setup(move |app| {
-            build_tray(app.handle())?;
+            let tray_menu = build_tray(app.handle())?;
             if let Err(e) = app.global_shortcut().register(hotkey) {
                 // Outro programa pode já usar o atalho; a bandeja continua funcionando.
                 log::warn!("não foi possível registrar Ctrl+Espaço: {e}");
@@ -401,6 +404,8 @@ pub fn run() {
             engine::setup(app.handle())?;
             voice::setup(app.handle());
             display::setup(app.handle());
+            updater::setup(app.handle());
+            updater::attach_tray(app.handle(), tray_menu);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -417,6 +422,11 @@ pub fn run() {
             voice::set_settings,
             voice::test_output,
             voice::audio_in_use,
+            updater::update_status,
+            updater::update_check,
+            updater::update_install,
+            updater::update_dismiss,
+            updater::set_update_options,
         ])
         .build(tauri::generate_context!())
         .expect("falha ao iniciar o Spark")

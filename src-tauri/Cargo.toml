@@ -27,6 +27,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 spark-voice = { path = "../crates/spark-voice" }
 spark-models = { path = "../crates/spark-models" }
 tauri-plugin-log = "2"
+tauri-plugin-updater = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Pipes"] }
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }

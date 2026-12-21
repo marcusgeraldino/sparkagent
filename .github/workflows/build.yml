@@ -1,7 +1,14 @@
 name: CI e Release
 
 # - push/PR em main: verificação (fmt, clippy, testes, build da interface).
-# - push de tag vX.Y.Z: a mesma verificação e, se passar, o instalador NSIS numa Release EM RASCUNHO.
+# - push de tag vX.Y.Z: a mesma verificação e, se passar, o instalador NSIS numa Release EM RASCUNHO,
+#   com o `.sig` e o `latest.json` do atualizador (tauri-plugin-updater).
+#
+# Chave do atualizador: os secrets TAURI_SIGNING_PRIVATE_KEY e TAURI_SIGNING_PRIVATE_KEY_PASSWORD só são
+# lidos pelo passo de build do job `release`. O job `check` não tem acesso a eles e NÃO roda `tauri build`
+# (só fmt/clippy/test/`npm run build`), então não gera artefatos do atualizador nem exige a chave; PRs de
+# fork, que não recebem secrets, passam normalmente. (`bundle.createUpdaterArtifacts` só pesa no
+# `tauri build`, onde a assinatura é obrigatória.)
 on:
   push:
     branches: [main]
@@ -95,10 +102,25 @@ jobs:
 
       # O `beforeBuildCommand` do Tauri roda `npm run build:sidecar` (compila o spark-mcp e o copia para
       # src-tauri/binaries/spark-mcp-<triple>.exe); o instalador o instala ao lado do spark.exe.
+      # Falha cedo e com mensagem clara se a chave do atualizador não estiver configurada (sem ela o
+      # `tauri build` com createUpdaterArtifacts só falharia no fim da compilação).
+      - name: Conferir a chave do atualizador
+        shell: bash
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          [ -n "$KEY" ] || { echo "::error::secret TAURI_SIGNING_PRIVATE_KEY ausente (chave do atualizador)"; exit 1; }
+
+      # A tauri-action gera o `.sig` (createUpdaterArtifacts, em tauri.conf.json), o `latest.json` e anexa os
+      # dois à Release. O endpoint do app (`/releases/latest/download/latest.json`) só passa a enxergar a
+      # versão quando a rascunho é PUBLICADA.
       - name: Build do instalador e Release em rascunho
         uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # action-v1.0.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Só neste passo.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "Spark ${{ github.ref_name }}"
@@ -109,6 +131,10 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: --bundles nsis
+          # Atualizador: latest.json (aponta para o instalador NSIS, não para um .msi) e o .sig.
+          uploadUpdaterJson: true
+          updaterJsonPreferNsis: true
+          uploadUpdaterSignatures: true
 
       # ───────────────────────── Assinatura (SignPath) — AINDA NÃO ATIVA ─────────────────────────
       # Quando a SignPath Foundation aprovar o projeto (ainda não temos conta), o fluxo muda para:
@@ -119,6 +145,17 @@ jobs:
       #      (organization-id, project-slug, signing-policy-slug, artifact-configuration-slug e o
       #      secret SIGNPATH_API_TOKEN), baixando o artefato assinado para uma pasta;
       #   4. anexar o instalador ASSINADO à Release em rascunho (gh release upload "$TAG" <arquivo> --clobber).
+      #
+      # ATENÇÃO (atualizador): o `.sig` e o `latest.json` precisam descrever o instalador JÁ ASSINADO pelo
+      # SignPath. Assinar com Authenticode muda os bytes do .exe, e a assinatura minisign do updater é
+      # sobre os bytes: um `.sig` gerado antes da SignPath faria toda atualização falhar na verificação.
+      # Então, no fluxo acima: o passo 1 NÃO pode usar a tauri-action para publicar nem para gerar o
+      # `latest.json` (use `npm run tauri build`, com createUpdaterArtifacts desligado:
+      # `--config src-tauri/tauri.local.conf.json`); depois do passo 3, assine o .exe assinado com
+      # `npx tauri signer sign -f <chave> -p <senha> <exe>` (a chave vem dos secrets
+      # TAURI_SIGNING_PRIVATE_KEY[_PASSWORD]), monte o `latest.json` com esse `.sig` e a URL do .exe da
+      # Release e anexe os três (.exe, .sig, latest.json) no passo 4. Passe `--app-version X.Y.Z` ao `signer
+      # sign` se um dia ligarmos `requireSignedVersion` no tauri.conf.json.
       # Os IDs/slugs só existem depois da aprovação: não preencha com valores inventados.
       # Exemplo (comentado de propósito):
       #

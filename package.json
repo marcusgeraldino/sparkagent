@@ -2,13 +2,15 @@
   "name": "spark",
   "private": true,
   "license": "GPL-3.0-or-later",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "build:sidecar": "node scripts/build-sidecar.mjs",
+    "build:local": "tauri build --bundles nsis --config src-tauri/tauri.local.conf.json",
+    "test:updater": "node scripts/test-updater.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

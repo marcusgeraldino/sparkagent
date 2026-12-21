@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { checkNow, describe, onUpdate, type UpdateStatus } from "./updates.js";
 
 // Painel de configurações do overlay. Contrato com o núcleo (comandos Tauri e evento spark://audio-device).
 // Novas seções: adicionar um bloco `<section class="settings-section">` em #settings-body (ver index.html).
@@ -10,6 +11,8 @@ type AudioSettings = {
   output_device: string | null;
   input_device: string | null;
   wake_display: boolean;
+  auto_update_check: boolean;
+  auto_update_install: boolean;
 };
 export type AudioInUse = { output: string; input: string };
 
@@ -38,6 +41,10 @@ const backBtn = byId<HTMLButtonElement>("settings-back");
 const outputSelect = byId<HTMLSelectElement>("audio-output");
 const inputSelect = byId<HTMLSelectElement>("audio-input");
 const wakeDisplayBox = byId<HTMLInputElement>("wake-display");
+const autoCheckBox = byId<HTMLInputElement>("update-auto-check");
+const autoInstallBox = byId<HTMLInputElement>("update-auto-install");
+const updateInfoEl = byId<HTMLElement>("update-info");
+const updateCheckBtn = byId<HTMLButtonElement>("update-check");
 const testBtn = byId<HTMLButtonElement>("audio-test");
 const refreshBtn = byId<HTMLButtonElement>("audio-refresh");
 const inUseEl = byId<HTMLElement>("audio-inuse");
@@ -50,11 +57,14 @@ let settings: AudioSettings = {
   output_device: null,
   input_device: null,
   wake_display: true,
+  auto_update_check: true,
+  auto_update_install: false,
 }; // último valor confirmado pelo núcleo
 let loadSeq = 0; // só a última leitura de dispositivos vale
 let loading = false;
 let saving = false;
 let testing = false;
+let checking = false;
 let feedbackTimer: number | undefined;
 
 export function isSettingsOpen(): boolean {
@@ -65,6 +75,9 @@ function syncControls(): void {
   outputSelect.disabled = saving;
   inputSelect.disabled = saving;
   wakeDisplayBox.disabled = saving;
+  autoCheckBox.disabled = saving;
+  autoInstallBox.disabled = saving;
+  updateCheckBtn.disabled = checking;
   testBtn.disabled = testing;
   refreshBtn.disabled = loading;
 }
@@ -130,6 +143,8 @@ async function loadDevices(announce: boolean): Promise<void> {
     settings = current;
     renderSelects();
     wakeDisplayBox.checked = settings.wake_display;
+    autoCheckBox.checked = settings.auto_update_check;
+    autoInstallBox.checked = settings.auto_update_install;
     if (announce) showFeedback("Lista atualizada", "ok");
   } catch (err) {
     if (seq !== loadSeq) return;
@@ -180,6 +195,58 @@ async function changeWakeDisplay(): Promise<void> {
     showFeedback(errorText(err), "error");
   } finally {
     saving = false;
+    syncControls();
+  }
+}
+
+async function changeUpdateOptions(): Promise<void> {
+  const next: AudioSettings = {
+    ...settings,
+    auto_update_check: autoCheckBox.checked,
+    auto_update_install: autoInstallBox.checked,
+  };
+  saving = true;
+  syncControls();
+  hideFeedback();
+  try {
+    await invoke("set_update_options", {
+      autoCheck: next.auto_update_check,
+      autoInstall: next.auto_update_install,
+    });
+    settings = next;
+    showFeedback("Salvo", "ok");
+  } catch (err) {
+    autoCheckBox.checked = settings.auto_update_check;
+    autoInstallBox.checked = settings.auto_update_install;
+    showFeedback(errorText(err), "error");
+  } finally {
+    saving = false;
+    syncControls();
+  }
+}
+
+function renderUpdateInfo(s: UpdateStatus): void {
+  let text = `Versão atual: ${s.current}`;
+  if (s.message !== null) text += ` · ${s.message}`;
+  else if (s.version !== null) text += ` · v${s.version} disponível`;
+  else if (s.up_to_date) text += " · você está na versão mais recente";
+  updateInfoEl.textContent = text;
+  updateInfoEl.title = text;
+  if (s.phase === "checking") updateInfoEl.textContent = `Versão atual: ${s.current} · verificando…`;
+}
+
+async function checkForUpdates(): Promise<void> {
+  checking = true;
+  syncControls();
+  hideFeedback();
+  try {
+    const s = await checkNow();
+    // Erro, versão nova ou "já está na mais recente" aparecem na linha de versão; a faixa trata o resto.
+    if (s.message === null && s.version !== null) showFeedback(describe(s), "ok");
+  } catch (err) {
+    showFeedback(`Não foi possível verificar: ${errorText(err)}`, "error");
+  } finally {
+    checking = false;
     syncControls();
   }
 }
@@ -239,6 +306,10 @@ export function initSettings(options: SettingsDeps): void {
   outputSelect.addEventListener("change", () => void changeDevice("output"));
   inputSelect.addEventListener("change", () => void changeDevice("input"));
   wakeDisplayBox.addEventListener("change", () => void changeWakeDisplay());
+  autoCheckBox.addEventListener("change", () => void changeUpdateOptions());
+  autoInstallBox.addEventListener("change", () => void changeUpdateOptions());
+  updateCheckBtn.addEventListener("click", () => void checkForUpdates());
+  onUpdate(renderUpdateInfo);
   testBtn.addEventListener("click", () => void playTest());
   refreshBtn.addEventListener("click", () => void loadDevices(true));
   syncControls();

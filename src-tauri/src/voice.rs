@@ -883,6 +883,27 @@ pub fn wake_display_enabled(app: &AppHandle) -> bool {
     hub(app).is_none_or(|h| lock(&h.settings).wake_display)
 }
 
+/// Opções de atualização: (verificar sozinho, instalar sem perguntar).
+pub fn update_options(app: &AppHandle) -> (bool, bool) {
+    hub(app).map_or((true, false), |h| {
+        let s = lock(&h.settings);
+        (s.auto_update_check, s.auto_update_install)
+    })
+}
+
+/// Grava as opções de atualização (atômico), sem mexer nos dispositivos de áudio.
+pub fn save_update_options(app: &AppHandle, check: bool, install: bool) -> Result<(), String> {
+    let h = hub(app).ok_or("O Spark ainda está iniciando.")?;
+    let path = settings_path(app).ok_or("Sem pasta de dados para salvar as configurações.")?;
+    let mut s = lock(&h.settings);
+    let mut new = s.clone();
+    new.auto_update_check = check;
+    new.auto_update_install = install;
+    settings::save(&path, &new)?;
+    *s = new;
+    Ok(())
+}
+
 /// Há uma interação por voz em curso (ouvindo, transcrevendo, falando ou conversa contínua)?
 /// Se o estado da conversa está momentaneamente travado por outra thread, assume que sim (conservador).
 pub fn interaction_active(app: &AppHandle) -> bool {
@@ -1009,7 +1030,10 @@ pub async fn set_settings(
     state: State<'_, VoiceHub>,
     settings: Settings,
 ) -> Result<(), String> {
-    let new = settings.normalized();
+    // As opções de atualização têm comandos próprios (`set_update_options`).
+    let new = settings
+        .normalized()
+        .keep_update_options(&lock(&state.settings));
     let check = new.clone();
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(id) = &check.output_device

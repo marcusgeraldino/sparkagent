@@ -198,6 +198,11 @@ pub fn ask_text(
     }
 }
 
+/// Há um turno em andamento (pergunta enviada e resposta ainda não concluída)?
+pub fn is_busy(app: &AppHandle) -> bool {
+    app.try_state::<Engine>().is_some_and(|e| e.0.lock().busy)
+}
+
 /// Cancela o turno em andamento (se houver), como o reset faz, sem tocar numa conversa ociosa.
 pub fn cancel_turn(app: &AppHandle) {
     if let Some(e) = app.try_state::<Engine>() {

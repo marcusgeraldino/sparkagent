@@ -47,6 +47,26 @@ Código aberto, sem telemetria.
    seu PC". Clique em **Mais informações → Executar assim mesmo**. Se preferir, confira o arquivo contra o código-fonte
    compilando você mesmo (veja abaixo).
 
+## Atualizações
+
+O Spark se atualiza sozinho. Ao iniciar (alguns segundos depois de abrir) e a cada 24 h enquanto estiver aberto, ele
+consulta `https://github.com/marcusgeraldino/sparkagent/releases/latest/download/latest.json`. Se houver versão nova:
+
+- aparece uma faixa discreta no overlay, "Spark vX.Y.Z disponível", com **Atualizar agora** e **Depois**, e um item
+  "Atualizar para vX.Y.Z" no menu da bandeja. **Depois** silencia aquela versão até o próximo início do Spark ou a
+  próxima checagem de 24 h;
+- **Atualizar agora** baixa em segundo plano (com progresso), confere a assinatura do pacote, instala (modo passivo,
+  sem administrador) e reabre o Spark. **Nunca reinicia no meio de uma conversa**: se houver pergunta em andamento,
+  voz ouvindo/falando ou uma confirmação pendente, ele espera terminar.
+
+Em **Configurações → Atualizações** (engrenagem do overlay): *Verificar atualizações automaticamente* (padrão
+ligado), *Instalar sem perguntar* (padrão desligado; instala sozinho só com o Spark ocioso e o overlay fechado), o botão
+**Verificar agora** e a versão instalada. Com a verificação desligada o Spark não consulta nada. Falhas de rede ou de
+assinatura só vão para o log; nunca travam o app. Detalhes de privacidade em [`PRIVACY.md`](PRIVACY.md).
+
+> **Quem está na v0.1.0 ou v0.1.1 precisa instalar a próxima versão manualmente** (baixando o instalador da página de
+> Releases): essas versões não têm o atualizador. A partir dela, as seguintes chegam automaticamente.
+
 Para desinstalar: Configurações do Windows → Aplicativos, ou o desinstalador na pasta de instalação. A desinstalação
 **não apaga seus dados** (configuração e modelos); veja "Onde ficam os dados".
 
@@ -80,9 +100,9 @@ desligar a proteção.
 Tudo em `%APPDATA%\com.spark.assistant` (normalmente `C:\Users\<você>\AppData\Roaming\com.spark.assistant`):
 
 - `config.json` (opcional): modelo (`"model": "haiku"`), caminho do Claude (`"claude_path"`), `confirmar_acoes`, etc.
-- `settings.json`: dispositivos de áudio escolhidos (`{ "output_device": null, "input_device": null, "wake_display": true }`;
+- `settings.json`: dispositivos de áudio e atualizações (`{ "output_device": null, "input_device": null, "wake_display": true, "auto_update_check": true, "auto_update_install": false }`;
   `null` = acompanhar o padrão do Windows; `wake_display` = acordar o monitor quando você chama o Spark, útil quando o som sai
-  pelo monitor e ele desliga sozinho). Normalmente mudado pela interface; apague o arquivo para voltar ao padrão.
+  pelo monitor e ele desliga sozinho; `auto_update_check`/`auto_update_install` = as duas opções de *Atualizações*). Normalmente mudado pela interface; apague o arquivo para voltar ao padrão.
 - `models\`: modelos de voz (~740 MB). **Para liberar o espaço, apague essa pasta**; o Spark baixa de novo se precisar.
 
 **Log**: `%LOCALAPPDATA%\com.spark.assistant\logs\spark.log` (até ~1 MB, com rotação). Mostra os dispositivos de áudio abertos
@@ -100,8 +120,15 @@ Visual Studio (C++) e WebView2.
 npm ci
 npm run build:sidecar     # compila spark-mcp e o copia para src-tauri/binaries (necessário uma vez para cargo/tauri)
 npm run tauri dev         # desenvolvimento
-npm run tauri build       # instalador NSIS em target/release/bundle/nsis/
+npm run build:local       # instalador NSIS em target/release/bundle/nsis/, SEM a chave do atualizador
 ```
+
+O `tauri.conf.json` liga `bundle.createUpdaterArtifacts`, e então `npm run tauri build` exige a chave privada do
+atualizador (`TAURI_SIGNING_PRIVATE_KEY` e `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, só existentes nos secrets da CI) para
+assinar o pacote e falha sem ela. Para compilar o instalador localmente sem a chave, use `npm run build:local`
+(equivale a `tauri build --bundles nsis --config src-tauri/tauri.local.conf.json`, que desliga os artefatos do
+atualizador). Esse instalador funciona normalmente; só não gera `.sig`/`latest.json`. Para testar o atualizador com um
+par de chaves de teste temporário: `npm run test:updater`.
 
 Testes e verificações (os mesmos da CI):
 

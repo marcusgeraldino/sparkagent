@@ -122,6 +122,27 @@
                 <button type="button" class="settings-btn" id="audio-refresh">Atualizar lista</button>
               </div>
             </section>
+            <section class="settings-section" aria-labelledby="updates-title">
+              <h3 class="settings-section-title" id="updates-title">Atualizações</h3>
+              <div class="settings-check">
+                <input type="checkbox" id="update-auto-check" aria-describedby="update-auto-check-help" />
+                <label for="update-auto-check">Verificar atualizações automaticamente</label>
+                <p class="settings-help" id="update-auto-check-help">
+                  Ao abrir e a cada 24 h, consulta o GitHub. Só isso é enviado: seu IP e o nome do programa.
+                </p>
+              </div>
+              <div class="settings-check">
+                <input type="checkbox" id="update-auto-install" aria-describedby="update-auto-install-help" />
+                <label for="update-auto-install">Instalar sem perguntar</label>
+                <p class="settings-help" id="update-auto-install-help">
+                  Instala sozinho só com o Spark ocioso e esta janela fechada.
+                </p>
+              </div>
+              <div class="settings-foot">
+                <p class="settings-inuse" id="update-info">Versão atual: —</p>
+                <button type="button" class="settings-btn" id="update-check">Verificar agora</button>
+              </div>
+            </section>
           </div>
           <p class="settings-feedback" id="settings-feedback" role="status" hidden></p>
         </section>
@@ -183,6 +204,13 @@
       <div class="download" id="download" hidden>
         <span class="download-text" id="download-text"></span>
         <span class="download-bar" id="download-bar"><i id="download-fill"></i></span>
+      </div>
+
+      <div class="update" id="update" role="status" hidden>
+        <span class="update-text" id="update-text"></span>
+        <span class="download-bar" id="update-bar" hidden><i id="update-fill"></i></span>
+        <button type="button" class="update-btn primary" id="update-now">Atualizar agora</button>
+        <button type="button" class="update-btn" id="update-later">Depois</button>
       </div>
 
       <footer class="footer">

@@ -112,8 +112,58 @@ Valores padrão no código, sobrescritos opcionalmente por `%APPDATA%\com.spark.
   `package.json` de `@anthropic-ai/claude-code` (`.exe` nativo ou `node` + JS). Último recurso: `npm root -g`.
 - **NSIS:** instalação por usuário (`currentUser`), pt-BR e inglês, atalho no menu Iniciar. O desinstalador remove só o
   que o instalador pôs; `%APPDATA%\com.spark.assistant` (config e modelos) é mantido.
-- **CI/Release:** `.github/workflows/build.yml`: verificação em push/PR; em tag `v*`, se passar, Release em rascunho. Assinatura SignPath ainda
+- **CI/Release:** `.github/workflows/build.yml`: verificação em push/PR; em tag `v*`, se passar, Release em rascunho com `.sig` e `latest.json` do atualizador (ver "Atualizações"). Assinatura SignPath ainda
   não ativa (passos documentados no `build.yml`).
+
+## Atualizações (`src-tauri/src/updater.rs`, `tauri-plugin-updater`)
+
+`updater::Machine` é a lógica pura (relógio vindo de fora, testada sem Tauri nem rede); o resto liga a máquina ao plugin,
+à bandeja e à interface. Um laço de fundo (passo de 5 s, acordado por `Notify`) decide `Check`/`Download`/`Install`.
+
+- **Agenda:** primeira verificação 25 s depois da partida; depois a cada 24 h (só com `auto_update_check`; "Verificar
+  agora" ignora a opção). Toda verificação desfaz o "Depois". Falha automática: só log (e só tenta de novo em 24 h).
+- **Fases (`phase`):** `idle` → `checking` → `available` → `downloading` → `ready` → `installing` (o plugin encerra o
+  processo e o instalador NSIS, modo `passive`, reabre o Spark). Falha de download/instalação volta a `available` com
+  `message` e **não** é repetida sozinha até a próxima verificação.
+- **Quando instala:** o download nunca interrompe nada. O reinício (`Install`) só ocorre com **nenhum** turno do motor
+  (`engine::is_busy`), voz ativa (`voice::interaction_active`: ouvindo, transcrevendo, falando ou conversa contínua) nem
+  confirmação pendente (`confirm::has_pending`), e depois de 3 s seguidos de calma. Com "Atualizar agora" o pedido fica
+  em espera (`waiting: true`) até lá. Com `auto_update_install` exige ainda o **overlay oculto**; uma versão silenciada por
+  "Depois" não é instalada sozinha. Antes de o instalador assumir, `on_before_exit` fecha display/voz/motor como o `Exit`.
+- **Segurança:** a assinatura minisign do pacote é verificada pelo plugin contra a chave pública do `tauri.conf.json`
+  (`plugins.updater.pubkey`). A chave privada só existe nos secrets da CI. Endpoint:
+  `https://github.com/marcusgeraldino/sparkagent/releases/latest/download/latest.json` (só enxerga Releases publicadas).
+  Em builds de **debug**, `SPARK_UPDATE_ENDPOINT`/`SPARK_UPDATE_PUBKEY` apontam para um servidor de teste (ignorados em release).
+- **Capability:** a interface NÃO chama o plugin; só os comandos abaixo. `capabilities/default.json` não ganha `updater:*`.
+
+| Comando | Args | Efeito |
+|---|---|---|
+| `update_status` | — | `Promise<UpdateStatus>` |
+| `update_check` | — | "Verificar agora" (também com a opção desligada); devolve o `UpdateStatus` final (erro em `message`) |
+| `update_install` | — | "Atualizar agora": baixa, valida e instala quando o Spark estiver ocioso; devolve o estado |
+| `update_dismiss` | — | "Depois": silencia a versão até o próximo início/verificação |
+| `set_update_options` | `autoCheck: bool, autoInstall: bool` | grava em `settings.json` (atômico) |
+
+`UpdateStatus = { current: string, phase: "idle"|"checking"|"available"|"downloading"|"ready"|"installing", version: string|null,
+notes: string|null, banner: bool, waiting: bool, downloaded: u64, total: u64|null, up_to_date: bool, message: string|null }`.
+`banner` = mostrar a faixa (versão nova não silenciada, ou atualização já pedida em andamento).
+
+| Evento | Payload |
+|---|---|
+| `spark://update` | `UpdateStatus`; emitido a cada mudança (incluindo progresso do download, a cada 1 %) |
+
+**Bandeja:** com versão nova, o item "Atualizar para vX.Y.Z" entra no menu (dispara `update_install`, vira "Baixando…"/
+"Instalando…" desabilitado) e o tooltip passa a "Spark — atualização vX disponível". Não há notificação do sistema.
+
+**Release (CI):** `bundle.createUpdaterArtifacts: true`; o passo de build do job `release` recebe `TAURI_SIGNING_PRIVATE_KEY`
+e `_PASSWORD` dos secrets, e a `tauri-action` (`uploadUpdaterJson`, `updaterJsonPreferNsis`, `uploadUpdaterSignatures`) anexa o
+`.sig` e o `latest.json` à Release em rascunho. O `check` não vê os secrets nem roda `tauri build`. Build local sem a chave:
+`npm run build:local` (`src-tauri/tauri.local.conf.json`). Com a SignPath, o `.sig` precisa ser gerado sobre o instalador
+**já assinado** (nota no `build.yml`).
+
+**Teste do fluxo real:** `npm run test:updater` gera chaves de TESTE temporárias, assina um instalador falso 99.0.0, serve
+manifestos locais e roda `src-tauri/tests/updater_e2e.rs`: o plugin detecta, baixa e valida a assinatura (recusa pacote
+adulterado e chave pública trocada); para antes de instalar.
 
 ## Pendências conhecidas
 
@@ -168,9 +218,12 @@ Configurações persistentes em `%APPDATA%\com.spark.assistant\settings.json` (s
 ausente ou corrompido = padrão do Windows):
 
 ```json
-{ "output_device": null, "input_device": null, "wake_display": true }
+{ "output_device": null, "input_device": null, "wake_display": true, "auto_update_check": true, "auto_update_install": false }
 ```
 `wake_display` (padrão `true`; arquivos antigos sem o campo ficam ligados): acordar o monitor ao chamar o Spark (abaixo).
+`auto_update_check` (padrão `true`) e `auto_update_install` (padrão `false`): ver "Atualizações". Arquivos antigos sem esses
+campos ficam com os padrões. `set_settings` **preserva** as duas opções de atualização já gravadas (o painel de áudio envia o
+objeto inteiro e não pode desfazê-las); elas só mudam por `set_update_options`.
 
 | Comando | Args | Efeito |
 |---|---|---|

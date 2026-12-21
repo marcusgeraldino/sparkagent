@@ -4,7 +4,8 @@
 no accounts or servers of its own. Data leaves your computer only because of something you do: (1) your questions
 (typed text, or the local transcription of what you said) are sent to Anthropic through your own Claude Code CLI, under
 Anthropic's terms and privacy policy; (2) web searches/page fetches that Claude performs to answer you; (3) the one-time
-download of the voice models from GitHub. Microphone audio is processed locally (wake word, speech recognition and
+download of the voice models from GitHub; (4) a periodic check for new versions on GitHub (can be turned off in
+Settings → Updates). Microphone audio is processed locally (wake word, speech recognition and
 speech synthesis are offline) and is never recorded to disk or sent anywhere.
 
 ---
@@ -31,6 +32,15 @@ Os dados só saem por uma ação sua, e sempre por um destes caminhos:
    `https://github.com/k2-fsa/sherpa-onnx/releases/download/...` (palavra de ativação, detecção de voz, transcrição e
    voz sintética). O GitHub vê o seu endereço IP, como em qualquer download. Nada é enviado além da requisição. Os
    arquivos têm tamanho e formato verificados antes de serem usados. Não usamos o Hugging Face.
+
+4. **Verificação de atualizações.** Ao iniciar e a cada 24 h, o Spark consulta
+   `https://github.com/marcusgeraldino/sparkagent/releases/latest/download/latest.json` para saber se há versão nova
+   e, se você mandar atualizar (ou ligar "Instalar sem perguntar"), baixa o instalador da Release. O GitHub vê o seu
+   endereço IP e o User-Agent do atualizador (`tauri-plugin-updater/<versão>`), como em qualquer download; nenhum
+   identificador, versão instalada, dado da conta ou de uso é enviado. O pacote baixado só é instalado se a assinatura
+   confere com a chave pública embutida no Spark. **Dá para desligar**: Configurações → Atualizações → "Verificar
+   atualizações automaticamente" (então o Spark não faz essa consulta; o botão "Verificar agora" a faz só quando você
+   clica).
 
 Nenhum outro acesso à rede é feito pelo Spark.
 
