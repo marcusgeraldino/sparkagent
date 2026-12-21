@@ -1,15 +1,16 @@
-/* Overlay do Spark: janela transparente, cartão escuro com acento âmbar. */
+/* Overlay do Spark: janela transparente, cartão escuro com acento azul. */
 
 :root {
   color-scheme: dark;
   --card-bg: rgba(20, 20, 24, 0.96);
   --border: rgba(255, 255, 255, 0.08);
   --text: #f2f2f4;
-  --muted: #8b8b96;
-  --faint: #6d6d78;
-  --accent: #ffa630;
-  --accent-strong: #ff7a1a;
-  --ok: #5ee39a;
+  --muted: #a0a0ad;
+  --faint: #9696a4;
+  --accent: #76deff;
+  --warning: #ffa630;
+  --accent-strong: #55baff;
+  --ok: #76deff;
   --danger: #ff5f5f;
   --font: "Segoe UI Variable", "Segoe UI Variable Text", system-ui, -apple-system, "Segoe UI", sans-serif;
 
@@ -66,18 +67,10 @@ body {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 16px 18px 12px;
+  padding: 10px 18px;
   border-bottom: 1px solid var(--border);
 }
 
-.spark-mark {
-  flex: none;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: radial-gradient(circle at 35% 35%, #fff6d6, var(--accent) 45%, var(--accent-strong));
-  box-shadow: 0 0 12px rgba(255, 166, 48, 0.6);
-}
 
 #prompt {
   flex: 1;
@@ -95,7 +88,7 @@ body {
 
 #prompt::placeholder {
   color: var(--muted);
-  opacity: 0.8;
+  opacity: 1;
 }
 
 /* Microfone */
@@ -132,11 +125,11 @@ body {
 
 .mic.active {
   color: var(--accent);
-  border-color: rgba(255, 166, 48, 0.45);
+  border-color: rgba(118, 222, 255, 0.45);
 }
 
 .mic.listening {
-  background: rgba(255, 166, 48, 0.15);
+  background: rgba(118, 222, 255, 0.15);
   animation: mic-pulse 1.2s ease-in-out infinite;
 }
 
@@ -277,7 +270,7 @@ body {
 }
 
 .kind-tool .dot {
-  box-shadow: 0 0 8px rgba(255, 166, 48, 0.7);
+  box-shadow: 0 0 8px rgba(118, 222, 255, 0.7);
 }
 
 .kind-thinking .dot,
@@ -292,7 +285,7 @@ body {
 .kind-listening .dot {
   background: var(--accent);
   animation: pulse 0.8s ease-in-out infinite;
-  box-shadow: 0 0 8px rgba(255, 166, 48, 0.7);
+  box-shadow: 0 0 8px rgba(118, 222, 255, 0.7);
 }
 
 .kind-speaking .dot {
@@ -385,7 +378,7 @@ body {
 }
 
 .kind-unavailable .dot {
-  background: #6b6b75;
+  background: var(--danger);
 }
 
 /* Três pontos animados para "pensando" / "iniciando" */
@@ -412,6 +405,188 @@ body {
 
 .dots i:nth-child(3) {
   animation-delay: 0.3s;
+}
+
+/* Aguardando confirmação (indicador) */
+.kind-confirm .dot {
+  background: var(--warning);
+  animation: pulse 0.9s ease-in-out infinite;
+  box-shadow: 0 0 8px rgba(255, 166, 48, 0.7);
+}
+
+.kind-confirm {
+  color: var(--text);
+}
+
+/* Cartão de confirmação: fica abaixo da resposta, dentro da área rolável .answer */
+.confirm-slot {
+  margin-top: 12px;
+}
+
+.confirm-card {
+  --accent: var(--warning);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 166, 48, 0.4);
+  background: rgba(255, 166, 48, 0.07);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.confirm-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.confirm-icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--accent);
+}
+
+.confirm-title {
+  margin: 0;
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+/* Detalhe técnico (URL, caminho, app): monoespaçado, até ~3 linhas com rolagem */
+.confirm-detail {
+  margin: 0;
+  max-height: 4.35em;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.confirm-note {
+  margin: 0;
+  font-size: 12px;
+  color: #ffd38a;
+  overflow-wrap: anywhere;
+}
+
+.confirm-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 2px;
+  min-width: 0;
+}
+
+.confirm-hint {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.confirm-timer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--faint);
+  white-space: nowrap;
+}
+
+.confirm-bar {
+  position: relative;
+  display: block;
+  width: 72px;
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.confirm-bar i {
+  position: absolute;
+  inset: 0;
+  display: block;
+  border-radius: 2px;
+  background: var(--accent);
+  transform-origin: 0 50%;
+  transition: transform 250ms linear;
+}
+
+.confirm-actions {
+  display: flex;
+  gap: 8px;
+  flex: none;
+}
+
+.confirm-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: border-color 0.2s, background-color 0.2s, opacity 0.2s;
+}
+
+.confirm-btn:hover:not(:disabled) {
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.confirm-btn.primary {
+  border-color: rgba(255, 166, 48, 0.55);
+  background: var(--accent);
+  color: #1a1206;
+  font-weight: 600;
+}
+
+.confirm-btn.primary:hover:not(:disabled) {
+  background: #ffb75a;
+}
+
+.confirm-btn kbd {
+  font: inherit;
+  font-size: 11px;
+  opacity: 0.7;
+}
+
+.confirm-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.confirm-btn:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Resultado curto após a decisão (~2 s) */
+.confirm-result {
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 /* Rodapé */
@@ -468,10 +643,10 @@ body {
 @keyframes mic-pulse {
   0%,
   100% {
-    box-shadow: 0 0 0 0 rgba(255, 166, 48, 0.5);
+    box-shadow: 0 0 0 0 rgba(118, 222, 255, 0.5);
   }
   50% {
-    box-shadow: 0 0 0 6px rgba(255, 166, 48, 0);
+    box-shadow: 0 0 0 6px rgba(118, 222, 255, 0);
   }
 }
 
@@ -495,5 +670,11 @@ body {
   *::before,
   *::after {
     animation: none !important;
+    transition: none !important;
   }
 }
+
+/* Nodal leaves room for the answer in the 680 × 420 overlay. */
+.empty { display:flex; flex-direction:column; align-items:center; justify-content:center; min-height:174px; gap:8px; text-align:center; }
+.empty p { margin:0; }
+.nodal.nodal-large { width:116px; height:116px; }

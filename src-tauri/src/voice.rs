@@ -34,6 +34,24 @@ pub struct VoiceStatus {
     pub detail: Option<String>,
 }
 
+/// Etapa da confirmação por voz de uma ação.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfirmStage {
+    /// Esperando a frase em curso terminar.
+    Waiting,
+    /// Falando a pergunta.
+    Title,
+    /// Escutando a resposta (sem palavra de ativação).
+    Listening,
+}
+
+/// Confirmação (id do `spark://confirm`) que está sendo conduzida por voz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConfirmVoice {
+    id: u64,
+    stage: ConfirmStage,
+}
+
 /// Máquina de estados da conversa por voz. É PURA (sem IO) e vive atrás de UM mutex
 /// (`VoiceHub::conv`): validar e agir acontecem juntos, sob o mesmo lock.
 ///
@@ -56,6 +74,8 @@ struct Conv {
     pending_cancels: u32,
     /// Invalida retomadas agendadas.
     resume_gen: u64,
+    /// Confirmação de ação conduzida por voz (pergunta falada + uma escuta).
+    confirm: Option<ConfirmVoice>,
 }
 
 impl Conv {
@@ -66,6 +86,7 @@ impl Conv {
         self.end_requested = false;
         self.speak_turn = 0;
         self.resume_gen += 1;
+        self.confirm = None;
         self.session
     }
 
@@ -81,6 +102,7 @@ impl Conv {
         self.end();
         self.session += 1;
         self.speak_turn = 0;
+        self.confirm = None;
         if voice_will_confirm {
             self.pending_cancels += 1;
         }
@@ -89,7 +111,65 @@ impl Conv {
     /// Chegou um `Cancelled`. `true` se não sobrou sessão nem cancelamento pendente (publicar Idle).
     fn on_cancelled(&mut self) -> bool {
         self.pending_cancels = self.pending_cancels.saturating_sub(1);
-        self.pending_cancels == 0 && !self.conversation
+        // Com um turno em andamento (`speak_turn`) o estado publicado também volta a Idle: é o caso
+        // da escuta de confirmação abandonada (o usuário respondeu por clique/teclado).
+        self.pending_cancels == 0 && (!self.conversation || self.speak_turn != 0)
+    }
+
+    /// Começa a conduzir a confirmação `id` por voz, se `turn_id` é o turno falado.
+    fn confirm_begin(&mut self, id: u64, turn_id: u64) -> bool {
+        if self.is_speak_turn(turn_id) && self.pending_cancels == 0 {
+            self.confirm = Some(ConfirmVoice {
+                id,
+                stage: ConfirmStage::Waiting,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A confirmação `id` ainda é a conduzida por voz?
+    fn confirm_alive(&self, id: u64) -> bool {
+        self.confirm.is_some_and(|c| c.id == id)
+    }
+
+    /// Avança a etapa; `false` se a confirmação não é mais a vigente (cancelada/resolvida).
+    fn confirm_advance(&mut self, id: u64, stage: ConfirmStage) -> bool {
+        match self.confirm.as_mut() {
+            Some(c) if c.id == id => {
+                c.stage = stage;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A confirmação terminou por outra via: devolve a etapa em que estava.
+    fn confirm_end(&mut self, id: u64) -> Option<ConfirmStage> {
+        match self.confirm {
+            Some(c) if c.id == id => {
+                self.confirm = None;
+                Some(c.stage)
+            }
+            _ => None,
+        }
+    }
+
+    /// Chegou uma transcrição/silêncio: se a confirmação está escutando, é a resposta dela.
+    fn confirm_take_listening(&mut self) -> Option<u64> {
+        match self.confirm {
+            Some(c) if c.stage == ConfirmStage::Listening => {
+                self.confirm = None;
+                Some(c.id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Abandona a escuta de confirmação: o `Cancelled` correspondente ainda vai chegar.
+    fn soft_cancel(&mut self) {
+        self.pending_cancels += 1;
     }
 
     /// Eventos de sessão ainda não confirmados como cancelados: devem ser ignorados.
@@ -379,6 +459,13 @@ fn on_voice_event(app: &AppHandle, ev: VoiceEvent) {
         VoiceEvent::Transcript(text) => on_transcript(app, &h, text),
         // Silêncio depois de começar a ouvir: encerra a conversa contínua.
         VoiceEvent::NoSpeech => {
+            // Silêncio na escuta de confirmação = negado; a conversa continua.
+            let answering = lock(&h.conv).confirm_take_listening();
+            if let Some(id) = answering {
+                h.set_status(app, VoiceState::Idle, None);
+                crate::confirm::answer_by_voice(app, id, "");
+                return;
+            }
             lock(&h.conv).end();
             h.set_status(app, VoiceState::Idle, None);
         }
@@ -401,6 +488,22 @@ fn on_voice_event(app: &AppHandle, ev: VoiceEvent) {
 }
 
 fn on_transcript(app: &AppHandle, h: &VoiceHub, text: String) {
+    // Escuta de confirmação: a transcrição é a resposta sim/não e NÃO vira pergunta ao motor.
+    let answering = lock(&h.conv).confirm_take_listening();
+    if let Some(id) = answering {
+        h.set_status(app, VoiceState::Idle, None);
+        // O KWS não roda durante a escuta: "Spark" aqui é a palavra de ativação = cancelar o turno
+        // (negado `cancelado`), sem passar pelo matcher, e voltar a ouvir como no WakeWord.
+        if crate::confirm::mentions_wake_word(&text) {
+            lock(&h.conv).speak_turn = 0;
+            crate::engine::cancel_turn(app);
+            crate::confirm::deny_by_wake_word(app, id);
+            listen_now(app);
+            return;
+        }
+        crate::confirm::answer_by_voice(app, id, &text);
+        return;
+    }
     let Some(session) = lock(&h.conv).accept_transcript() else {
         h.set_status(app, VoiceState::Idle, None);
         return;
@@ -555,6 +658,80 @@ fn maybe_resume(app: &AppHandle) {
 }
 
 // ───────────────────────── API para lib.rs e comandos ─────────────────────────
+
+// ───────────────────────── confirmação de ações por voz ─────────────────────────
+
+/// Intervalo de checagem enquanto espera a fala terminar.
+const CONFIRM_POLL: Duration = Duration::from_millis(60);
+
+/// Se o turno `turn_id` é de voz, conduz a confirmação `id`: termina a frase em curso, fala o
+/// `titulo` e escuta UMA resposta (a transcrição vai para [`crate::confirm::answer_by_voice`]).
+pub fn start_confirm(app: &AppHandle, id: u64, turn_id: u64, titulo: &str) {
+    let Some(h) = hub(app) else { return };
+    if h.voice().is_none() || !lock(&h.conv).confirm_begin(id, turn_id) {
+        return;
+    }
+    let app = app.clone();
+    let titulo = titulo.to_owned();
+    tauri::async_runtime::spawn(async move { run_confirm(app, id, titulo).await });
+}
+
+/// Espera a fala acabar. `false` se a confirmação deixou de existir no meio.
+async fn wait_quiet(h: &VoiceHub, v: &Voice, id: u64) -> bool {
+    loop {
+        if !lock(&h.conv).confirm_alive(id) {
+            return false;
+        }
+        if !v.is_speaking() {
+            return true;
+        }
+        tokio::time::sleep(CONFIRM_POLL).await;
+    }
+}
+
+async fn run_confirm(app: AppHandle, id: u64, titulo: String) {
+    let Some(h) = hub(&app) else { return };
+    let Some(v) = h.voice() else { return };
+    v.speak_end(); // fecha a frase que o modelo estava dizendo (se houver)
+    if !wait_quiet(&h, &v, id).await {
+        return;
+    }
+    {
+        let mut c = lock(&h.conv);
+        if !c.confirm_advance(id, ConfirmStage::Title) {
+            return;
+        }
+        v.speak(&format!("{titulo} "));
+        v.speak_end();
+    }
+    if !wait_quiet(&h, &v, id).await {
+        return;
+    }
+    let mut c = lock(&h.conv);
+    if c.confirm_advance(id, ConfirmStage::Listening) {
+        v.listen();
+    }
+}
+
+/// A confirmação `id` terminou (clique, teclado, tempo, cancelamento): a voz para de falar/escutar por ela.
+pub fn confirm_ended(app: &AppHandle, id: u64) {
+    let Some(h) = hub(app) else { return };
+    let mut c = lock(&h.conv);
+    match c.confirm_end(id) {
+        Some(ConfirmStage::Title) => {
+            if let Some(v) = h.voice() {
+                v.stop_speaking();
+            }
+        }
+        Some(ConfirmStage::Listening) => {
+            if let Some(v) = h.voice() {
+                c.soft_cancel();
+                v.cancel();
+            }
+        }
+        _ => {}
+    }
+}
 
 /// Começa a ouvir agora (segurar o atalho ou botão). Devolve a sessão iniciada
 /// (`None` se não há voz carregada).
@@ -742,6 +919,64 @@ mod tests {
         assert!(c.register_turn(s2, 6));
         assert!(!c.finish_turn(5), "e não afeta o turno novo");
         assert!(c.finish_turn(6));
+    }
+
+    #[test]
+    fn confirm_only_for_voice_turn() {
+        let (mut c, s) = started();
+        assert!(!c.confirm_begin(1, 7), "turno que não é de voz");
+        c.register_turn(s, 7);
+        assert!(c.confirm_begin(1, 7));
+        assert!(c.confirm_alive(1));
+        assert!(c.confirm_advance(1, ConfirmStage::Title));
+        assert!(!c.confirm_advance(2, ConfirmStage::Title), "id errado");
+        assert_eq!(c.confirm_take_listening(), None, "ainda falando a pergunta");
+        assert!(c.confirm_advance(1, ConfirmStage::Listening));
+        assert_eq!(c.confirm_take_listening(), Some(1));
+        assert_eq!(c.confirm_take_listening(), None, "uma única escuta");
+        assert!(!c.confirm_alive(1));
+    }
+
+    #[test]
+    fn confirm_ended_reports_stage_once() {
+        let (mut c, s) = started();
+        c.register_turn(s, 7);
+        c.confirm_begin(5, 7);
+        c.confirm_advance(5, ConfirmStage::Listening);
+        assert_eq!(c.confirm_end(4), None);
+        assert_eq!(c.confirm_end(5), Some(ConfirmStage::Listening));
+        assert_eq!(c.confirm_end(5), None);
+    }
+
+    #[test]
+    fn confirm_dropped_by_new_session_or_cancel() {
+        let (mut c, s) = started();
+        c.register_turn(s, 7);
+        c.confirm_begin(1, 7);
+        c.start(); // wake word / atalho: nova sessão
+        assert!(!c.confirm_alive(1));
+        let s = c.session;
+        c.register_turn(s, 8);
+        c.confirm_begin(2, 8);
+        c.cancel(true);
+        assert!(!c.confirm_alive(2));
+        assert!(
+            !c.confirm_begin(3, 8),
+            "sessão cancelada não confirma por voz"
+        );
+    }
+
+    #[test]
+    fn soft_cancel_returns_to_idle_during_turn() {
+        let (mut c, s) = started();
+        c.register_turn(s, 7);
+        c.soft_cancel();
+        assert!(c.stale(), "transcrição da escuta abandonada é descartada");
+        assert!(
+            c.on_cancelled(),
+            "turno em andamento e nada ouvindo: publicar Idle"
+        );
+        assert!(c.conversation, "a conversa continua");
     }
 
     #[test]

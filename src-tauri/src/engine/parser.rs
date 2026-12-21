@@ -17,6 +17,9 @@ pub enum Parsed {
     Init,
     Delta(String),
     ToolStart(String),
+    /// Mensagem `assistant` completa: os `tool_use` (nome, `input` completo) dela. Sai no stdout ANTES de
+    /// o claude executar a ferramenta (verificado no stream real: vem antes do `tool_result`).
+    ToolCalls(Vec<(String, Value)>),
     Result(TurnResult),
     Other,
 }
@@ -40,6 +43,7 @@ pub fn parse_line(line: &str) -> Parsed {
         }
         Some("stream_event") => parse_stream_event(v.get("event")),
         Some("result") => Parsed::Result(parse_result(&v)),
+        Some("assistant") => parse_assistant(&v),
         _ => Parsed::Other,
     }
 }
@@ -68,6 +72,26 @@ fn parse_stream_event(event: Option<&Value>) -> Parsed {
             }
         }
         _ => Parsed::Other,
+    }
+}
+
+fn parse_assistant(v: &Value) -> Parsed {
+    let calls: Vec<(String, Value)> = v
+        .pointer("/message/content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+        .filter_map(|b| {
+            let name = b.get("name").and_then(Value::as_str)?;
+            let input = b.get("input").cloned().unwrap_or(Value::Null);
+            Some((name.to_owned(), input))
+        })
+        .collect();
+    if calls.is_empty() {
+        Parsed::Other
+    } else {
+        Parsed::ToolCalls(calls)
     }
 }
 
@@ -116,6 +140,23 @@ mod tests {
             Parsed::ToolStart("mcp__spark__abrir_app".into())
         );
         let l = r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text","text":""}}}"#;
+        assert_eq!(parse_line(l), Parsed::Other);
+    }
+
+    #[test]
+    fn assistant_tool_calls_with_full_input() {
+        let l = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"},{"type":"tool_use","id":"t1","name":"mcp__spark__abrir_app","input":{"alvo":"https://exemplo.com"}},{"type":"tool_use","id":"t2","name":"WebFetch","input":{"url":"u"}}]}}"#;
+        assert_eq!(
+            parse_line(l),
+            Parsed::ToolCalls(vec![
+                (
+                    "mcp__spark__abrir_app".into(),
+                    serde_json::json!({"alvo":"https://exemplo.com"})
+                ),
+                ("WebFetch".into(), serde_json::json!({"url":"u"})),
+            ])
+        );
+        let l = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"oi"}]}}"#;
         assert_eq!(parse_line(l), Parsed::Other);
     }
 

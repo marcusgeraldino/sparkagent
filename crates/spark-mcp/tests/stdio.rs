@@ -7,6 +7,8 @@ use std::process::{Command, Stdio};
 #[test]
 fn lista_as_ferramentas() {
     let mut filho = Command::new(env!("CARGO_BIN_EXE_spark-mcp"))
+        .env_remove("SPARK_CONFIRM_PIPE")
+        .env_remove("SPARK_CONFIRM_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -57,6 +59,21 @@ fn lista_as_ferramentas() {
     enviar(
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
         "name":"abrir_app","arguments":{"alvo":"a & b"}}}),
+    );
+    let r = ler();
+    assert_eq!(r["result"]["isError"], true, "{r}");
+
+    // Fail-closed: alvo válido e volume válido, mas sem canal de confirmação nada é executado.
+    enviar(
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+        "name":"abrir_app","arguments":{"alvo":"calculadora"}}}),
+    );
+    let r = ler();
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    assert!(r.to_string().contains("não foi confirmada"), "{r}");
+    enviar(
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
+        "name":"definir_volume","arguments":{"nivel":50}}}),
     );
     let r = ler();
     assert_eq!(r["result"]["isError"], true, "{r}");

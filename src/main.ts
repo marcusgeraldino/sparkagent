@@ -1,5 +1,7 @@
+/// <reference types="vite/client" />
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { initNodal } from "./nodal-renderer.js";
 
 // Contrato com o núcleo: ver docs/ARCHITECTURE.md.
 type EngineState = "starting" | "ready" | "busy" | "error" | "unavailable";
@@ -16,6 +18,22 @@ type VoiceLevelEvent = { level: number };
 type VoiceTurnEvent = { turn_id: number; text: string };
 type ModelEvent = { id: string; downloaded: number; total: number | null; done: boolean };
 
+// Confirmação de ação sensível (contrato com o núcleo, ver docs/ARCHITECTURE.md).
+type ConfirmAction = "abrir_url" | "abrir_app" | "abrir_pasta" | "abrir_configuracoes" | "definir_volume";
+type ConfirmRequest = {
+  id: number;
+  turn_id: number;
+  acao: ConfirmAction;
+  titulo: string;
+  detalhe: string;
+  expira_ms: number;
+};
+type ConfirmEndEvent = {
+  id: number;
+  aprovado: boolean;
+  motivo: "usuario" | "voz" | "tempo" | "cancelado";
+};
+
 type Kind =
   | "starting"
   | "ready"
@@ -25,7 +43,8 @@ type Kind =
   | "unavailable"
   | "listening"
   | "transcribing"
-  | "speaking";
+  | "speaking"
+  | "confirm";
 interface Indicator {
   kind: Kind;
   label: string;
@@ -39,6 +58,24 @@ function el<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
   if (node === null) throw new Error(`Elemento #${id} não encontrado`);
   return node as T;
+}
+
+const nodalEls = document.querySelectorAll<HTMLElement>(".nodal");
+initNodal();
+
+// The status indicator is the single source of truth; no independent state clock.
+function renderNodal(kind: Kind, tool: string | null): void {
+  const toolKind = /^(WebSearch|WebFetch)$/i.test(tool ?? "") ? "web" : "action";
+  for (const mascot of nodalEls) {
+    // Avoid restarting the entry/glitch animation on streamed text updates.
+    if (mascot.dataset.state !== kind) mascot.dataset.state = kind;
+    if (mascot.dataset.tool !== toolKind) mascot.dataset.tool = toolKind;
+  }
+  document.documentElement.style.setProperty("--voice-level", kind === "listening" ? smoothLevel.toFixed(3) : "0");
+}
+
+function syncMotion(focused = document.hasFocus()): void {
+  document.documentElement.dataset.motion = document.visibilityState === "visible" && focused ? "running" : "paused";
 }
 
 const input = el<HTMLInputElement>("prompt");
@@ -60,6 +97,18 @@ const downloadText = el<HTMLElement>("download-text");
 const downloadBar = el<HTMLElement>("download-bar");
 const downloadFill = el<HTMLElement>("download-fill");
 const modelEl = el<HTMLElement>("model");
+const confirmCardEl = el<HTMLElement>("confirm-card");
+const confirmTitleEl = el<HTMLElement>("confirm-title");
+const confirmDetailEl = el<HTMLElement>("confirm-detail");
+const confirmNoteEl = el<HTMLElement>("confirm-note");
+const confirmBarEl = el<HTMLElement>("confirm-bar");
+const confirmTimeEl = el<HTMLElement>("confirm-time");
+const confirmNoBtn = el<HTMLButtonElement>("confirm-no");
+const confirmOkBtn = el<HTMLButtonElement>("confirm-ok");
+const confirmResultEl = el<HTMLElement>("confirm-result");
+
+const CONFIRM_LOCK_MS = 700; // Enter e os botões só depois disso (evita confirmar digitando em outro app)
+const CONFIRM_RESULT_MS = 2000; // tempo em que a linha de resultado fica visível
 
 interface Session {
   engine: EngineStatus | null;
@@ -72,7 +121,21 @@ interface Session {
   question: string;
   answer: string;
   errorMsg: string | null;
+  confirm: PendingConfirm | null; // cartão de confirmação aberto (só um por vez)
 }
+
+// Cartão aberto: `sent` após o clique/tecla (uma vez só); `unlocked` após a janela de 700 ms.
+interface PendingConfirm {
+  req: ConfirmRequest;
+  deadline: number; // epoch ms em que expira (Date.now() + expira_ms)
+  sent: boolean;
+  unlocked: boolean;
+  // Aprovação exige uma pressão nova: true se Enter não estava pressionado ao abrir, ou após um keyup de Enter.
+  approveArmed: boolean;
+}
+
+// Enter pressionado agora (keydown visto e keyup não). Usado para não aprovar com Enter segurado de antes.
+let enterHeld = false;
 
 const session: Session = {
   engine: null,
@@ -85,6 +148,7 @@ const session: Session = {
   question: "",
   answer: "",
   errorMsg: null,
+  confirm: null,
 };
 
 // Geração: incrementa a cada envio por texto, a cada voice-turn e a cada reset bem-sucedido.
@@ -127,7 +191,7 @@ function isVoiceBusy(state: VoiceState): boolean {
   return state === "listening" || state === "transcribing" || state === "speaking";
 }
 
-// Prioridade: erro > ouvindo > transcrevendo > ferramenta > pensando > falando > pronto.
+// Prioridade: erro > aguardando confirmação > ouvindo > transcrevendo > ferramenta > pensando > falando > pronto.
 function indicator(): Indicator {
   const e = session.engine;
   const v = voiceView();
@@ -135,6 +199,7 @@ function indicator(): Indicator {
   if (e?.state === "unavailable") return ind("unavailable", e.detail ?? "indisponível", e.detail ?? "");
   if (e?.state === "error") return ind("error", "erro", e.detail ?? "");
   if (v.state === "error") return ind("error", "erro", v.detail ?? "");
+  if (session.confirm !== null) return ind("confirm", "aguardando confirmação");
   if (v.state === "listening") return ind("listening", "ouvindo");
   if (v.state === "transcribing") return ind("transcribing", "transcrevendo");
   if (session.turnActive) {
@@ -151,6 +216,7 @@ function render(): void {
   const nearBottom = answerEl.scrollHeight - answerEl.scrollTop - answerEl.clientHeight < 48;
 
   const i = indicator();
+  renderNodal(i.kind, session.tool);
   statusEl.className = `status kind-${i.kind}`;
   statusEl.title = i.title;
   statusText.textContent = i.label;
@@ -197,6 +263,8 @@ function render(): void {
   errorEl.hidden = session.errorMsg === null;
   errorEl.textContent = session.errorMsg ?? "";
   modelEl.textContent = session.engine?.model ?? "";
+
+  renderConfirm();
 
   if (session.turnActive && nearBottom) answerEl.scrollTop = answerEl.scrollHeight;
 }
@@ -306,8 +374,10 @@ async function resetConversation(): Promise<void> {
 
 async function hideOverlay(): Promise<void> {
   try {
+    document.documentElement.dataset.motion = "paused";
     await invoke("hide_overlay");
   } catch (err) {
+    syncMotion();
     session.errorMsg = errorText(err);
     render();
   }
@@ -334,6 +404,175 @@ async function onMicClick(): Promise<void> {
     session.voiceRejected = errorText(err);
     render();
   }
+}
+
+// ---- Cartão de confirmação de ação sensível ----
+
+let confirmUnlockTimer: number | undefined;
+let confirmResultTimer: number | undefined;
+let confirmTickTimer: number | undefined;
+let shownConfirmId: number | null = null; // id cujos textos já estão no cartão
+
+function confirmResultText(aprovado: boolean, motivo: ConfirmEndEvent["motivo"]): string | null {
+  if (aprovado) return motivo === "voz" ? "Confirmado por voz" : "Confirmado";
+  switch (motivo) {
+    case "usuario":
+      return "Cancelado";
+    case "voz":
+      return "Cancelado por voz";
+    case "tempo":
+      return "Tempo esgotado, ação não executada";
+    case "cancelado":
+      return null; // cancelamento interno (ex.: Esc/voz encerrou a sessão): só some
+  }
+}
+
+function showConfirmResult(text: string): void {
+  if (confirmResultTimer !== undefined) clearTimeout(confirmResultTimer);
+  confirmResultEl.textContent = text;
+  confirmResultEl.hidden = false;
+  confirmResultTimer = window.setTimeout(() => {
+    confirmResultTimer = undefined;
+    confirmResultEl.hidden = true;
+  }, CONFIRM_RESULT_MS);
+}
+
+function hideConfirmResult(): void {
+  if (confirmResultTimer !== undefined) clearTimeout(confirmResultTimer);
+  confirmResultTimer = undefined;
+  confirmResultEl.hidden = true;
+}
+
+function stopConfirmTimers(): void {
+  if (confirmUnlockTimer !== undefined) clearTimeout(confirmUnlockTimer);
+  if (confirmTickTimer !== undefined) clearInterval(confirmTickTimer);
+  confirmUnlockTimer = undefined;
+  confirmTickTimer = undefined;
+}
+
+function updateCountdown(): void {
+  const c = session.confirm;
+  if (c === null) return;
+  const total = Math.max(1, c.req.expira_ms);
+  const left = Math.max(0, c.deadline - Date.now());
+  confirmBarEl.style.transform = `scaleX(${Math.min(1, left / total).toFixed(4)})`;
+  confirmTimeEl.textContent = `Expira em ${Math.ceil(left / 1000)} s`;
+}
+
+// Sincroniza o cartão com session.confirm. Os textos só são trocados quando o id muda.
+function renderConfirm(): void {
+  const c = session.confirm;
+  if (c === null) {
+    confirmCardEl.hidden = true;
+    shownConfirmId = null;
+    return;
+  }
+  if (shownConfirmId !== c.req.id) {
+    shownConfirmId = c.req.id;
+    confirmTitleEl.textContent = c.req.titulo;
+    confirmDetailEl.textContent = c.req.detalhe;
+    confirmNoteEl.hidden = c.req.acao !== "abrir_url";
+    confirmCardEl.hidden = false;
+    updateCountdown();
+    confirmCardEl.scrollIntoView({ block: "nearest" });
+  }
+  confirmNoBtn.disabled = c.sent || !c.unlocked;
+  confirmOkBtn.disabled = c.sent || !c.unlocked || !c.approveArmed;
+}
+
+function openConfirm(req: ConfirmRequest): void {
+  stopConfirmTimers(); // um novo pedido substitui o anterior
+  hideConfirmResult();
+  const pending: PendingConfirm = {
+    req,
+    deadline: Date.now() + req.expira_ms,
+    sent: false,
+    unlocked: false,
+    approveArmed: !enterHeld,
+  };
+  session.confirm = pending;
+  confirmTickTimer = window.setInterval(updateCountdown, 250);
+  confirmUnlockTimer = window.setTimeout(() => {
+    confirmUnlockTimer = undefined;
+    if (session.confirm !== pending) return;
+    pending.unlocked = true;
+    render();
+    // O foco só pode ir para Cancelar agora: o botão fica desabilitado até a janela de 700 ms acabar.
+    if (!pending.sent) confirmNoBtn.focus();
+  }, CONFIRM_LOCK_MS);
+  render();
+}
+
+// Confirm-end com o mesmo id esconde o cartão; id diferente é ignorado.
+function closeConfirm(id: number, aprovado: boolean, motivo: ConfirmEndEvent["motivo"]): void {
+  const c = session.confirm;
+  if (c === null || c.req.id !== id) return;
+  stopConfirmTimers();
+  session.confirm = null;
+  const text = confirmResultText(aprovado, motivo);
+  if (text !== null) showConfirmResult(text);
+  render();
+}
+
+// Envia a decisão uma vez só. Aprovar exige a janela de 700 ms e uma pressão nova; recusar (Esc) vale sempre.
+async function sendConfirm(aprovado: boolean): Promise<void> {
+  const c = session.confirm;
+  if (c === null || c.sent) return;
+  if (aprovado && (!c.unlocked || !c.approveArmed)) return;
+  c.sent = true;
+  render();
+  try {
+    await invoke<void>("confirm_action", { id: c.req.id, aprovado });
+  } catch (err) {
+    console.error("confirm_action falhou:", errorText(err));
+  }
+}
+
+// Com o cartão aberto, Esc e Enter são do cartão (nada de voice_cancel, fechar ou envio de pergunta).
+// Usa captura no document para interceptar antes do input e do listener de Esc.
+function bindConfirmKeys(): void {
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key === "Enter" && !e.isComposing) enterHeld = true;
+      if (session.confirm === null || e.isComposing) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        void sendConfirm(false);
+      } else if (e.key === "Enter") {
+        // Enter age sobre o botão focado: Cancelar recusa, Confirmar aprova, outro foco não faz nada.
+        // Repetição automática (Enter segurado) nunca decide.
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+        const focused = document.activeElement;
+        if (focused === confirmNoBtn) void sendConfirm(false);
+        else if (focused === confirmOkBtn) void sendConfirm(true);
+      }
+    },
+    true,
+  );
+  // Um keyup de Enter depois da abertura arma a aprovação (vale também para o clique em Confirmar).
+  document.addEventListener("keyup", (e) => {
+    if (e.key !== "Enter") return;
+    enterHeld = false;
+    const c = session.confirm;
+    if (c !== null && !c.approveArmed) {
+      c.approveArmed = true;
+      render();
+    }
+  });
+  // Sem foco o keyup de Enter nunca chega: zera o estado para o próximo cartão não nascer travado.
+  // (Não reabre aprovação por repetição: `e.repeat` continua ignorado.)
+  window.addEventListener("blur", () => {
+    enterHeld = false;
+  });
+  document.addEventListener("visibilitychange", () => {
+    enterHeld = false;
+  });
+  confirmNoBtn.addEventListener("click", () => void sendConfirm(false));
+  confirmOkBtn.addEventListener("click", () => void sendConfirm(true));
 }
 
 function bindKeys(): void {
@@ -428,14 +667,26 @@ async function subscribe(): Promise<void> {
     }),
 
     listen<VoiceLevelEvent>("spark://voice-level", (e) => {
-      const target = Math.min(1, Math.max(0, e.payload.level));
+      const target = Number.isFinite(e.payload.level) ? Math.min(1, Math.max(0, e.payload.level)) : 0;
       smoothLevel = smoothLevel * 0.6 + target * 0.4;
       meterEl.style.setProperty("--level", smoothLevel.toFixed(3));
+      if (voiceView().state === "listening") {
+        document.documentElement.style.setProperty("--voice-level", smoothLevel.toFixed(3));
+      }
     }),
 
     listen<VoiceTurnEvent>("spark://voice-turn", (e) => {
       adoptVoiceTurn(e.payload.turn_id, e.payload.text);
       render();
+    }),
+
+    listen<ConfirmRequest>("spark://confirm", (e) => {
+      openConfirm(e.payload);
+    }),
+
+    listen<ConfirmEndEvent>("spark://confirm-end", (e) => {
+      const p = e.payload;
+      closeConfirm(p.id, p.aprovado, p.motivo);
     }),
 
     listen<ModelEvent>("spark://models", (e) => {
@@ -446,14 +697,34 @@ async function subscribe(): Promise<void> {
     }),
 
     listen<null>("spark://overlay-shown", () => {
+      syncMotion(true);
       input.focus();
       input.select();
     }),
   ]);
 }
 
+// Teste visual manual (só em `vite dev`): abre um cartão de exemplo sem o núcleo.
+if (import.meta.env.DEV) {
+  (window as unknown as { __sparkConfirmDemo: () => void }).__sparkConfirmDemo = () => {
+    openConfirm({
+      id: 900001,
+      turn_id: session.turnId ?? 0,
+      acao: "abrir_url",
+      titulo: "Abrir o site exemplo.com?",
+      detalhe: "https://exemplo.com/caminho/muito/longo/para/testar/quebra-de-linha/?q=teste&ref=demo",
+      expira_ms: 15000,
+    });
+  };
+}
+
 async function init(): Promise<void> {
   bindKeys();
+  bindConfirmKeys();
+  window.addEventListener("focus", () => syncMotion(true));
+  window.addEventListener("blur", () => syncMotion(false));
+  document.addEventListener("visibilitychange", () => syncMotion());
+  syncMotion();
   try {
     await subscribe();
     try {

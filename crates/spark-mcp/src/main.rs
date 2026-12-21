@@ -1,5 +1,6 @@
 //! spark-mcp: servidor MCP via stdio. stdout é o protocolo; logs só em stderr.
 
+mod confirm;
 mod logic;
 mod server;
 mod sys;

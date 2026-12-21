@@ -1,17 +1,26 @@
 <!doctype html>
-<html lang="pt-BR">
+<html lang="pt-BR" data-motion="paused">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Spark</title>
     <link rel="stylesheet" href="/src/styles.css" />
+    <link rel="stylesheet" href="/src/nodal.css" />
     <script type="module" src="/src/main.ts" defer></script>
   </head>
 
   <body>
     <main class="card" id="card">
       <div class="prompt">
-        <span class="spark-mark" aria-hidden="true"></span>
+        <span class="nodal" data-state="starting" data-tool="action" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" aria-hidden="true" focusable="false">
+<g fill="none" stroke="#269fff" stroke-width="2"><path d="M36 151 A98 42 -20 1 1 220 105"/><path d="M111 218 A42 93 -25 1 1 145 38"/></g>
+<path d="M99 91 L146 87 L167 105 V151 L147 172 L104 169 L86 149 V109Z" fill="#081e35" stroke="#269fff" stroke-width="2"/>
+<path d="M105 98 L144 95 L158 111 V148 L143 163 L108 161 L95 145 V113Z" fill="#103c65" stroke="#76deff" stroke-width="2"/>
+<path d="M99 91 L105 98 L144 95 L146 87Z M158 111 L167 105 V151 L143 163Z" fill="#2475a3" stroke="#269fff"/>
+<circle cx="127" cy="128" r="21" fill="#269fff" opacity=".18"/><circle cx="127" cy="128" r="12" fill="#76deff"/><circle cx="123" cy="124" r="4" fill="#e0f7ff"/>
+<g fill="none" stroke="#76deff" stroke-width="2"><path d="M220 105 A98 42 -20 0 1 36 151"/><path d="M145 38 A42 93 -25 0 1 111 218"/></g>
+<path d="M194 91 L205 85 L215 91 V105 L204 111 L194 105Z" fill="#103c65" stroke="#76deff" stroke-width="2"/><path d="M194 91 L204 97 L215 91 M204 97 V111" fill="none" stroke="#269fff" stroke-width="2"/>
+</svg></span>
         <input
           id="prompt"
           type="text"
@@ -42,11 +51,59 @@
       </div>
 
       <section class="answer" id="answer" tabindex="0" aria-label="Resposta">
-        <p class="empty" id="empty">Digite uma pergunta e pressione Enter.</p>
+        <div class="empty" id="empty"><span class="nodal nodal-large" data-state="starting" data-tool="action" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" aria-hidden="true" focusable="false">
+<g fill="none" stroke="#269fff" stroke-width="2"><path d="M36 151 A98 42 -20 1 1 220 105"/><path d="M111 218 A42 93 -25 1 1 145 38"/></g>
+<path d="M99 91 L146 87 L167 105 V151 L147 172 L104 169 L86 149 V109Z" fill="#081e35" stroke="#269fff" stroke-width="2"/>
+<path d="M105 98 L144 95 L158 111 V148 L143 163 L108 161 L95 145 V113Z" fill="#103c65" stroke="#76deff" stroke-width="2"/>
+<path d="M99 91 L105 98 L144 95 L146 87Z M158 111 L167 105 V151 L143 163Z" fill="#2475a3" stroke="#269fff"/>
+<circle cx="127" cy="128" r="21" fill="#269fff" opacity=".18"/><circle cx="127" cy="128" r="12" fill="#76deff"/><circle cx="123" cy="124" r="4" fill="#e0f7ff"/>
+<g fill="none" stroke="#76deff" stroke-width="2"><path d="M220 105 A98 42 -20 0 1 36 151"/><path d="M145 38 A42 93 -25 0 1 111 218"/></g>
+<path d="M194 91 L205 85 L215 91 V105 L204 111 L194 105Z" fill="#103c65" stroke="#76deff" stroke-width="2"/><path d="M194 91 L204 97 L215 91 M204 97 V111" fill="none" stroke="#269fff" stroke-width="2"/>
+</svg></span><p>Digite uma pergunta e pressione Enter.</p></div>
         <div id="turn" hidden>
           <div class="question" id="question"></div>
           <div class="response" id="response"></div>
           <div class="error-box" id="error" hidden></div>
+        </div>
+        <div class="confirm-slot" id="confirm-slot">
+          <section
+            class="confirm-card"
+            id="confirm-card"
+            role="alertdialog"
+            aria-labelledby="confirm-title"
+            aria-describedby="confirm-detail"
+            hidden
+          >
+            <div class="confirm-head">
+              <svg class="confirm-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="currentColor"
+                  d="M12 2 1 21h22L12 2Zm0 5.5 7.5 13h-15L12 7.5Zm-1 4v4h2v-4h-2Zm0 5.5v2h2v-2h-2Z"
+                />
+              </svg>
+              <h2 class="confirm-title" id="confirm-title"></h2>
+            </div>
+            <p class="confirm-detail" id="confirm-detail"></p>
+            <p class="confirm-note" id="confirm-note" hidden>
+              Pedido feito depois de uma pesquisa na web. Confira o endereço.
+            </p>
+            <div class="confirm-foot">
+              <span class="confirm-hint">Tab para Confirmar · Esc cancela</span>
+              <span class="confirm-timer" aria-hidden="true">
+                <span class="confirm-bar"><i id="confirm-bar"></i></span>
+                <span id="confirm-time"></span>
+              </span>
+              <div class="confirm-actions">
+                <button type="button" class="confirm-btn" id="confirm-no" disabled>
+                  Cancelar <kbd>Esc</kbd>
+                </button>
+                <button type="button" class="confirm-btn primary" id="confirm-ok" disabled>
+                  Confirmar
+                </button>
+              </div>
+            </div>
+          </section>
+          <p class="confirm-result" id="confirm-result" role="status" hidden></p>
         </div>
       </section>
 

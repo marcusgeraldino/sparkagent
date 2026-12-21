@@ -70,7 +70,7 @@ claude -p --model <model> --tools "WebSearch,WebFetch" --system-prompt <prompt>
        --no-session-persistence
        --input-format stream-json --output-format stream-json
        --verbose --include-partial-messages
-       [--mcp-config <tmp/spark-mcp.json> --strict-mcp-config]
+       [--mcp-config <tmp/spark-mcp-<worker>-<rand>.json> --strict-mcp-config]
        --allowedTools "WebSearch,WebFetch[,mcp__spark__*]"
 ```
 
@@ -95,7 +95,8 @@ claude -p --model <model> --tools "WebSearch,WebFetch" --system-prompt <prompt>
 Valores padrão no código, sobrescritos opcionalmente por `%APPDATA%\com.spark.assistant\config.json`:
 
 ```json
-{ "claude_path": "claude", "model": "haiku", "idle_reset_minutes": 10, "system_prompt": "..." }
+{ "claude_path": "claude", "model": "haiku", "idle_reset_minutes": 10, "system_prompt": "...",
+  "turn_timeout_secs": 120, "confirmar_acoes": "auto" }
 ```
 
 ## Pendências conhecidas (da revisão da Fase 0)
@@ -105,11 +106,6 @@ Valores padrão no código, sobrescritos opcionalmente por `%APPDATA%\com.spark.
 - **Claude via shim `.ps1`:** se `claude_path` apontar para um `.ps1` (instalação via npm), o `CreateProcess` não o executa.
   Resolver para o executável nativo ou para `node` + entrypoint. O `claude.exe` nativo (instalador oficial) funciona.
 - **Volume real** ainda não validado numa máquina com saída de áudio ativa.
-- **Confirmação de ações (Fase 2):** pesquisa na web e ferramentas locais dividem o mesmo modelo, e as ferramentas `mcp__spark__*`
-  são pré-autorizadas. Uma página maliciosa pode induzir o modelo a abrir uma URL (ex.: phishing), mudar o volume ou encerrar a
-  conversa. A execução arbitrária de programas já está bloqueada pela lista de permissões do `abrir_app`. Plano: um canal local
-  spark-mcp → núcleo (pipe nomeado) para pedir confirmação no overlay ("Abrir site X? Enter/Esc") quando a ação não foi pedida
-  explicitamente pelo usuário ou quando o turno usou WebSearch/WebFetch.
 
 ## Fase 1: voz (contrato interface ⇄ núcleo)
 
@@ -151,3 +147,93 @@ Uma conversa começa com "Spark", segurar o atalho ou o botão de microfone. Dep
 - o usuário fica em silêncio por `no_speech_timeout_s` (5 s) depois de o Spark voltar a ouvir;
 - Esc / `voice_cancel`, transcrição vazia ou erro no turno.
 Sem cancelamento de eco: com alto-falante (sem fone), falar por cima da resposta não a interrompe; use o atalho ou Esc.
+
+## Fase 2: confirmação de ações (núcleo ⇄ spark-mcp ⇄ interface)
+
+Pesquisa na web e ferramentas locais dividem o mesmo modelo, e as `mcp__spark__*` são pré-autorizadas: uma página
+maliciosa poderia induzir o modelo a abrir uma URL de phishing ou mexer no volume. Por isso `abrir_app` e
+`definir_volume` (no `spark-mcp`) **pedem permissão ao núcleo** antes de executar; o núcleo aprova na hora ou pergunta
+ao usuário (overlay ou voz). `obter_volume` e `encerrar_conversa` não passam pelo canal.
+
+### Canal spark-mcp → núcleo
+
+- Pipe nomeado `\\.\pipe\spark-confirm-<128 bits em hex>` (nome aleatório por execução), 1ª instância com
+  `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS` e DACL protegida (`D:P(A;;GA;;;SY)(A;;GA;;;OW)`: só
+  SYSTEM e o usuário que roda o Spark). Uma instância nova fica sempre esperando (um `spark-mcp` por processo claude).
+- **Token por worker**: cada processo claude (principal e reserva) tem seu arquivo de config MCP
+  (`%TEMP%\spark-mcp-<worker>-<rand>.json`) com `env` = `SPARK_CONFIRM_PIPE`, `SPARK_CONFIRM_TOKEN` (aleatório, só dele)
+  e `SPARK_CONFIRM_PID` (PID do núcleo).
+  O núcleo só atende o token do worker **ativo com turno em andamento**; qualquer outro → `sem_turno`. O arquivo é
+  apagado quando o worker é descartado (e os restos de execuções anteriores, na inicialização).
+- Protocolo: uma requisição por conexão, JSON por linha (máx. 4 KB, leitura em até 2 s).
+  - pedido: `{"token":"..","acao":"abrir_url"|"abrir_app"|"abrir_pasta"|"abrir_configuracoes"|"definir_volume","alvo":"<texto canônico>","descricao":"<frase curta pt-BR>"}`
+  - resposta: `{"aprovado":true}` ou `{"aprovado":false,"motivo":"usuario"|"tempo"|"cancelado"|"sem_turno"|"invalido"}`
+- `alvo` e `descricao` são gerados pelo `spark-mcp` a partir do alvo **já classificado** (URL: host em destaque +
+  URL normalizada, ex. `exemplo.com — https://exemplo.com/x`), nunca de texto livre do modelo; são limitados a 300
+  caracteres e sem controles/bidi (o núcleo sanitiza de novo).
+- **Identidade do servidor:** depois de conectar e ANTES de enviar o token, o cliente confere
+  `GetNamedPipeServerProcessId` == `SPARK_CONFIRM_PID` (outro processo do mesmo usuário poderia criar instâncias extras
+  do pipe; `FIRST_PIPE_INSTANCE` só protege a primeira). Diferente ou ausente → não executa.
+- **Fail-closed** no cliente: sem as variáveis, pipe indisponível, erro ou 35 s sem resposta → a ação não é executada e a
+  ferramenta devolve erro ao modelo ("O usuário recusou esta ação. Não tente novamente…" / "A ação não foi confirmada…").
+
+### Política (`confirm::needs_ask`, função pura)
+
+**Contaminação por worker:** qualquer `WebSearch`/`WebFetch` lido do stdout de um worker o marca como contaminado até
+reset/promoção (o contexto do Claude é o que importa, não o turno). Contaminado ⇒ **todas** as ações (url, app, pasta,
+configurações, volume) perguntam; senão aprova na hora. A marcação vive no worker (indexada pelo token dele) e vale para
+todo evento lido, inclusive a drenagem pós-interrupt e fora de turno, antes de qualquer checagem de "turno atual/mudo".
+
+`config.json`: `"confirmar_acoes": "auto"` (padrão) ou `"sempre"` (pergunta tudo; valor desconhecido vale `sempre`).
+Não há como desligar. Sem turno em andamento → `sem_turno`. Um pedido pendente por vez: um segundo, enquanto há
+pendente, é negado (`cancelado`).
+
+**Barreira stdout × pipe (por chamada):** o pedido pode chegar ao pipe antes de o motor processar eventos já emitidos no
+stdout. A mensagem `assistant` completa (com o `input` do `tool_use`) sai no stdout antes de o claude executar a
+ferramenta (verificado no stream real: vem antes do `tool_result`), e o stdout é ordenado. O parser extrai
+`ToolCalls(nome, input)`; cada `tool_use` de `mcp__spark__abrir_app` / `mcp__spark__definir_volume` lido no turno atual
+vira um **crédito** do worker. O `spark-mcp` manda no pedido o campo `entrada` (argumentos crus: `{"alvo":..}` ou
+`{"nivel":..,"mudo":..}`); o núcleo só aprova se existir um crédito não consumido da MESMA ferramenta com entrada igual
+(JSON normalizado: ordem de chaves e `null`s de topo não contam), que é então consumido. Créditos são descartados no
+início e no fim (e no cancelamento) de cada turno; a drenagem de resíduos e eventos fora de turno não geram crédito.
+Verificar turno/token, casar+consumir o crédito e decidir (aprovar já / abrir pergunta) acontece numa única seção
+crítica do lock do Hub. Sem correspondência em 3 s → **pergunta** (nunca aprova). Workers descartados são aposentados:
+eventos tardios do `drive` antigo não recriam estado.
+
+**Autenticação do cliente:** além do token, o servidor lê `GetNamedPipeClientProcessId` e exige que o processo seja
+descendente (cadeia de pais via Toolhelp) do processo `claude` do worker dono do token; senão → `invalido`.
+
+### Eventos
+
+| Evento | Payload |
+|---|---|
+| `spark://confirm` | `{ "id": u64, "turn_id": u64, "acao": "abrir_url"\|..., "titulo": "Abrir o site exemplo.com?", "detalhe": "exemplo.com — https://exemplo.com/x", "expira_ms": 30000 }` |
+| `spark://confirm-end` | `{ "id": u64, "aprovado": bool, "motivo": "usuario"\|"voz"\|"tempo"\|"cancelado" }` |
+
+Ao emitir `spark://confirm` o núcleo mostra o overlay (mesmo se oculto). Enquanto houver confirmação pendente o overlay
+**não** se esconde ao perder o foco.
+
+### Comando
+
+| Comando | Args | Efeito |
+|---|---|---|
+| `confirm_action` | `id: u64, aprovado: bool` | resolve a confirmação `id` (id desconhecido/antigo é ignorado); `confirm-end` com motivo `usuario` |
+
+### Resolução
+
+- Teclado/clique: `confirm_action`. Voz (turnos falados): ver abaixo. O que vier primeiro resolve.
+- 30 s sem resposta → negado `tempo`. `cancel_turn` (palavra de ativação), reset, promoção, erro/fim do turno ou
+  shutdown → negado `cancelado`. Esconder o overlay (Esc, atalho, `hide_overlay`, fechar) → negado `usuario`.
+- O tempo esperando confirmação **não** conta para `turn_timeout_secs`: o prazo do turno é estendido por ele.
+
+### Voz
+
+Se o turno é falado, depois de terminar a frase em curso o Spark fala o `titulo` e escuta **uma vez** (sem palavra de
+ativação). A transcrição não vira pergunta ao motor: `confirm::is_yes` normaliza (minúsculas, sem acento nem pontuação,
+espaços colapsados) e aprova **somente** se a frase inteira estiver na lista fechada: sim, sim pode, pode, pode sim, pode
+abrir, pode mudar, confirma, confirmo, confirmado, claro, claro que sim, ok, isso, sim por favor, pode ir, manda. Qualquer
+outra coisa (perguntas, palavras extras, "pode ser perigoso", silêncio) → negado. Resultado → `confirm-end` com motivo `voz`. Teclado/clique continuam valendo em paralelo (o outro é descartado e a escuta é
+interrompida). Como o KWS não roda enquanto escuta, se a transcrição contiver "spark" (normalizada; "espark" etc.) ela é tratada como
+palavra de ativação: cancela o turno (negado `cancelado`), sem passar pelo matcher, e o Spark volta a ouvir.
+O início da voz acontece sob o lock do Hub, junto com a abertura do pedido, e resolver um id sempre para a fala/escuta
+dele: nenhum efeito de voz para um id já resolvido.

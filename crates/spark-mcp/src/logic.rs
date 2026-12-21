@@ -133,6 +133,19 @@ pub fn classificar(alvo: &str, eh_pasta: impl Fn(&str) -> bool) -> Result<Alvo, 
     }
 }
 
+/// Nome em português, com artigo, de um executável da tabela de apps conhecidos.
+pub fn nome_amigavel(exe: &str) -> Option<&'static str> {
+    Some(match exe {
+        "calc.exe" => "a Calculadora",
+        "notepad.exe" => "o Bloco de Notas",
+        "explorer.exe" => "o Explorador de Arquivos",
+        "mspaint.exe" => "o Paint",
+        "wt.exe" => "o Terminal",
+        "taskmgr.exe" => "o Gerenciador de Tarefas",
+        _ => return None,
+    })
+}
+
 /// Texto curto para a resposta ao modelo.
 pub fn descrever_alvo(alvo: &Alvo) -> String {
     match alvo {

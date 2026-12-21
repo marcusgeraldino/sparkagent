@@ -26,6 +26,16 @@ pub struct SpawnSpec {
     pub mcp_config: Option<PathBuf>,
 }
 
+/// Arquivo temporário apagado ao soltar (config MCP por worker, com o token dele).
+#[derive(Debug)]
+pub struct TempFile(pub PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 pub struct Io {
     pub stdin: ChildStdin,
     pub rx: mpsc::UnboundedReceiver<Parsed>,
@@ -35,6 +45,10 @@ pub struct Worker {
     pub id: u64,
     pub child: Child,
     pub io: Option<Io>,
+    /// Token de confirmação deste worker (vai no ambiente do `spark-mcp` dele).
+    pub token: Option<String>,
+    /// Config MCP deste worker; apagada quando o worker é descartado.
+    pub cfg_file: Option<TempFile>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     /// Job Object do worker (Windows): matar o job mata a árvore inteira dele.
     job: Option<job::Job>,
@@ -138,6 +152,8 @@ pub fn spawn(spec: &SpawnSpec, id: u64) -> Result<Worker, String> {
         id,
         child,
         io: Some(Io { stdin, rx }),
+        token: None,
+        cfg_file: None,
         stderr_tail: tail,
         job,
     })
@@ -162,6 +178,7 @@ impl Worker {
 
     /// Mata o processo e, com job (Windows), toda a árvore dele.
     pub fn kill(&mut self) {
+        log::debug!("encerrando o worker {}", self.id);
         if let Some(j) = &self.job {
             j.terminate();
         }

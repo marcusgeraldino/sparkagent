@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="titulo descricao">
+  <title id="titulo">Brasa — ouvindo</title>
+  <desc id="descricao">Uma chama curiosa de ponta inclinada, com calor e presença acolhedora. A chama se ilumina e os olhos se abrem.</desc>
+  <g id="corpo"><path d="M134 24 C147 58 181 60 172 101 C187 94 195 84 197 76 C224 115 227 151 207 182 C190 210 163 226 128 226 C81 226 45 198 40 158 C36 126 53 101 79 78 C75 107 86 114 94 112 C95 81 115 65 134 24Z" fill="#ff7a1a"/><path d="M134 58 C142 86 166 91 151 126 C166 124 177 116 184 107 C200 133 203 156 190 178 C179 198 156 211 129 211 C94 211 67 190 65 163 C63 142 76 124 91 113 C91 133 100 141 111 137 C107 109 130 92 134 58Z" fill="#ffa630"/></g><g id="rosto"><g id="olhos"><ellipse cx="107" cy="157" rx="7" ry="13" fill="#242127"/><ellipse cx="151" cy="157" rx="7" ry="13" fill="#242127"/></g><ellipse cx="129" cy="182" rx="8" ry="10" fill="#242127"/></g><g id="atencao"><path d="M106 29 l-8 -10 M133 25 v-13 M160 29 l8 -10" fill="none" stroke="#fff0cf" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/></g>
+</svg>

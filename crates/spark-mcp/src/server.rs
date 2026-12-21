@@ -1,5 +1,6 @@
 //! Servidor MCP "spark": define as ferramentas e delega à lógica pura e à ponte do SO.
 
+use crate::confirm::{self, Confirmacao};
 use crate::{logic, sys};
 use rmcp::{
     ServerHandler,
@@ -7,19 +8,21 @@ use rmcp::{
     model::{Implementation, ServerCapabilities, ServerConfig},
     schemars, tool, tool_handler, tool_router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct AbrirAppArgs {
     /// App conhecido (ex.: "calculadora"), URL http/https, ms-settings: ou pasta local existente.
     pub alvo: String,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct DefinirVolumeArgs {
     /// Novo volume mestre de 0 a 100 (valores fora do intervalo são ajustados).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub nivel: Option<i64>,
     /// true para silenciar, false para reativar o som.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mudo: Option<bool>,
 }
 
@@ -69,7 +72,11 @@ impl Spark {
         &self,
         Parameters(args): Parameters<AbrirAppArgs>,
     ) -> Result<String, String> {
+        // Argumentos crus: o núcleo os casa com o `tool_use` que viu no stdout do claude.
+        let entrada = serde_json::to_value(&args).unwrap_or_default();
         let alvo = logic::classificar(&args.alvo, sys::eh_pasta_local)?;
+        // Fail-closed: sem aprovação do núcleo nada é aberto.
+        confirm::pedir(&Confirmacao::de_alvo(&alvo, entrada)).await?;
         let a = alvo.clone();
         bloqueante(move || sys::abrir(&a)).await?;
         Ok(format!("Abri {}.", logic::descrever_alvo(&alvo)))
@@ -93,8 +100,10 @@ impl Spark {
         if args.nivel.is_none() && args.mudo.is_none() {
             return Err("Informe 'nivel' (0-100) e/ou 'mudo'.".into());
         }
+        let entrada = serde_json::to_value(&args).unwrap_or_default();
         let nivel = args.nivel.map(logic::clamp_nivel);
         let mudo = args.mudo;
+        confirm::pedir(&Confirmacao::de_volume(nivel, mudo, entrada)).await?;
         bloqueante(move || sys::definir_volume(nivel, mudo))
             .await
             .map(descrever)
@@ -121,5 +130,29 @@ impl ServerHandler for Spark {
             .with_instructions(
                 "Ferramentas do PC do usuário: abrir programas, controlar o volume e encerrar a conversa por voz.",
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn entrada_crua_espelha_o_tool_use() {
+        // O núcleo casa isto com o `input` do `tool_use`: campos ausentes não viram `null`.
+        let v = DefinirVolumeArgs {
+            nivel: Some(50),
+            mudo: None,
+        };
+        assert_eq!(serde_json::to_value(&v).unwrap(), json!({"nivel": 50}));
+        let a = AbrirAppArgs {
+            alvo: " https://exemplo.com ".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&a).unwrap(),
+            json!({"alvo": " https://exemplo.com "}),
+            "sem normalizar: o argumento CRU"
+        );
     }
 }

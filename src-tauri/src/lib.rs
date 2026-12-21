@@ -1,6 +1,7 @@
 //! Spark — núcleo do app: bandeja, atalho global e janela overlay.
 //! O motor de IA vive em [`engine`]; contrato em `docs/ARCHITECTURE.md`.
 
+mod confirm;
 mod engine;
 mod voice;
 
@@ -267,6 +268,7 @@ pub(crate) fn show_overlay(app: &AppHandle) {
 fn toggle_overlay(app: &AppHandle) {
     let Some(win) = overlay(app) else { return };
     if win.is_visible().unwrap_or(false) {
+        confirm::on_overlay_hidden(app);
         let _ = win.hide();
     } else {
         show_overlay(app);
@@ -276,6 +278,7 @@ fn toggle_overlay(app: &AppHandle) {
 #[tauri::command]
 fn hide_overlay(app: AppHandle) {
     if let Some(win) = overlay(&app) {
+        confirm::on_overlay_hidden(&app);
         let _ = win.hide();
     }
 }
@@ -353,12 +356,16 @@ pub fn run() {
             if let Some(win) = overlay(app.handle()) {
                 let w = win.clone();
                 win.on_window_event(move |e| match e {
+                    // Com uma confirmação pendente o overlay fica (o usuário precisa responder).
                     tauri::WindowEvent::Focused(false) => {
-                        let _ = w.hide();
+                        if !confirm::has_pending(w.app_handle()) {
+                            let _ = w.hide();
+                        }
                     }
                     // Alt+F4 destruiria o overlay e o Spark não o reabriria mais: só esconde.
                     tauri::WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
+                        confirm::on_overlay_hidden(w.app_handle());
                         let _ = w.hide();
                     }
                     _ => {}
@@ -373,6 +380,7 @@ pub fn run() {
             engine::ask,
             engine::reset_conversation,
             engine::engine_status,
+            confirm::confirm_action,
             voice::voice_listen,
             voice::voice_cancel,
             voice::voice_status,

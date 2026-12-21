@@ -8,9 +8,10 @@ mod parser;
 mod process;
 mod turn;
 
+use crate::confirm::{self, Hub};
 use config::Config;
 use parser::Parsed;
-use process::{Io, SpawnSpec, Worker};
+use process::{Io, SpawnSpec, TempFile, Worker};
 use serde::Serialize;
 use serde_json::json;
 use std::path::PathBuf;
@@ -24,6 +25,8 @@ const MSG_BUSY: &str = "Spark ainda está respondendo";
 const MSG_NOT_FOUND: &str =
     "Claude CLI não encontrado — instale o Claude Code e rode `claude` uma vez para logar";
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
+/// Intervalo máximo entre revisões do prazo do turno (que se estende enquanto há confirmação pendente).
+const DEADLINE_TICK: Duration = Duration::from_secs(1);
 /// Prazo para o claude encerrar o turno depois de um `interrupt`; passou disso, promove o reserva.
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -62,6 +65,12 @@ struct Core {
 struct Inner {
     app: AppHandle,
     cfg: Config,
+    /// Confirmação de ações sensíveis do `spark-mcp`.
+    confirm: Arc<Hub>,
+    /// Nome do pipe de confirmação (`None` = indisponível: o `spark-mcp` nega tudo).
+    pipe: Option<String>,
+    /// Caminho do `spark-mcp`, se existir ao lado do executável.
+    mcp_exe: Option<PathBuf>,
     core: Mutex<Core>,
     next_worker: AtomicU64,
     next_turn: AtomicU64,
@@ -94,6 +103,14 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             Config::default()
         }
     };
+    let hub = confirm::setup(app, cfg.confirmar_acoes);
+    let mcp_exe = find_mcp_exe();
+    let pipe = if mcp_exe.is_some() {
+        confirm::start_server(&hub)
+    } else {
+        None
+    };
+    remove_stale_mcp_configs();
     let spec = build_spec(&cfg);
     let status = match &spec {
         Some(_) => EngineStatus {
@@ -110,6 +127,9 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let inner = Arc::new(Inner {
         app: app.clone(),
         cfg,
+        confirm: hub,
+        pipe,
+        mcp_exe,
         core: Mutex::new(Core {
             status,
             spec,
@@ -186,6 +206,7 @@ pub fn shutdown(app: &AppHandle) {
         c.closing = true;
         let core = &mut *c;
         core.turn.cancel();
+        e.0.confirm.cancel_all();
         for w in [core.active.take(), core.spare.take()]
             .into_iter()
             .flatten()
@@ -209,35 +230,59 @@ fn build_spec(cfg: &Config) -> Option<SpawnSpec> {
         claude,
         model: cfg.model.clone(),
         system_prompt: cfg.system_prompt.clone(),
-        mcp_config: prepare_mcp_config(),
+        mcp_config: None, // por worker: ver `Inner::worker_spec`
     })
 }
 
-/// Escreve o JSON de configuração MCP se `spark-mcp` existir ao lado do executável.
-fn prepare_mcp_config() -> Option<PathBuf> {
+/// `spark-mcp` ao lado do executável, se existir.
+fn find_mcp_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let mcp = exe
         .parent()?
         .join(format!("spark-mcp{}", std::env::consts::EXE_SUFFIX));
-    if !mcp.is_file() {
+    if mcp.is_file() {
+        Some(mcp)
+    } else {
         log::warn!(
             "{} não encontrado; o Spark seguirá sem ferramentas MCP",
             mcp.display()
         );
-        return None;
+        None
     }
-    let cfg = json!({"mcpServers":{"spark":{"command": mcp.to_string_lossy(), "args": []}}});
-    let path = std::env::temp_dir().join("spark-mcp.json");
-    match std::fs::write(&path, cfg.to_string()) {
-        Ok(()) => Some(path),
-        Err(e) => {
-            log::warn!(
-                "não foi possível escrever {}: {e}; seguindo sem MCP",
-                path.display()
-            );
-            None
+}
+
+/// Apaga configs MCP de execuções anteriores que não puderam ser limpas (queda do app).
+fn remove_stale_mcp_configs() {
+    let Ok(dir) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for e in dir.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("spark-mcp") && name.ends_with(".json") {
+            let _ = std::fs::remove_file(e.path());
         }
     }
+}
+
+/// JSON de configuração MCP de UM worker: o ambiente do `spark-mcp` leva o pipe e o token dele.
+fn mcp_config_json(
+    mcp: &std::path::Path,
+    pipe: Option<&str>,
+    token: Option<&str>,
+    pid: u32,
+) -> String {
+    let mut server = json!({"command": mcp.to_string_lossy(), "args": []});
+    if let (Some(p), Some(t)) = (pipe, token) {
+        // O PID deixa o spark-mcp conferir QUEM serve o pipe (outro processo do mesmo usuário
+        // poderia criar instâncias extras do mesmo nome).
+        server["env"] = json!({
+            "SPARK_CONFIRM_PIPE": p,
+            "SPARK_CONFIRM_TOKEN": t,
+            "SPARK_CONFIRM_PID": pid.to_string(),
+        });
+    }
+    json!({"mcpServers": {"spark": server}}).to_string()
 }
 
 /// Descarta o worker se o processo já terminou.
@@ -272,6 +317,55 @@ impl Inner {
         }
     }
 
+    /// Spec de UM worker: config MCP própria (arquivo temporário) com o token de confirmação dele.
+    /// O arquivo é apagado quando o worker é descartado.
+    fn worker_spec(
+        &self,
+        base: &SpawnSpec,
+        id: u64,
+    ) -> (SpawnSpec, Option<TempFile>, Option<String>) {
+        let mut spec = base.clone();
+        spec.mcp_config = None;
+        let Some(mcp) = &self.mcp_exe else {
+            return (spec, None, None);
+        };
+        let token = match (&self.pipe, confirm::random_hex(16)) {
+            (Some(_), Ok(t)) => Some(t),
+            (Some(_), Err(e)) => {
+                log::warn!("sem token de confirmação: {e}");
+                None
+            }
+            (None, _) => None,
+        };
+        let suffix = confirm::random_hex(6).unwrap_or_else(|_| id.to_string());
+        let path = std::env::temp_dir().join(format!("spark-mcp-{id}-{suffix}.json"));
+        let body = mcp_config_json(
+            mcp,
+            self.pipe.as_deref(),
+            token.as_deref(),
+            std::process::id(),
+        );
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, body.as_bytes()));
+        match written {
+            Ok(()) => {
+                spec.mcp_config = Some(path.clone());
+                (spec, Some(TempFile(path)), token)
+            }
+            Err(e) => {
+                log::warn!(
+                    "não foi possível escrever {}: {e}; seguindo sem MCP",
+                    path.display()
+                );
+                let _ = std::fs::remove_file(&path);
+                (spec, None, None)
+            }
+        }
+    }
+
     /// Evento terminal de um turno cancelado/interrompido: `done` (parcial) se foi interrompido pela
     /// voz, erro "Conversa reiniciada" se foi um reset. Sai uma única vez por turno.
     fn emit_turn_end(&self, end: &turn::TurnEnd) {
@@ -295,7 +389,13 @@ impl Inner {
         if let Some(end) = c.turn.cancel() {
             self.emit_turn_end(&end);
         }
+        // Confirmação pendente = negada (`cancelado`); a conversa recomeça sem histórico de web.
+        self.confirm.cancel_all();
         if let Some(mut old) = c.active.take() {
+            // A contaminação por web morre com o processo (e o contexto) do worker.
+            if let Some(t) = &old.token {
+                self.confirm.forget_worker(t);
+            }
             old.kill();
         }
         c.active = keep_if_alive(c.spare.take());
@@ -327,6 +427,8 @@ impl Inner {
                 }
                 return;
             }
+            // O turno ficou mudo: nenhuma ação dele pode mais ser confirmada.
+            self.confirm.cancel_all();
             id
         };
         let Some(turn_id) = turn_id else { return };
@@ -395,8 +497,11 @@ impl Inner {
                 }
             };
             let id = self.next_worker.fetch_add(1, Ordering::Relaxed);
+            let (spec, cfg_file, token) = self.worker_spec(&spec, id);
             let res = async {
                 let mut w = process::spawn(&spec, id)?;
+                w.token = token;
+                w.cfg_file = cfg_file;
                 w.warm_up().await?;
                 Ok::<Worker, String>(w)
             }
@@ -489,9 +594,9 @@ impl Inner {
             match c
                 .active
                 .as_mut()
-                .and_then(|w| w.io.take().map(|io| (w.id, io)))
+                .and_then(|w| w.io.take().map(|io| (w.token.clone(), w.child.id(), io)))
             {
-                Some((_worker_id, io)) => {
+                Some((token, pid, io)) => {
                     let turn_id = self.next_turn.fetch_add(1, Ordering::Relaxed);
                     // O dono do turno (voz) se registra antes de qualquer evento poder sair.
                     if let Err(e) = on_turn(turn_id) {
@@ -502,8 +607,11 @@ impl Inner {
                     }
                     c.busy = true;
                     let signals = c.turn.begin(turn_id);
+                    if let Some(t) = &token {
+                        self.confirm.begin_turn(turn_id, t, pid);
+                    }
                     self.set_status(&mut c, EngineState::Busy, None);
-                    Ok((turn_id, io, signals))
+                    Ok((turn_id, io, signals, token))
                 }
                 None => {
                     need_warm = true;
@@ -521,9 +629,11 @@ impl Inner {
         if need_warm {
             self.kick_warm();
         }
-        let (turn_id, io, signals) = started?;
+        let (turn_id, io, signals, token) = started?;
         let me = self.clone();
-        tauri::async_runtime::spawn(async move { me.run_turn(turn_id, io, signals, text).await });
+        tauri::async_runtime::spawn(
+            async move { me.run_turn(turn_id, io, signals, token, text).await },
+        );
         Ok(turn_id)
     }
 
@@ -532,10 +642,15 @@ impl Inner {
         turn_id: u64,
         mut io: Io,
         signals: TurnSignals,
+        token: Option<String>,
         text: String,
     ) {
         let started = Instant::now();
-        let outcome = self.drive(turn_id, &mut io, &text, started, signals).await;
+        let outcome = self
+            .drive(turn_id, &mut io, &text, started, signals, token.as_deref())
+            .await;
+        // O turno acabou (qualquer desfecho): confirmação pendente = negada; ações novas = sem turno.
+        self.confirm.end_turn(turn_id);
 
         let mut need_warm = false;
         {
@@ -638,6 +753,25 @@ impl Inner {
         }
     }
 
+    /// Todo evento lido do stdout do worker passa por aqui ANTES de qualquer checagem de turno:
+    /// `tool_use` de WebSearch/WebFetch contaminam o worker; os de `abrir_app`/`definir_volume`
+    /// são a barreira de ordenação stdout × pipe do canal de confirmação.
+    ///
+    /// `credit`: o `tool_use` completo das ferramentas de ação vira crédito de barreira (só para
+    /// eventos do turno atual; a drenagem de resíduos passa `false`).
+    fn observe(&self, token: Option<&str>, ev: &Parsed, credit: bool) {
+        let Some(t) = token else { return };
+        match ev {
+            Parsed::ToolStart(name) => self.confirm.observe_tool(t, name),
+            Parsed::ToolCalls(calls) => {
+                for (name, input) in calls {
+                    self.confirm.observe_call(t, name, input, credit);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Envia a mensagem e repassa os eventos até o `result`. Escrita e leitura compartilham
     /// o MESMO prazo; o cancelamento interrompe ambas. Uma interrupção (voz) manda `interrupt`
     /// ao claude, descarta os eventos restantes e espera o `result` por `INTERRUPT_TIMEOUT`.
@@ -648,13 +782,17 @@ impl Inner {
         text: &str,
         started: Instant,
         signals: TurnSignals,
+        token: Option<&str>,
     ) -> Outcome {
         let TurnSignals {
             mut cancel,
             mut interrupt,
         } = signals;
-        // Descarta resíduos do turno anterior (ex.: `init` tardio).
-        while io.rx.try_recv().is_ok() {}
+        // Descarta resíduos do turno anterior (ex.: `init` tardio). Eles ainda contam para a
+        // contaminação por web do worker: a marcação vale para TODO evento lido dele.
+        while let Ok(ev) = io.rx.try_recv() {
+            self.observe(token, &ev, false);
+        }
         log::debug!(
             "turno {turn_id}: enviando {} caracteres",
             text.chars().count()
@@ -673,14 +811,17 @@ impl Inner {
             }
             let mut interrupt_deadline: Option<tokio::time::Instant> = None;
             loop {
-                let limit = interrupt_deadline.map_or(deadline, |t| t.min(deadline));
+                // O tempo esperando confirmação do usuário não conta para o prazo do turno.
+                let turn_limit = deadline + self.confirm.paused(turn_id);
+                let limit = interrupt_deadline.map_or(turn_limit, |t| t.min(turn_limit));
+                let slice = (tokio::time::Instant::now() + DEADLINE_TICK).min(limit);
                 let wake = tokio::select! {
                     biased;
                     r = interrupt.changed(), if interrupt_deadline.is_none() => match r {
                         Ok(()) => Wake::Interrupt,
                         Err(_) => return Outcome::Cancelled,
                     },
-                    r = tokio::time::timeout_at(limit, io.rx.recv()) => Wake::Event(r),
+                    r = tokio::time::timeout_at(slice, io.rx.recv()) => Wake::Event(r),
                 };
                 let ev = match wake {
                     Wake::Interrupt => {
@@ -692,6 +833,7 @@ impl Inner {
                         interrupt_deadline = Some(tokio::time::Instant::now() + INTERRUPT_TIMEOUT);
                         continue;
                     }
+                    Wake::Event(Err(_)) if tokio::time::Instant::now() < limit => continue,
                     Wake::Event(Err(_)) => {
                         return Outcome::Fatal(if interrupt_deadline.is_some() {
                             "o Claude CLI não encerrou o turno interrompido".into()
@@ -704,6 +846,8 @@ impl Inner {
                     }
                     Wake::Event(Ok(Some(ev))) => ev,
                 };
+                // Antes de qualquer checagem de turno atual/mudo/interrompido.
+                self.observe(token, &ev, true);
                 if interrupt_deadline.is_some() {
                     // Interrompido: só interessa o `result` que encerra o turno.
                     if matches!(ev, Parsed::Result(_)) {
@@ -741,7 +885,7 @@ impl Inner {
                         return Outcome::Done(r.text, ms);
                     }
                     Parsed::Result(r) => return Outcome::SoftError(r.text),
-                    Parsed::Init | Parsed::Other => {}
+                    Parsed::Init | Parsed::Other | Parsed::ToolCalls(_) => {}
                 }
             }
         };
@@ -763,4 +907,40 @@ enum Emit {
 enum Wake {
     Interrupt,
     Event(Result<Option<Parsed>, tokio::time::error::Elapsed>),
+}
+
+#[cfg(test)]
+mod confirm_tests {
+    use super::*;
+
+    #[test]
+    fn mcp_config_carries_pipe_and_token_per_worker() {
+        let exe = std::path::Path::new("C:\\x\\spark-mcp.exe");
+        let j: serde_json::Value = serde_json::from_str(&mcp_config_json(
+            exe,
+            Some(r"\\.\pipe\p"),
+            Some("tok"),
+            4242,
+        ))
+        .unwrap();
+        let env = &j["mcpServers"]["spark"]["env"];
+        assert_eq!(env["SPARK_CONFIRM_PIPE"], r"\\.\pipe\p");
+        assert_eq!(env["SPARK_CONFIRM_TOKEN"], "tok");
+        assert_eq!(env["SPARK_CONFIRM_PID"], "4242");
+        // sem canal: nenhum env (o spark-mcp nega as ações sensíveis)
+        let j: serde_json::Value =
+            serde_json::from_str(&mcp_config_json(exe, None, None, 1)).unwrap();
+        assert!(j["mcpServers"]["spark"].get("env").is_none());
+    }
+
+    #[test]
+    fn temp_file_is_removed_on_drop() {
+        let p = std::env::temp_dir().join(format!(
+            "spark-mcp-teste-{}.json",
+            confirm::random_hex(4).unwrap()
+        ));
+        std::fs::write(&p, "{}").unwrap();
+        drop(TempFile(p.clone()));
+        assert!(!p.exists());
+    }
 }
