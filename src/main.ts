@@ -2,6 +2,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { initNodal } from "./nodal-renderer.js";
+import {
+  type AudioInUse,
+  closeSettings,
+  initSettings,
+  isSettingsOpen,
+  onAudioDevice,
+  toggleSettings,
+} from "./settings.js";
 
 // Contrato com o núcleo: ver docs/ARCHITECTURE.md.
 type EngineState = "starting" | "ready" | "busy" | "error" | "unavailable";
@@ -255,9 +263,11 @@ function render(): void {
     }
   }
 
+  // O painel de configurações substitui a área de resposta enquanto estiver aberto.
   const hasTurn = session.question !== "";
-  emptyEl.hidden = hasTurn;
-  turnEl.hidden = !hasTurn;
+  const settingsOpen = isSettingsOpen();
+  emptyEl.hidden = hasTurn || settingsOpen;
+  turnEl.hidden = !hasTurn || settingsOpen;
   questionEl.textContent = session.question;
   responseEl.textContent = session.answer;
   responseEl.classList.toggle("streaming", session.turnActive);
@@ -303,6 +313,7 @@ async function sendQuestion(): Promise<void> {
     return;
   }
 
+  closeSettings(); // um turno começando mostra a conversa
   const gen = ++generation;
   const previous = { question: session.question, answer: session.answer };
   buffered = [];
@@ -341,6 +352,7 @@ function adoptVoiceTurn(turnId: number, text: string): void {
   if (turnId < floorTurnId) return; // turno mais antigo que o atual
   if (turnId === floorTurnId && session.turnActive && session.turnId === turnId) return; // duplicado
 
+  closeSettings(); // um turno por voz começando mostra a conversa
   ++generation;
   const pendingEvents = buffered;
   buffered = [];
@@ -588,6 +600,11 @@ function bindKeys(): void {
     if (e.isComposing) return;
     if (e.key === "Escape") {
       e.preventDefault();
+      // Com o painel aberto, Esc só fecha o painel: não cancela voz nem esconde o overlay.
+      if (isSettingsOpen()) {
+        closeSettings();
+        return;
+      }
       const state = voiceView().state;
       const voiceVisible =
         state === "listening" || state === "transcribing" || state === "speaking";
@@ -602,6 +619,9 @@ function bindKeys(): void {
     } else if (e.ctrlKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === "l") {
       e.preventDefault();
       void resetConversation();
+    } else if (e.ctrlKey && !e.altKey && !e.metaKey && e.key === ",") {
+      e.preventDefault();
+      toggleSettings();
     }
   });
 
@@ -662,6 +682,7 @@ async function subscribe(): Promise<void> {
     listen<VoiceStatus>("spark://voice", (e) => {
       session.voice = e.payload;
       session.voiceRejected = null;
+      if (isVoiceBusy(e.payload.state)) closeSettings(); // voz começando mostra a conversa
       if (e.payload.state !== "listening") smoothLevel = 0;
       if (e.payload.state !== "listening" && e.payload.state !== "speaking") cancelSent = false;
       render();
@@ -697,6 +718,10 @@ async function subscribe(): Promise<void> {
       render();
     }),
 
+    listen<AudioInUse>("spark://audio-device", (e) => {
+      onAudioDevice(e.payload);
+    }),
+
     listen<null>("spark://overlay-shown", () => {
       syncMotion(true);
       input.focus();
@@ -722,6 +747,7 @@ if (import.meta.env.DEV) {
 async function init(): Promise<void> {
   bindKeys();
   bindConfirmKeys();
+  initSettings({ onToggle: render });
   window.addEventListener("focus", () => syncMotion(true));
   window.addEventListener("blur", () => syncMotion(false));
   document.addEventListener("visibilitychange", () => syncMotion());

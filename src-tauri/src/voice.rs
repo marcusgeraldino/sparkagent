@@ -4,8 +4,9 @@
 //! Fluxo: "Spark" / segurar Ctrl+Espaço / botão → transcrição local → `engine::ask_text` →
 //! os deltas desse turno são falados frase a frase.
 
+use crate::settings::{self, Settings};
 use serde::{Deserialize, Serialize};
-use spark_voice::{Voice, VoiceConfig, VoiceEvent};
+use spark_voice::{DeviceInUse, Voice, VoiceConfig, VoiceEvent};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Listener, Manager, State};
@@ -249,6 +250,37 @@ pub struct VoiceHub {
     /// Único dono do estado da conversa. Ordem de locks: motor → `conv` → `status`;
     /// nunca chamar o motor nem emitir eventos (que têm ouvintes aqui) com `conv` travado.
     conv: Mutex<Conv>,
+    /// Configurações persistidas (`settings.json`); a fonte da verdade do que o usuário escolheu.
+    settings: Mutex<Settings>,
+    /// Dispositivos que o motor está usando agora (rótulos) e se caíram no padrão por falta do salvo.
+    audio: Mutex<AudioInUse>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct AudioInUse {
+    output: String,
+    input: String,
+    output_fallback: bool,
+    input_fallback: bool,
+}
+
+impl AudioInUse {
+    /// Aviso para o status quando um dispositivo salvo não existe mais.
+    fn notice(&self) -> Option<String> {
+        match (self.output_fallback, self.input_fallback) {
+            (true, true) => Some(
+                "Saída e microfone salvos não foram encontrados; usando os padrões do Windows."
+                    .into(),
+            ),
+            (true, false) => Some(
+                "A saída de áudio salva não foi encontrada; usando o padrão do Windows.".into(),
+            ),
+            (false, true) => {
+                Some("O microfone salvo não foi encontrado; usando o padrão do Windows.".into())
+            }
+            (false, false) => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -287,11 +319,18 @@ impl VoiceHub {
     }
 
     fn set_status(&self, app: &AppHandle, state: VoiceState, detail: Option<String>) {
+        // Em repouso, o status carrega o aviso de dispositivo salvo ausente (se houver).
+        let detail = detail.or_else(|| {
+            (state == VoiceState::Idle)
+                .then(|| lock(&self.audio).notice())
+                .flatten()
+        });
         let new = VoiceStatus { state, detail };
         let mut cur = lock(&self.status);
         if *cur != new {
             *cur = new.clone();
             drop(cur);
+            crate::display::touch(false); // mudança de estado da voz = atividade
             let _ = app.emit("spark://voice", new);
         }
     }
@@ -315,6 +354,12 @@ pub fn setup(app: &AppHandle) {
             detail: Some("Preparando voz…".into()),
         }),
         conv: Mutex::new(Conv::default()),
+        settings: Mutex::new(
+            settings_path(app)
+                .map(|p| settings::load(&p))
+                .unwrap_or_default(),
+        ),
+        audio: Mutex::new(AudioInUse::default()),
     });
     listen_engine(app);
     let app = app.clone();
@@ -384,7 +429,18 @@ async fn init(app: AppHandle) {
         Some("Carregando modelos de voz…".into()),
     );
     let (tx, rx) = std::sync::mpsc::channel();
-    let voice = match Voice::start(VoiceConfig::new(models_dir), tx) {
+    let mut cfg = VoiceConfig::new(models_dir);
+    {
+        let st = lock(&h.settings);
+        cfg.output_device = st.output_device.clone();
+        cfg.input_device = st.input_device.clone();
+    }
+    log::info!(
+        "áudio: iniciando a voz (saída={}, entrada={})",
+        cfg.output_device.as_deref().unwrap_or("padrão do Windows"),
+        cfg.input_device.as_deref().unwrap_or("padrão do Windows")
+    );
+    let voice = match Voice::start(cfg, tx) {
         Ok(v) => Arc::new(v),
         Err(e) => {
             log::warn!("voz não iniciou: {e}");
@@ -423,7 +479,12 @@ fn on_voice_event(app: &AppHandle, ev: VoiceEvent) {
     if lock(&h.conv).stale()
         && !matches!(
             ev,
-            VoiceEvent::Cancelled | VoiceEvent::Ready | VoiceEvent::Error(_) | VoiceEvent::Level(_)
+            VoiceEvent::Cancelled
+                | VoiceEvent::Ready
+                | VoiceEvent::Error(_)
+                | VoiceEvent::Level(_)
+                | VoiceEvent::OutputDevice(_)
+                | VoiceEvent::InputDevice(_)
         )
     {
         return;
@@ -483,8 +544,66 @@ fn on_voice_event(app: &AppHandle, ev: VoiceEvent) {
                 h.set_status(app, VoiceState::Idle, None);
             }
         }
-        VoiceEvent::Error(msg) => h.set_status(app, VoiceState::Error, Some(msg)),
+        VoiceEvent::OutputDevice(d) => on_audio_device(app, &h, d, false),
+        VoiceEvent::InputDevice(d) => on_audio_device(app, &h, d, true),
+        VoiceEvent::Error(msg) => {
+            log::warn!("voz: {msg}");
+            h.set_status(app, VoiceState::Error, Some(msg));
+        }
     }
+}
+
+/// Payload de `spark://audio-device`: rótulos dos dispositivos em uso ("" = ainda não aberto).
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioDeviceEvent {
+    output: String,
+    input: String,
+}
+
+fn on_audio_device(app: &AppHandle, h: &VoiceHub, d: DeviceInUse, input: bool) {
+    let (snapshot, changed) = {
+        let mut a = lock(&h.audio);
+        let before = a.clone();
+        if input {
+            a.input = d.label;
+            a.input_fallback = d.fell_back;
+        } else {
+            a.output = d.label;
+            a.output_fallback = d.fell_back;
+        }
+        (a.clone(), *a != before)
+    };
+    if !changed {
+        return;
+    }
+    if !input
+        && !snapshot.output.is_empty()
+        && let Some(t) = crate::display::since_acquire()
+    {
+        log::info!(
+            "áudio: saída '{}' disponível {} ms depois de acordar a tela",
+            snapshot.output,
+            t.as_millis()
+        );
+    }
+    let _ = app.emit(
+        "spark://audio-device",
+        AudioDeviceEvent {
+            output: snapshot.output,
+            input: snapshot.input,
+        },
+    );
+    // Reavalia o status em repouso para mostrar/limpar o aviso de dispositivo ausente.
+    if h.state() == VoiceState::Idle {
+        h.set_status(app, VoiceState::Idle, None);
+    }
+}
+
+fn settings_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|d| d.join("settings.json"))
 }
 
 fn on_transcript(app: &AppHandle, h: &VoiceHub, text: String) {
@@ -741,6 +860,7 @@ pub fn listen_now(app: &AppHandle) -> Option<u64> {
     let mut c = lock(&h.conv);
     let session = c.start();
     v.listen();
+    crate::display::touch(true);
     Some(session)
 }
 
@@ -755,6 +875,28 @@ pub fn preload(app: &AppHandle) {
 pub fn finish_listening(app: &AppHandle) {
     if let Some(v) = hub(app).and_then(|h| h.voice()) {
         v.finish_listening();
+    }
+}
+
+/// A opção "acordar o monitor" está ligada?
+pub fn wake_display_enabled(app: &AppHandle) -> bool {
+    hub(app).is_none_or(|h| lock(&h.settings).wake_display)
+}
+
+/// Há uma interação por voz em curso (ouvindo, transcrevendo, falando ou conversa contínua)?
+/// Se o estado da conversa está momentaneamente travado por outra thread, assume que sim (conservador).
+pub fn interaction_active(app: &AppHandle) -> bool {
+    let Some(h) = hub(app) else { return false };
+    if matches!(
+        h.state(),
+        VoiceState::Listening | VoiceState::Transcribing | VoiceState::Speaking
+    ) {
+        return true;
+    }
+    match h.conv.try_lock() {
+        Ok(c) => c.conversation,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().conversation,
+        Err(std::sync::TryLockError::WouldBlock) => true,
     }
 }
 
@@ -810,9 +952,138 @@ pub fn voice_status(state: State<'_, VoiceHub>) -> VoiceStatus {
     lock(&state.status).clone()
 }
 
+// ───────────────────────── dispositivos de áudio ─────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Dev {
+    id: String,
+    label: String,
+    is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioDevices {
+    outputs: Vec<Dev>,
+    inputs: Vec<Dev>,
+}
+
+fn dev(d: spark_voice::AudioDevice) -> Dev {
+    Dev {
+        id: d.id,
+        label: d.label,
+        is_default: d.is_default,
+    }
+}
+
+/// A enumeração fala com o WASAPI (COM): nunca na thread principal.
+#[tauri::command]
+pub async fn audio_devices() -> Result<AudioDevices, String> {
+    let d = tauri::async_runtime::spawn_blocking(spark_voice::audio_devices)
+        .await
+        .map_err(|e| format!("falha ao listar os dispositivos: {e}"))?;
+    Ok(AudioDevices {
+        outputs: d.outputs.into_iter().map(dev).collect(),
+        inputs: d.inputs.into_iter().map(dev).collect(),
+    })
+}
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, VoiceHub>) -> Settings {
+    lock(&state.settings).clone()
+}
+
+/// Rótulos dos dispositivos em uso agora (também chegam por `spark://audio-device`).
+#[tauri::command]
+pub fn audio_in_use(state: State<'_, VoiceHub>) -> AudioDeviceEvent {
+    let a = lock(&state.audio);
+    AudioDeviceEvent {
+        output: a.output.clone(),
+        input: a.input.clone(),
+    }
+}
+
+/// Valida os ids, grava (atômico) e aplica na hora. Com a voz ainda carregando, vale na partida dela.
+#[tauri::command]
+pub async fn set_settings(
+    app: AppHandle,
+    state: State<'_, VoiceHub>,
+    settings: Settings,
+) -> Result<(), String> {
+    let new = settings.normalized();
+    let check = new.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(id) = &check.output_device
+            && !spark_voice::device_exists(false, id)
+        {
+            return Err(format!(
+                "A saída de áudio escolhida não existe mais ({id}). Atualize a lista de dispositivos."
+            ));
+        }
+        if let Some(id) = &check.input_device
+            && !spark_voice::device_exists(true, id)
+        {
+            return Err(format!(
+                "O microfone escolhido não existe mais ({id}). Atualize a lista de dispositivos."
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("falha ao validar os dispositivos: {e}"))??;
+
+    let path = settings_path(&app).ok_or("Sem pasta de dados para salvar as configurações.")?;
+    settings::save(&path, &new)?;
+    let old = std::mem::replace(&mut *lock(&state.settings), new.clone());
+    log::info!(
+        "áudio: configurações salvas (saída={}, entrada={})",
+        new.output_device.as_deref().unwrap_or("padrão do Windows"),
+        new.input_device.as_deref().unwrap_or("padrão do Windows")
+    );
+    crate::display::touch(false); // a opção de acordar o monitor pode ter mudado
+    if let Some(v) = state.voice() {
+        if old.output_device != new.output_device {
+            v.set_output_device(new.output_device.clone());
+        }
+        if old.input_device != new.input_device {
+            v.set_input_device(new.input_device.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Fala uma frase curta no dispositivo de saída atual.
+#[tauri::command]
+pub fn test_output(app: AppHandle) -> Result<(), String> {
+    let Some(h) = hub(&app) else {
+        return Err("A voz ainda não foi preparada.".into());
+    };
+    let Some(v) = h.voice().filter(|_| available(&app)) else {
+        return Err(lock(&h.status)
+            .detail
+            .clone()
+            .unwrap_or_else(|| "A voz ainda está carregando; tente de novo em instantes.".into()));
+    };
+    v.stop_speaking();
+    v.speak("Teste de som do Spark. ");
+    v.speak_end();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_notice_reflects_fallbacks() {
+        let mut a = AudioInUse::default();
+        assert_eq!(a.notice(), None);
+        a.output_fallback = true;
+        assert!(a.notice().unwrap().contains("saída"));
+        a.input_fallback = true;
+        assert!(a.notice().unwrap().contains("Saída e microfone"));
+        a.output_fallback = false;
+        assert!(a.notice().unwrap().contains("microfone"));
+    }
 
     fn started() -> (Conv, u64) {
         let mut c = Conv::default();

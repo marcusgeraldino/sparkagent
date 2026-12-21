@@ -34,6 +34,12 @@ Os dados só saem por uma ação sua, e sempre por um destes caminhos:
 
 Nenhum outro acesso à rede é feito pelo Spark.
 
+## Log local
+
+O Spark grava um log pequeno em `%LOCALAPPDATA%\com.spark.assistant\logs\spark.log` (até ~1 MB, com rotação) com
+eventos técnicos: dispositivos de áudio abertos ou trocados e erros. **Não** registra o conteúdo das conversas nem o
+áudio. Ele fica só no seu computador; apague-o quando quiser.
+
 ## Áudio do microfone
 
 A palavra de ativação ("Spark"), a transcrição e a voz sintética rodam **localmente**, com modelos offline. O áudio fica

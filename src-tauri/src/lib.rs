@@ -2,7 +2,9 @@
 //! O motor de IA vive em [`engine`]; contrato em `docs/ARCHITECTURE.md`.
 
 mod confirm;
+mod display;
 mod engine;
+mod settings;
 mod voice;
 
 use std::sync::Mutex;
@@ -263,6 +265,7 @@ pub(crate) fn show_overlay(app: &AppHandle) {
     let _ = win.set_focus();
     let _ = app.emit("spark://overlay-shown", ());
     voice::preload(app);
+    display::touch(true);
 }
 
 fn toggle_overlay(app: &AppHandle) {
@@ -328,11 +331,35 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Log em arquivo: `%LOCALAPPDATA%\com.spark.assistant\logs\spark.log`, nível info, ~500 KB por arquivo e UM
+/// arquivo anterior datado (`KeepSome(2)`: no máximo ~1 MB no total). Nunca registra o conteúdo das conversas
+/// (as transcrições só aparecem em `debug`, que fica desligado aqui).
+fn log_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    use tauri_plugin_log::{RotationStrategy, Target, TargetKind};
+    let mut b = tauri_plugin_log::Builder::new()
+        .level(log::LevelFilter::Info)
+        // Bibliotecas ruidosas: só avisos e erros.
+        .level_for("tao", log::LevelFilter::Warn)
+        .level_for("wry", log::LevelFilter::Warn)
+        .level_for("tracing", log::LevelFilter::Warn)
+        .max_file_size(500_000)
+        .rotation_strategy(RotationStrategy::KeepSome(2))
+        .clear_targets()
+        .target(Target::new(TargetKind::LogDir {
+            file_name: Some("spark".into()),
+        }));
+    if cfg!(debug_assertions) {
+        b = b.target(Target::new(TargetKind::Stdout));
+    }
+    b.build()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let hotkey = Shortcut::new(Some(Modifiers::CONTROL), Code::Space);
 
     tauri::Builder::default()
+        .plugin(log_plugin())
         // Uma segunda instância só abre o overlay da que já está rodando.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_overlay(app)
@@ -373,6 +400,7 @@ pub fn run() {
             }
             engine::setup(app.handle())?;
             voice::setup(app.handle());
+            display::setup(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -384,6 +412,11 @@ pub fn run() {
             voice::voice_listen,
             voice::voice_cancel,
             voice::voice_status,
+            voice::audio_devices,
+            voice::get_settings,
+            voice::set_settings,
+            voice::test_output,
+            voice::audio_in_use,
         ])
         .build(tauri::generate_context!())
         .expect("falha ao iniciar o Spark")
@@ -393,6 +426,7 @@ pub fn run() {
                 code: None, api, ..
             } => api.prevent_exit(),
             RunEvent::Exit => {
+                display::shutdown();
                 voice::shutdown(app);
                 engine::shutdown(app);
             }

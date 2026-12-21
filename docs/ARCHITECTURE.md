@@ -151,6 +151,68 @@ type VoiceStatus = {
 ```
 `loading` = baixando/carregando modelos; `idle` = esperando "Spark"; `off` = voz desativada/indisponível (o texto continua funcionando).
 
+### Dispositivos de áudio e configurações
+
+Sem escolha do usuário (`null`), saída e microfone **acompanham o padrão do Windows** (papéis console/multimídia): o
+`spark-voice` ouve `IMMNotificationClient` (troca do padrão, dispositivo plugado/removido) e, como rede de segurança, confere
+a cada 3 s quando ocioso e **antes de cada resposta falada**; se o padrão mudou, fecha e reabre no novo. O microfone só é
+reaberto entre falas (a palavra de ativação continua valendo no novo). Com áudio tocando, a frase em curso termina no
+dispositivo antigo. Com dispositivo escolhido, o padrão é ignorado; se o escolhido sumir, usa o padrão e avisa em
+`VoiceStatus.detail` (estado `idle`), e volta ao escolhido quando ele reaparecer. API Rust: `spark_voice::audio_devices()`,
+`device_exists`, `Voice::set_output_device(Option<String>)`, `Voice::set_input_device(Option<String>)`.
+
+Ids = id do endpoint WASAPI (`wasapi:{0.0.0.00000000}.{guid}`; único e estável). Rótulos = nome do sistema; nomes repetidos
+ganham ` (1)`, ` (2)` (ordem dos ids).
+
+Configurações persistentes em `%APPDATA%\com.spark.assistant\settings.json` (separado do `config.json`; escrita atômica;
+ausente ou corrompido = padrão do Windows):
+
+```json
+{ "output_device": null, "input_device": null, "wake_display": true }
+```
+`wake_display` (padrão `true`; arquivos antigos sem o campo ficam ligados): acordar o monitor ao chamar o Spark (abaixo).
+
+| Comando | Args | Efeito |
+|---|---|---|
+| `audio_devices` | — | `Promise<{ outputs: Dev[], inputs: Dev[] }>`, `Dev = { id: string, label: string, is_default: boolean }` |
+| `get_settings` | — | `Promise<{ output_device: string \| null, input_device: string \| null, wake_display: boolean }>` |
+| `set_settings` | `settings` (mesmo formato; `wake_display` ausente = `true`) | valida os ids (erro legível se não existir), grava e aplica na hora, sem reiniciar |
+| `test_output` | — | fala "Teste de som do Spark." na saída atual; erro legível se a voz não carregou |
+| `audio_in_use` | — | `Promise<{ output: string, input: string }>`: rótulos em uso agora (extra; `""` = ainda não aberto) |
+
+| Evento | Payload |
+|---|---|
+| `spark://audio-device` | `{ output: string, input: string }`: rótulos em uso; emitido quando algum muda (inclusive ao seguir o padrão do Windows) |
+
+### Acordar o monitor (`src-tauri/src/display.rs`)
+
+Se o som sai pelo monitor (HDMI/DisplayPort) e ele entra em descanso, o Windows **remove o endpoint de áudio** (medido: some
+~0,3–0,6 s depois de apagar a tela). Com `wake_display` ligado, ao iniciar uma interação (palavra de ativação, atalho, botão do
+microfone, overlay aberto) o Spark chama `SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED)` **e** um `SendInput` de
+movimento de mouse nulo (dx=dy=0, não mexe no cursor). Medido (`examples/wake_display`): só o primeiro **não** liga uma tela já
+apagada (20 s sem saída); com o `SendInput` o endpoint volta em ~0,4–0,5 s.
+
+A tela é mantida acordada enquanto há interação (overlay visível, ouvindo, transcrevendo, falando ou conversa contínua) e solta
+com `SetThreadExecutionState(ES_CONTINUOUS)` ~3 s depois que ela acaba (Esc, fim da conversa, overlay escondido sem voz, erro),
+ao desligar a opção, ao sair do app e por um timeout de segurança de 10 min sem atividade. Uma thread própria (`spark-display`)
+segura o estado (ele vale por thread e some com ela); `display::Wake` é a máquina de estados pura e testada.
+
+Fala sem saída: com frase na fila e sem saída, o `spark-voice` espera até 5 s a saída (padrão ou escolhida) reaparecer, mantendo a
+fila; Esc interrompe na hora. Passado o prazo, descarta o resto da resposta e emite o erro amigável uma vez. O log (info) registra
+quando a tela é acordada/liberada e quanto a saída levou para voltar.
+
+Abertura dos dispositivos: o cpal tem um "handle padrão virtual" (ativação por `ActivateAudioInterfaceAsync`). Com um fluxo de
+entrada aberto num handle padrão, ativar a saída num handle padrão falha com `RPC_E_CHANGED_MODE` (0x80010106) e o Spark ficava
+mudo ao acordar o monitor. Por isso `audio.rs` resolve o padrão para o endpoint **específico** (pelo id) e o abre por
+`IMMDevice::Activate`; quem acompanha a troca do padrão é o `devices::DefaultWatch` (notificação + conferência periódica).
+Reprodução: `examples/com_mode.rs --sleep --mic` e `examples/engine_wake.rs`.
+
+### Log
+
+`%LOCALAPPDATA%\com.spark.assistant\logs\spark.log` (`tauri-plugin-log`, nível info, 500 KB por arquivo + 1 anterior datado).
+Registra dispositivos abertos/trocados, reaberturas e erros de áudio. Nunca o conteúdo das conversas (transcrições só em
+`debug`, desligado).
+
 ### Conversa contínua (voz)
 
 Uma conversa começa com "Spark", segurar o atalho ou o botão de microfone. Depois de cada resposta falada, o núcleo

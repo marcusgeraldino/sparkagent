@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::devices::{device_id, device_name};
 use crate::ring::Ring;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
@@ -13,7 +14,14 @@ use cpal::{
 pub struct Open {
     _stream: Stream,
     pub rate: u32,
+    /// Rótulo do dispositivo (nome do sistema).
     pub name: String,
+    /// Id do endpoint realmente aberto.
+    pub id: String,
+    /// Foi pedido um dispositivo que não existe mais: abriu o padrão.
+    pub fell_back: bool,
+    /// O sistema religou o fluxo a outra rota (mudou o padrão): reabrir.
+    pub route_changed: Arc<AtomicBool>,
     /// Vira `true` quando o dispositivo some/invalida (desconexão, troca de formato...).
     pub broken: Arc<AtomicBool>,
     /// Encerra a thread que repassa o áudio de entrada.
@@ -26,56 +34,86 @@ impl Drop for Open {
     }
 }
 
-fn device_label(d: &Device) -> String {
-    d.description()
-        .map(|x| x.name().to_string())
-        .or_else(|_| d.id().map(|i| i.to_string()))
-        .unwrap_or_else(|_| "?".into())
-}
-
-fn matches(d: &Device, wanted: &str) -> bool {
-    let w = wanted.to_lowercase();
-    d.id().map(|i| i.to_string() == wanted).unwrap_or(false)
-        || device_label(d).to_lowercase().contains(&w)
-}
-
-fn find_device(input: bool, wanted: Option<&str>) -> Option<Device> {
+/// Procura o dispositivo: id exato primeiro; depois (compatibilidade) trecho do nome. Devolve também se
+/// precisou cair no padrão porque o pedido não existe.
+fn find_device(input: bool, wanted: Option<&str>) -> Option<(Device, bool)> {
     let host = cpal::default_host();
-    if let Some(w) = wanted.filter(|w| !w.trim().is_empty()) {
-        let list = if input {
-            host.input_devices().ok().map(|d| d.collect::<Vec<_>>())
+    let mut fell_back = false;
+    if let Some(w) = wanted.map(str::trim).filter(|w| !w.is_empty()) {
+        let list: Vec<Device> = if input {
+            host.input_devices()
+                .map(|d| d.collect())
+                .unwrap_or_default()
         } else {
-            host.output_devices().ok().map(|d| d.collect::<Vec<_>>())
+            host.output_devices()
+                .map(|d| d.collect())
+                .unwrap_or_default()
         };
-        if let Some(d) = list.and_then(|l| l.into_iter().find(|d| matches(d, w))) {
-            return Some(d);
+        let lw = w.to_lowercase();
+        let found = list
+            .iter()
+            .position(|d| device_id(d).as_deref() == Some(w))
+            .or_else(|| {
+                list.iter()
+                    .position(|d| device_name(d).to_lowercase().contains(&lw))
+            });
+        if let Some(i) = found {
+            return list.into_iter().nth(i).map(|d| (d, false));
         }
-        log::warn!("dispositivo '{w}' não encontrado; usando o padrão");
+        log::warn!(
+            "áudio: dispositivo de {} salvo não encontrado ({w}); usando o padrão do sistema",
+            if input { "entrada" } else { "saída" }
+        );
+        fell_back = true;
     }
-    if input {
+    default_device(&host, input).map(|d| (d, fell_back))
+}
+
+/// Dispositivo padrão do sistema, como endpoint ESPECÍFICO (resolvido pelo id), nunca como o "handle
+/// padrão virtual" do cpal.
+///
+/// O handle virtual ativa o cliente de áudio por `ActivateAudioInterfaceAsync`; com um fluxo de entrada
+/// aberto num handle padrão, ativar a saída num handle padrão falha com `RPC_E_CHANGED_MODE`
+/// (0x80010106, "Não é possível alterar o modo de thread") e o Spark ficava mudo quando o monitor acordava.
+/// Reproduzido em `examples/com_mode.rs --mic`. Com endpoint específico a ativação é a clássica
+/// (`IMMDevice::Activate`); quem acompanha a troca do padrão somos nós (`devices::DefaultWatch`).
+fn default_device(host: &cpal::Host, input: bool) -> Option<Device> {
+    let handle = if input {
         host.default_input_device()
     } else {
         host.default_output_device()
-    }
+    }?;
+    let Some(id) = device_id(&handle) else {
+        return Some(handle);
+    };
+    let list: Vec<Device> = if input {
+        host.input_devices()
+            .map(|d| d.collect())
+            .unwrap_or_default()
+    } else {
+        host.output_devices()
+            .map(|d| d.collect())
+            .unwrap_or_default()
+    };
+    Some(
+        list.into_iter()
+            .find(|d| device_id(d).as_deref() == Some(id.as_str()))
+            .unwrap_or(handle),
+    )
 }
 
-/// Lista os nomes dos dispositivos (entrada, saída) — útil para configuração/diagnóstico.
-pub fn list_devices() -> (Vec<String>, Vec<String>) {
-    let host = cpal::default_host();
-    let ins = host
-        .input_devices()
-        .map(|d| d.map(|d| device_label(&d)).collect())
-        .unwrap_or_default();
-    let outs = host
-        .output_devices()
-        .map(|d| d.map(|d| device_label(&d)).collect())
-        .unwrap_or_default();
-    (ins, outs)
-}
-
-fn err_handler(broken: Arc<AtomicBool>, what: &'static str) -> impl FnMut(Error) + Send + 'static {
+fn err_handler(
+    broken: Arc<AtomicBool>,
+    route_changed: Arc<AtomicBool>,
+    what: &'static str,
+) -> impl FnMut(Error) + Send + 'static {
     move |e: Error| match e.kind() {
-        ErrorKind::DeviceChanged | ErrorKind::Xrun | ErrorKind::RealtimeDenied => {}
+        ErrorKind::Xrun | ErrorKind::RealtimeDenied => {}
+        // O WASAPI não religa o fluxo ao novo padrão: o fluxo continua no dispositivo antigo.
+        ErrorKind::DeviceChanged | ErrorKind::StreamInvalidated => {
+            log::info!("áudio: a rota de {what} mudou; vou reabrir");
+            route_changed.store(true, Ordering::SeqCst);
+        }
         _ => {
             log::warn!("erro no fluxo de {what}: {e}");
             broken.store(true, Ordering::SeqCst);
@@ -88,16 +126,18 @@ pub fn open_input(
     wanted: Option<&str>,
     on_chunk: impl FnMut(Vec<f32>) + Send + 'static,
 ) -> Result<Open, String> {
-    let device =
+    let (device, fell_back) =
         find_device(true, wanted).ok_or_else(|| "nenhum microfone encontrado".to_string())?;
-    let name = device_label(&device);
+    let name = device_name(&device);
+    let id = device_id(&device).unwrap_or_default();
     let supported = device
         .default_input_config()
         .map_err(|e| format!("configuração do microfone '{name}': {e}"))?;
     let format = supported.sample_format();
     let config: StreamConfig = supported.into();
     let broken = Arc::new(AtomicBool::new(false));
-    let err = err_handler(broken.clone(), "entrada");
+    let route_changed = Arc::new(AtomicBool::new(false));
+    let err = err_handler(broken.clone(), route_changed.clone(), "entrada");
     let channels = config.channels as usize;
     let rate = config.sample_rate;
     // O callback só escreve no ring (sem alocar/bloquear); uma thread à parte repassa os blocos.
@@ -123,6 +163,9 @@ pub fn open_input(
         _stream: stream,
         rate,
         name,
+        id,
+        fell_back,
+        route_changed,
         broken,
         pump_stop,
     })
@@ -193,16 +236,18 @@ pub fn open_output(
     wanted: Option<&str>,
     fill: impl FnMut(&mut [f32]) + Send + 'static,
 ) -> Result<Open, String> {
-    let device = find_device(false, wanted)
+    let (device, fell_back) = find_device(false, wanted)
         .ok_or_else(|| "nenhuma saída de áudio encontrada".to_string())?;
-    let name = device_label(&device);
+    let name = device_name(&device);
+    let id = device_id(&device).unwrap_or_default();
     let supported = device
         .default_output_config()
         .map_err(|e| format!("configuração da saída '{name}': {e}"))?;
     let format = supported.sample_format();
     let config: StreamConfig = supported.into();
     let broken = Arc::new(AtomicBool::new(false));
-    let err = err_handler(broken.clone(), "saída");
+    let route_changed = Arc::new(AtomicBool::new(false));
+    let err = err_handler(broken.clone(), route_changed.clone(), "saída");
     let channels = config.channels as usize;
     let rate = config.sample_rate;
     let pump_stop = Arc::new(AtomicBool::new(false));
@@ -221,6 +266,9 @@ pub fn open_output(
         _stream: stream,
         rate,
         name,
+        id,
+        fell_back,
+        route_changed,
         broken,
         pump_stop,
     })

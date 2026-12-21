@@ -11,4 +11,9 @@ sherpa-onnx = { version = "=1.13.8", default-features = false, features = ["stat
 cpal = "0.18"
 log = "0.4"
 
+[target.'cfg(windows)'.dependencies]
+# Notificação de mudança do dispositivo padrão (IMMNotificationClient). Mesma versão do cpal.
+windows-core = "0.62"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Power", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+
 [dev-dependencies]

@@ -80,7 +80,13 @@ desligar a proteção.
 Tudo em `%APPDATA%\com.spark.assistant` (normalmente `C:\Users\<você>\AppData\Roaming\com.spark.assistant`):
 
 - `config.json` (opcional): modelo (`"model": "haiku"`), caminho do Claude (`"claude_path"`), `confirmar_acoes`, etc.
+- `settings.json`: dispositivos de áudio escolhidos (`{ "output_device": null, "input_device": null, "wake_display": true }`;
+  `null` = acompanhar o padrão do Windows; `wake_display` = acordar o monitor quando você chama o Spark, útil quando o som sai
+  pelo monitor e ele desliga sozinho). Normalmente mudado pela interface; apague o arquivo para voltar ao padrão.
 - `models\`: modelos de voz (~740 MB). **Para liberar o espaço, apague essa pasta**; o Spark baixa de novo se precisar.
+
+**Log**: `%LOCALAPPDATA%\com.spark.assistant\logs\spark.log` (até ~1 MB, com rotação). Mostra os dispositivos de áudio abertos
+e trocados e os erros; não grava o conteúdo das conversas. Anexe-o ao relatar um problema de som.
 
 O desinstalador remove o programa, mas mantém essa pasta. Apague-a à mão se quiser remover tudo. Veja também
 [`PRIVACY.md`](PRIVACY.md).

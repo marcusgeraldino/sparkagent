@@ -10,6 +10,8 @@
 //! Nenhum áudio é gravado em disco e transcrições só são logadas em nível `debug`.
 
 mod audio;
+mod devices;
+pub mod display;
 mod engine;
 pub mod models;
 mod ring;
@@ -19,7 +21,10 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
-pub use audio::list_devices;
+pub use devices::{
+    AudioDevice, AudioDevices, audio_devices, change_generation, default_id, device_exists,
+    device_label, list_devices,
+};
 pub use models::{Synthesizer, Transcriber};
 
 /// Configuração. `models_dir` contém as pastas `kws-en/`, `vad/`, `asr-pt/` e `tts-pt/`.
@@ -30,9 +35,11 @@ pub struct VoiceConfig {
     pub keyword: String,
     /// Limiar do KWS (0..1). Menor = mais sensível (e mais falsos disparos). Padrão calibrado: 0.25.
     pub kws_threshold: f32,
-    /// Nome (ou trecho do nome) do microfone; `None` = padrão do sistema.
+    /// Id do microfone (veja [`audio_devices`]; aceita também um trecho do nome); `None` = padrão do
+    /// sistema, que o motor acompanha se mudar.
     pub input_device: Option<String>,
-    /// Nome (ou trecho do nome) da saída; `None` = padrão do sistema.
+    /// Id da saída (veja [`audio_devices`]; aceita também um trecho do nome); `None` = padrão do sistema,
+    /// que o motor acompanha se mudar.
     pub output_device: Option<String>,
     /// Silêncio após a fala que encerra a captura.
     pub end_silence_ms: u32,
@@ -70,6 +77,16 @@ impl Default for VoiceConfig {
     }
 }
 
+/// Dispositivo de áudio aberto pelo motor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInUse {
+    pub id: String,
+    /// Rótulo único (o mesmo de [`AudioDevice::label`]).
+    pub label: String,
+    /// O dispositivo escolhido não existe: está usando o padrão do sistema.
+    pub fell_back: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum VoiceEvent {
     /// KWS, VAD e TTS carregados (o ASR carrega sob demanda). Emitido de novo quando o microfone volta depois de uma falha.
@@ -89,6 +106,10 @@ pub enum VoiceEvent {
     Cancelled,
     SpeakingStarted,
     SpeakingFinished,
+    /// A saída em uso mudou (abertura inicial, troca pela API ou mudança do padrão do Windows).
+    OutputDevice(DeviceInUse),
+    /// O microfone em uso mudou (idem).
+    InputDevice(DeviceInUse),
     /// Mensagem legível em português.
     Error(String),
 }
@@ -200,6 +221,18 @@ impl Voice {
         let _ = self.tx.send(engine::Msg::Preload);
     }
 
+    /// Troca a saída sem reiniciar (`None` = padrão do Windows, que passa a ser acompanhado). A troca
+    /// vale em até ~100 ms; `VoiceEvent::OutputDevice` confirma. Não valida o id: use
+    /// [`device_exists`]; id inexistente cai no padrão (`fell_back`).
+    pub fn set_output_device(&self, device: Option<String>) {
+        self.playback.set_output_device(device);
+    }
+
+    /// Troca o microfone sem reiniciar (`None` = padrão do Windows). `VoiceEvent::InputDevice` confirma.
+    pub fn set_input_device(&self, device: Option<String>) {
+        let _ = self.tx.send(engine::Msg::SetInput(device));
+    }
+
     /// Liga/desliga a ativação por voz (o microfone continua aberto para o modo manual).
     pub fn set_wake_enabled(&self, on: bool) {
         let _ = self.tx.send(engine::Msg::SetWake(on));
@@ -214,6 +247,75 @@ impl Voice {
     /// Emite `Level` também fora de `Listening` (útil para diagnóstico; padrão: desligado).
     pub fn set_idle_level(&self, on: bool) {
         let _ = self.tx.send(engine::Msg::SetIdleLevel(on));
+    }
+}
+
+/// Diagnóstico de áudio (exemplos e testes manuais). Não faz parte da API estável.
+#[doc(hidden)]
+pub mod diag {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::time::Duration;
+
+    #[derive(Debug, Clone)]
+    pub struct ToneReport {
+        pub name: String,
+        pub id: String,
+        pub rate: u32,
+        /// Quadros (amostras mono) que o callback de saída consumiu.
+        pub frames: u64,
+        pub callbacks: u64,
+        pub broken: bool,
+    }
+
+    /// Abre o microfone `device` (id; `None` = padrão) por `ms` e conta as amostras recebidas.
+    pub fn capture_probe(device: Option<&str>, ms: u64) -> Result<ToneReport, String> {
+        let frames = Arc::new(AtomicU64::new(0));
+        let callbacks = Arc::new(AtomicU64::new(0));
+        let (f, c) = (frames.clone(), callbacks.clone());
+        let inp = crate::audio::open_input(device, move |chunk| {
+            f.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            c.fetch_add(1, Ordering::Relaxed);
+        })?;
+        std::thread::sleep(Duration::from_millis(ms));
+        Ok(ToneReport {
+            name: inp.name.clone(),
+            id: inp.id.clone(),
+            rate: inp.rate,
+            frames: frames.load(Ordering::Relaxed),
+            callbacks: callbacks.load(Ordering::Relaxed),
+            broken: inp.broken.load(Ordering::SeqCst),
+        })
+    }
+
+    /// Abre a saída `device` (id; `None` = padrão), toca um tom de 440 Hz baixo por `ms` e relata
+    /// quanto o callback consumiu.
+    pub fn play_tone(device: Option<&str>, ms: u64) -> Result<ToneReport, String> {
+        let frames = Arc::new(AtomicU64::new(0));
+        let callbacks = Arc::new(AtomicU64::new(0));
+        let rate = Arc::new(AtomicU32::new(48_000));
+        let (f, c, r) = (frames.clone(), callbacks.clone(), rate.clone());
+        let mut phase = 0.0f32;
+        let out = crate::audio::open_output(device, move |buf| {
+            let step = 440.0 * std::f32::consts::TAU / r.load(Ordering::Relaxed) as f32;
+            for s in buf.iter_mut() {
+                *s = phase.sin() * 0.05;
+                phase = (phase + step) % std::f32::consts::TAU;
+            }
+            f.fetch_add(buf.len() as u64, Ordering::Relaxed);
+            c.fetch_add(1, Ordering::Relaxed);
+        })?;
+        rate.store(out.rate, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(ms));
+        let broken = out.broken.load(Ordering::SeqCst);
+        Ok(ToneReport {
+            name: out.name.clone(),
+            id: out.id.clone(),
+            rate: out.rate,
+            frames: frames.load(Ordering::Relaxed),
+            callbacks: callbacks.load(Ordering::Relaxed),
+            broken,
+        })
     }
 }
 

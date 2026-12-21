@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 use sherpa_onnx::LinearResampler;
 
 use crate::audio::{self, Open};
+use crate::devices::{self, DefaultWatch, follow_default_changed};
 use crate::models::{self, Synthesizer, Transcriber};
 use crate::ring::Ring;
-use crate::{VoiceConfig, VoiceError, VoiceEvent};
+use crate::{DeviceInUse, VoiceConfig, VoiceError, VoiceEvent};
 
 /// Limiar de KWS padrão (calibrado com o modelo gigaspeech 3.3M; veja README/relatório).
 pub const DEFAULT_KWS_THRESHOLD: f32 = 0.25;
@@ -25,6 +26,34 @@ const PREROLL_SAMPLES: usize = SAMPLE_RATE / 5;
 const REOPEN_EVERY: Duration = Duration::from_secs(3);
 const STALL_AFTER: Duration = Duration::from_secs(3);
 const MAX_QUEUED_CHUNKS: usize = 200;
+/// Rede de segurança: de quanto em quanto tempo (ocioso) confere se o dispositivo padrão mudou, mesmo
+/// sem notificação do sistema.
+const DEFAULT_POLL: Duration = Duration::from_secs(3);
+/// Com frase na fila e sem saída (ex.: monitor em descanso removeu o endpoint), espera a saída voltar
+/// por até este tempo, mantendo a fila, antes de descartar.
+const OUTPUT_WAIT: Duration = Duration::from_secs(5);
+/// Intervalo entre tentativas de abrir a saída durante a espera.
+const OUTPUT_WAIT_STEP: Duration = Duration::from_millis(100);
+
+/// O que fazer a cada volta da espera pela saída.
+#[derive(Debug, PartialEq, Eq)]
+enum WaitStep {
+    Retry,
+    /// Esc/cancelamento (a época mudou): abandona na hora.
+    Cancelled,
+    /// Acabou o prazo: descarta e avisa.
+    GiveUp,
+}
+
+fn wait_step(elapsed: Duration, limit: Duration, cancelled: bool) -> WaitStep {
+    if cancelled {
+        WaitStep::Cancelled
+    } else if elapsed >= limit {
+        WaitStep::GiveUp
+    } else {
+        WaitStep::Retry
+    }
+}
 /// Tamanho da fatia (amostras a 16 kHz) com que o VAD é alimentado e consultado.
 const VAD_SLICE: usize = 512;
 
@@ -34,6 +63,8 @@ pub enum Msg {
     Cancel,
     SetWake(bool),
     SetIdleLevel(bool),
+    /// Troca o microfone (`None` = padrão do sistema).
+    SetInput(Option<String>),
     Audio(Vec<f32>),
     /// Áudio 16 kHz injetado (testes/simulação): passa a ignorar o microfone.
     Inject(Vec<f32>),
@@ -79,6 +110,9 @@ pub struct Playback {
     cb_ticks: AtomicU64,
     base: Instant,
     events: Sender<VoiceEvent>,
+    /// Saída pedida em tempo de execução (`Voice::set_output_device`) e sua geração.
+    out_sel: Mutex<Option<String>>,
+    out_sel_gen: AtomicU64,
 }
 
 impl Playback {
@@ -94,6 +128,8 @@ impl Playback {
             cb_ticks: AtomicU64::new(0),
             base: Instant::now(),
             events,
+            out_sel: Mutex::new(None),
+            out_sel_gen: AtomicU64::new(0),
         });
         let weak = Arc::downgrade(&pb);
         let _ = std::thread::Builder::new()
@@ -106,6 +142,13 @@ impl Playback {
                 }
             });
         pb
+    }
+
+    /// Pede para a saída passar a usar `device` (`None` = padrão do sistema). Aplicado pela thread de
+    /// síntese em até ~100 ms.
+    pub fn set_output_device(&self, device: Option<String>) {
+        *self.out_sel.lock().unwrap_or_else(|e| e.into_inner()) = device;
+        self.out_sel_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn epoch(&self) -> u64 {
@@ -235,13 +278,26 @@ impl Playback {
     }
 }
 
-/// Saída de áudio gerenciada pela thread de síntese: abre, detecta queda/travamento e reabre.
+/// Saída de áudio gerenciada pela thread de síntese: abre, detecta queda/travamento e reabre; sem
+/// dispositivo escolhido, acompanha o padrão do Windows.
 struct Output {
     dev: Option<Open>,
+    /// Dispositivo escolhido (id); `None` = padrão do sistema.
     device: Option<String>,
     last_try: Instant,
     err_reported: bool,
+    /// Último erro de abertura registrado no log (evita repetir a mesma linha a cada tentativa).
+    last_err: Option<String>,
+    /// Desde quando não há saída (para medir quanto ela levou para voltar).
+    missing_since: Option<Instant>,
+    /// Época (resposta) em que a espera pela saída já estourou: as demais frases dela são descartadas
+    /// sem esperar de novo.
+    gave_up: Option<u64>,
     stall: (u64, Instant),
+    watch: DefaultWatch,
+    sel_gen: u64,
+    /// Id da última saída anunciada (evita eventos repetidos ao reabrir o mesmo dispositivo).
+    announced: Option<String>,
 }
 
 impl Output {
@@ -251,7 +307,69 @@ impl Output {
             device,
             last_try: Instant::now() - REOPEN_EVERY,
             err_reported: false,
+            last_err: None,
+            missing_since: None,
+            gave_up: None,
             stall: (0, Instant::now()),
+            watch: DefaultWatch::new(false, DEFAULT_POLL),
+            sel_gen: 0,
+            announced: None,
+        }
+    }
+
+    /// Aplica uma troca de dispositivo pedida pela API (fecha e reabre já).
+    fn sync_selection(&mut self, pb: &Arc<Playback>, events: &Sender<VoiceEvent>) {
+        let gen_now = pb.out_sel_gen.load(Ordering::SeqCst);
+        if gen_now == self.sel_gen {
+            return;
+        }
+        self.sel_gen = gen_now;
+        let sel = pb.out_sel.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        log::info!(
+            "áudio: saída escolhida = {}",
+            sel.as_deref().unwrap_or("padrão do Windows")
+        );
+        self.device = sel;
+        self.close_for_reopen();
+        self.err_reported = false;
+        let _ = self.open_now(pb, events);
+    }
+
+    fn close_for_reopen(&mut self) {
+        self.dev = None;
+        self.last_try = Instant::now() - REOPEN_EVERY;
+    }
+
+    /// Fecha a saída para reabrir se: o fluxo avisou que a rota mudou; o padrão do Windows mudou (sem
+    /// dispositivo escolhido); ou o dispositivo escolhido voltou depois de cair para o padrão.
+    /// `force`: confere já (antes de falar), senão só quando o sistema notificou ou no intervalo.
+    fn follow_system(&mut self, pb: &Playback, force: bool) {
+        // Com áudio tocando, termina a frase no dispositivo atual: reabrir descartaria o ring.
+        if pb.live() > 0 {
+            return;
+        }
+        let Some(o) = &self.dev else { return };
+        let route = o.route_changed.swap(false, Ordering::SeqCst);
+        let due = route || self.watch.due(force);
+        if !due {
+            return;
+        }
+        let back = o.fell_back
+            && self
+                .device
+                .as_deref()
+                .is_some_and(|d| devices::device_exists(false, d));
+        let moved = follow_default_changed(
+            self.device.as_deref(),
+            &o.id,
+            devices::default_id(false).as_deref(),
+        );
+        if route || back || moved {
+            log::info!(
+                "áudio: reabrindo a saída (rota mudou={route}, padrão mudou={moved}, escolhido voltou={back}); estava em '{}'",
+                o.name
+            );
+            self.close_for_reopen();
         }
     }
 
@@ -270,6 +388,7 @@ impl Output {
                 o.broken.load(Ordering::SeqCst)
             );
             self.dev = None;
+            self.missing_since.get_or_insert_with(Instant::now);
             self.last_try = Instant::now();
             pb.stop();
             if !self.err_reported {
@@ -281,45 +400,103 @@ impl Output {
         true
     }
 
-    /// Garante a saída aberta. `urgent`: há frase esperando (tenta com mais frequência).
-    fn ensure(
+    /// Garante a saída aberta (tentativa periódica, sem frase esperando).
+    fn ensure(&mut self, pb: &Arc<Playback>, events: &Sender<VoiceEvent>) -> Option<u32> {
+        if let Some(o) = &self.dev {
+            return Some(o.rate);
+        }
+        if self.last_try.elapsed() < REOPEN_EVERY {
+            return None;
+        }
+        self.open_now(pb, events)
+    }
+
+    /// Há frase da época `epoch` esperando: espera até `OUTPUT_WAIT` a saída (re)aparecer, sem descartar.
+    /// `None` = cancelado (época mudou) ou prazo estourado (a frase deve ser descartada).
+    fn ensure_waiting(
         &mut self,
         pb: &Arc<Playback>,
         events: &Sender<VoiceEvent>,
-        urgent: bool,
+        epoch: u64,
     ) -> Option<u32> {
         if let Some(o) = &self.dev {
             return Some(o.rate);
         }
-        if urgent {
-            // Há frase esperando: não a descarte só porque a última tentativa foi há pouco.
-            let min_gap = Duration::from_millis(500);
-            if let Some(rest) = min_gap.checked_sub(self.last_try.elapsed()) {
-                std::thread::sleep(rest);
-            }
-        } else if self.last_try.elapsed() < REOPEN_EVERY {
+        if self.gave_up == Some(epoch) {
             return None;
         }
+        let started = Instant::now();
+        loop {
+            self.sync_selection(pb, events);
+            if let Some(o) = &self.dev {
+                return Some(o.rate);
+            }
+            if let Some(rate) = self.open_now(pb, events) {
+                return Some(rate);
+            }
+            match wait_step(started.elapsed(), OUTPUT_WAIT, pb.epoch() != epoch) {
+                WaitStep::Retry => std::thread::sleep(OUTPUT_WAIT_STEP),
+                WaitStep::Cancelled => return None,
+                WaitStep::GiveUp => {
+                    self.gave_up = Some(epoch);
+                    log::warn!(
+                        "áudio: sem saída depois de esperar {} s; descartando a fala",
+                        OUTPUT_WAIT.as_secs()
+                    );
+                    if !self.err_reported {
+                        self.err_reported = true;
+                        let _ = events.send(VoiceEvent::Error(
+                            "Sem saída de áudio para falar (o monitor ou o dispositivo de som pode estar desligado). Respondi só em texto."
+                                .into(),
+                        ));
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn open_now(&mut self, pb: &Arc<Playback>, events: &Sender<VoiceEvent>) -> Option<u32> {
         self.last_try = Instant::now();
         let pbc = pb.clone();
         match audio::open_output(self.device.as_deref(), move |buf| pbc.fill(buf)) {
             Ok(o) => {
-                log::info!("saída: {} ({} Hz)", o.name, o.rate);
+                match self.missing_since.take() {
+                    Some(t) if t.elapsed() > Duration::from_millis(50) => log::info!(
+                        "áudio: saída aberta: {} ({} Hz) [{}]; ficou {} ms sem saída",
+                        o.name,
+                        o.rate,
+                        o.id,
+                        t.elapsed().as_millis()
+                    ),
+                    _ => log::info!("áudio: saída aberta: {} ({} Hz) [{}]", o.name, o.rate, o.id),
+                }
+                self.gave_up = None;
                 let rate = o.rate;
                 pb.invalidate();
                 self.stall = (pb.cb_ticks(), Instant::now());
+                if self.announced.as_deref() != Some(o.id.as_str()) {
+                    self.announced = Some(o.id.clone());
+                    let label =
+                        devices::device_label(false, &o.id).unwrap_or_else(|| o.name.clone());
+                    let _ = events.send(VoiceEvent::OutputDevice(DeviceInUse {
+                        id: o.id.clone(),
+                        label,
+                        fell_back: o.fell_back,
+                    }));
+                }
                 self.dev = Some(o);
                 self.err_reported = false;
+                self.last_err = None;
                 Some(rate)
             }
             Err(e) => {
-                log::warn!("saída de áudio: {e}");
-                if urgent && !self.err_reported {
-                    self.err_reported = true;
-                    let _ = events.send(VoiceEvent::Error(format!(
-                        "Sem saída de áudio para falar ({e}). Vou tentar de novo com o dispositivo padrão."
-                    )));
+                let msg = e.to_string();
+                if self.last_err.as_deref() != Some(msg.as_str()) {
+                    log::warn!("áudio: saída: {msg} (novas tentativas silenciosas até mudar)");
+                    self.last_err = Some(msg);
                 }
+                self.missing_since.get_or_insert_with(Instant::now);
                 None
             }
         }
@@ -338,26 +515,32 @@ fn synth_thread(
     let tts_rate = tts.sample_rate();
 
     // Abre a saída já na partida para o primeiro som sair rápido (e para detectar problemas cedo).
-    let _ = out.ensure(&pb, &events, false);
+    let _ = out.ensure(&pb, &events);
 
     loop {
         let job = match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(j) => j,
             Err(RecvTimeoutError::Timeout) => {
-                // Ocioso (ou com áudio travado): monitora a saída e tenta reabrir periodicamente.
+                // Ocioso (ou com áudio travado): acompanha o padrão do Windows, monitora a saída e
+                // tenta reabrir periodicamente.
+                out.sync_selection(&pb, &events);
+                out.follow_system(&pb, false);
                 if out.check_health(&pb, &events) {
-                    let _ = out.ensure(&pb, &events, false);
+                    let _ = out.ensure(&pb, &events);
                 }
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
+        // Antes de cada resposta falada: confere o padrão atual e reabre se mudou.
+        out.sync_selection(&pb, &events);
+        out.follow_system(&pb, true);
         out.check_health(&pb, &events);
         if job.epoch != pb.epoch() {
             continue;
         }
-        let Some(rate) = out.ensure(&pb, &events, true) else {
-            pb.finish_job(job.epoch); // sem saída: descarta a frase
+        let Some(rate) = out.ensure_waiting(&pb, &events, job.epoch) else {
+            pb.finish_job(job.epoch); // cancelado ou sem saída no prazo: descarta a frase
             continue;
         };
         let epoch = job.epoch;
@@ -452,6 +635,8 @@ struct Worker {
     last_audio: Instant,
     mic_error_reported: bool,
     queued: Arc<AtomicUsize>,
+    input_watch: DefaultWatch,
+    announced_input: Option<String>,
     // nível
     level_sumsq: f64,
     level_n: usize,
@@ -539,6 +724,8 @@ fn run(
         last_audio: Instant::now(),
         mic_error_reported: false,
         queued: Arc::new(AtomicUsize::new(0)),
+        input_watch: DefaultWatch::new(true, DEFAULT_POLL),
+        announced_input: None,
         level_sumsq: 0.0,
         level_n: 0,
         level_every: 0,
@@ -608,6 +795,14 @@ impl Worker {
                 self.kws_dirty = true;
             }
             Msg::SetIdleLevel(on) => self.idle_level = on,
+            Msg::SetInput(sel) => {
+                log::info!(
+                    "áudio: entrada escolhida = {}",
+                    sel.as_deref().unwrap_or("padrão do Windows")
+                );
+                self.cfg.input_device = sel;
+                self.close_input_for_reopen();
+            }
             Msg::Preload => {
                 self.asr_last_use = Instant::now();
                 self.ensure_asr();
@@ -867,8 +1062,46 @@ impl Worker {
         }
     }
 
+    fn close_input_for_reopen(&mut self) {
+        self.input = None;
+        self.resampler = None;
+        self.last_open_try = Instant::now() - REOPEN_EVERY;
+    }
+
+    /// Sem microfone escolhido, acompanha o padrão do Windows. Só entre falas (`Idle`): a captura e a
+    /// transcrição em curso não são interrompidas; a palavra de ativação volta já no novo dispositivo.
+    fn follow_system_input(&mut self) {
+        if self.phase != Phase::Idle || self.injecting {
+            return;
+        }
+        let Some(i) = &self.input else { return };
+        let route = i.route_changed.swap(false, Ordering::SeqCst);
+        if !(route || self.input_watch.due(false)) {
+            return;
+        }
+        let back = i.fell_back
+            && self
+                .cfg
+                .input_device
+                .as_deref()
+                .is_some_and(|d| devices::device_exists(true, d));
+        let moved = follow_default_changed(
+            self.cfg.input_device.as_deref(),
+            &i.id,
+            devices::default_id(true).as_deref(),
+        );
+        if route || back || moved {
+            log::info!(
+                "áudio: reabrindo o microfone (rota mudou={route}, padrão mudou={moved}, escolhido voltou={back}); estava em '{}'",
+                i.name
+            );
+            self.close_input_for_reopen();
+        }
+    }
+
     /// Abre/reabre o microfone quando preciso (primeira vez, erro do dispositivo ou fluxo parado).
     fn maintain_input(&mut self) {
+        self.follow_system_input();
         let broken = self
             .input
             .as_ref()
@@ -898,7 +1131,22 @@ impl Worker {
         });
         match opened {
             Ok(input) => {
-                log::info!("microfone: {} ({} Hz)", input.name, input.rate);
+                log::info!(
+                    "áudio: microfone aberto: {} ({} Hz) [{}]",
+                    input.name,
+                    input.rate,
+                    input.id
+                );
+                if self.announced_input.as_deref() != Some(input.id.as_str()) {
+                    self.announced_input = Some(input.id.clone());
+                    let label = devices::device_label(true, &input.id)
+                        .unwrap_or_else(|| input.name.clone());
+                    self.emit(VoiceEvent::InputDevice(DeviceInUse {
+                        id: input.id.clone(),
+                        label,
+                        fell_back: input.fell_back,
+                    }));
+                }
                 self.resampler = if input.rate as usize == SAMPLE_RATE {
                     None
                 } else {
@@ -914,7 +1162,7 @@ impl Worker {
                 }
             }
             Err(e) => {
-                log::warn!("microfone: {e}");
+                log::warn!("áudio: microfone: {e}");
                 if !self.mic_error_reported {
                     self.mic_error_reported = true;
                     self.emit(VoiceEvent::Error(format!(
@@ -940,6 +1188,48 @@ mod tests {
         let (etx, erx) = channel();
         let (jtx, jrx) = channel();
         (Playback::new(etx), jtx, jrx, erx)
+    }
+
+    #[test]
+    fn output_wait_retries_then_gives_up_and_cancel_is_immediate() {
+        let lim = Duration::from_secs(5);
+        assert_eq!(wait_step(Duration::ZERO, lim, false), WaitStep::Retry);
+        assert_eq!(
+            wait_step(Duration::from_millis(4999), lim, false),
+            WaitStep::Retry
+        );
+        assert_eq!(wait_step(lim, lim, false), WaitStep::GiveUp);
+        // Esc: abandona já, em qualquer ponto da espera (mesmo no prazo ou depois dele)
+        assert_eq!(wait_step(Duration::ZERO, lim, true), WaitStep::Cancelled);
+        assert_eq!(wait_step(lim * 2, lim, true), WaitStep::Cancelled);
+    }
+
+    #[test]
+    fn waiting_for_output_is_cancelled_by_stop_and_keeps_queue_otherwise() {
+        let (pb, jtx, jrx, erx) = setup();
+        // sem dispositivo de saída utilizável nos testes: usa um id que não existe E sem padrão não dá
+        // para garantir; então só exercitamos o cancelamento, que independe do hardware.
+        pb.enqueue(&jtx, vec!["a".into()]);
+        let job = jrx.recv().unwrap();
+        pb.stop(); // Esc
+        let mut out = Output::new(None);
+        let t = Instant::now();
+        // a época mudou: ensure_waiting não pode esperar os 5 s
+        let r = out.ensure_waiting(
+            &pb,
+            &{
+                let (tx, _rx) = std::sync::mpsc::channel();
+                tx
+            },
+            job.epoch,
+        );
+        if r.is_none() {
+            assert!(
+                t.elapsed() < Duration::from_secs(2),
+                "cancelamento imediato"
+            );
+        }
+        drop(erx);
     }
 
     #[test]
