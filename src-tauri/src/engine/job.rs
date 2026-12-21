@@ -232,8 +232,16 @@ mod tests {
         }
         assert!(tree.len() >= 2, "árvore esperada (cmd+ping): {tree:?}");
         job.terminate();
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // O encerramento é assíncrono; em máquinas lentas (runner de CI) pode levar mais de 0,5 s.
         let pids: Vec<u32> = tree.iter().map(|(p, _)| *p).collect();
-        assert!(alive(&pids).is_empty(), "sobreviventes: {:?}", alive(&pids));
+        let mut survivors = alive(&pids);
+        for _ in 0..50 {
+            if survivors.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            survivors = alive(&pids);
+        }
+        assert!(survivors.is_empty(), "sobreviventes: {survivors:?}");
     }
 }
