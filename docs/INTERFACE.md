@@ -81,3 +81,15 @@ Fundo quase preto, borda branca a ~8 %, sombra curta. Acento `#269fff`/`#76deff`
 Segoe UI Variable. Cantos: cápsula totalmente redonda, painel 20 px, cartões 8 px, controles 4 px. Contraste mínimo AA.
 Movimento de 180 a 320 ms com leve desaceleração; `prefers-reduced-motion` troca por esmaecimento. Em `rest` nada anima
 continuamente (CPU perto de zero).
+
+## Consumo de recursos
+
+O Spark precisa ser quase imperceptível em computadores comuns. Referência: v0.1.5, medida na mesma máquina e do mesmo modo,
+somando `spark.exe` e os processos do WebView2 dele. O motor (`claude`) é medido à parte, pois não muda com a interface.
+
+- Em `rest`, em todos os modos: CPU e GPU sem aumento mensurável sobre a v0.1.5 com o overlay fechado; nenhum
+  `requestAnimationFrame`, animação CSS infinita ou `setInterval` na interface.
+- Memória em `rest`: até 10 % acima da v0.1.5. A superfície transparente não pode ser maior que o necessário.
+- Núcleo: preferir avisos do Windows (ex.: `SetWinEventHook`) a verificações periódicas.
+- `active`: animar só `transform` e `opacity`, no máximo 30 quadros/s no mascote e nas ondas; parar tudo ao voltar a `rest`.
+- Sem `backdrop-filter`; sombras fixas, nunca animadas.
