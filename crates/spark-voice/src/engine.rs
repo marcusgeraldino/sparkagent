@@ -14,10 +14,10 @@ use crate::models::{self, Synthesizer, Transcriber};
 use crate::ring::Ring;
 use crate::{DeviceInUse, VoiceConfig, VoiceError, VoiceEvent};
 
-/// Limiar de KWS padrão (calibrado com o modelo gigaspeech 3.3M; veja README/relatório).
+/// Limiar de KWS padrão (calibrado com o modelo zh-en 3M e gravações reais; ver `kws_files`).
 pub const DEFAULT_KWS_THRESHOLD: f32 = 0.25;
 /// Reforço (boost) padrão por token da palavra-chave.
-const KWS_BOOST: f32 = 1.5;
+const KWS_BOOST: f32 = 1.0;
 const SAMPLE_RATE: usize = 16_000;
 /// Depois do fim da fala do TTS, a ativação por voz continua suspensa por este tempo.
 const WAKE_RESUME_DELAY: Duration = Duration::from_millis(300);
@@ -1000,7 +1000,9 @@ impl Worker {
             return;
         }
         if self.kws_dirty {
-            self.kws.reset(&self.kws_stream);
+            // Fluxo novo, e não `reset`: o reset mantém o estado do encoder da escuta anterior, e a
+            // próxima ativação falhava de vez em quando (13 de 15 nas gravações; com fluxo novo, 15 de 15).
+            self.kws_stream = self.kws.create_stream();
             self.kws_dirty = false;
         }
         self.preroll.extend(s16.iter());
@@ -1017,7 +1019,7 @@ impl Worker {
                 .filter(|r| !r.keyword.is_empty())
             {
                 log::debug!("palavra de ativação detectada: {}", r.keyword);
-                self.kws.reset(&self.kws_stream);
+                self.kws_stream = self.kws.create_stream();
                 hit = true;
                 break;
             }

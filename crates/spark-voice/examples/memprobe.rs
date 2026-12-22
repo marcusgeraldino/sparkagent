@@ -17,7 +17,7 @@ fn mem(label: &str) {
 fn main() {
     let dir = common::models_dir();
     mem("base");
-    let kws = models::load_kws(&dir, "SPARK", 0.25, 1.5).unwrap();
+    let kws = models::load_kws(&dir, "SPARK", 0.25, 1.0).unwrap();
     mem("+ KWS");
     let vad = models::load_vad(&dir).unwrap();
     mem("+ VAD");

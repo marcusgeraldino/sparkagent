@@ -26,7 +26,7 @@ fn main() {
     // SPARK_PROBE_TTS: pasta com `tts-pt/` alternativo (ex.: voz em inglês) para simular outra pronúncia.
     let tts_dir = std::env::var_os("SPARK_PROBE_TTS").map_or(dir.clone(), Into::into);
     let tts = Synthesizer::load(&tts_dir).expect("tts");
-    // SPARK_PROBE_VARIANTS: variantes BPE separadas por ';' (padrão: as do crate)
+    // SPARK_PROBE_VARIANTS: pronúncias em fonemas separadas por ';' (padrão: as do crate)
     let variants = std::env::var("SPARK_PROBE_VARIANTS").ok();
     let pos = [
         "Spark",
