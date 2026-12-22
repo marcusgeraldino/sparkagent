@@ -252,7 +252,7 @@ Configurações persistentes em `%APPDATA%\com.spark.assistant\settings.json` (s
 ausente ou corrompido = padrão do Windows):
 
 ```json
-{ "output_device": null, "input_device": null, "voice": null, "hotkey": null, "wake_display": true, "screen_vision": false, "memory": true,
+{ "output_device": null, "input_device": null, "voice": null, "hotkey": null, "wake_display": true, "screen_vision": false, "memory": true, "history": false,
   "auto_update_check": true, "auto_update_install": false,
   "appearance": { "rest_mode": "capsule", "mascot_opacity": 0.45, "hide_in_fullscreen": true },
   "mascot_position": null }
@@ -282,7 +282,7 @@ Gravações do `settings.json` são uma por vez e fora da thread principal; as l
 |---|---|---|
 | `audio_devices` | — | `Promise<{ outputs: Dev[], inputs: Dev[] }>`, `Dev = { id: string, label: string, is_default: boolean }` |
 | `get_settings` | — | `Promise<Settings>`: o objeto do `settings.json` acima |
-| `set_settings` | `settings` (parcial: `output_device`, `input_device`, `wake_display`, `screen_vision`, `memory`) | valida os ids enviados (erro legível se não existir), grava e aplica na hora, sem reiniciar |
+| `set_settings` | `settings` (parcial: `output_device`, `input_device`, `wake_display`, `screen_vision`, `memory`, `history`) | valida os ids enviados (erro legível se não existir), grava e aplica na hora, sem reiniciar |
 | `test_output` | — | fala "Teste de som do Spark." na saída atual; erro legível se a voz não carregou |
 | `voice_options` | — | `Promise<{ id, name, description, size_mb, installed, current }[]>`: vozes disponíveis |
 | `set_voice` | `id` | baixa a voz se faltar, carrega, grava e aplica na hora; só responde no fim (ver "Voz do Spark") |
@@ -353,7 +353,7 @@ ao usuário (ilha ou voz). `obter_volume` e `encerrar_conversa` não passam pelo
   O núcleo só atende o token do worker **ativo com turno em andamento**; qualquer outro → `sem_turno`. O arquivo é
   apagado quando o worker é descartado (e os restos de execuções anteriores, na inicialização).
 - Protocolo: uma requisição por conexão, JSON por linha (máx. 4 KB, leitura em até 2 s).
-  - pedido: `{"token":"..","acao":"abrir_url"|"abrir_app"|"abrir_pasta"|"abrir_configuracoes"|"definir_volume"|"ver_tela"|"lembrar"|"esquecer","alvo":"<texto canônico>","descricao":"<frase curta pt-BR>"}`
+  - pedido: `{"token":"..","acao":"abrir_url"|"abrir_app"|"abrir_pasta"|"abrir_configuracoes"|"definir_volume"|"ver_tela"|"lembrar"|"esquecer"|"buscar_conversas","alvo":"<texto canônico>","descricao":"<frase curta pt-BR>"}`
   - resposta: `{"aprovado":true}` ou `{"aprovado":false,"motivo":"usuario"|"tempo"|"cancelado"|"sem_turno"|"invalido"}`
 - `alvo` e `descricao` são gerados pelo `spark-mcp` a partir do alvo **já classificado** (URL: host em destaque +
   URL normalizada, ex. `exemplo.com — https://exemplo.com/x`), nunca de texto livre do modelo; são limitados a 300
@@ -405,6 +405,20 @@ descendente (cadeia de pais via Toolhelp) do processo `claude` do worker dono do
 - Comandos: `memory_list` → `{ id, text, created }[]`, `memory_forget { id }`, `memory_clear`. Evento: `spark://memory`
   `{ kind: "saved" | "forgotten", text }`, que a conversa mostra sob a resposta. O que o usuário apaga na página continua
   no contexto da conversa em andamento e some na próxima.
+
+### Histórico (`buscar_conversas`, `src-tauri/src/history.rs`)
+
+- Desligado por padrão (`settings.json`: `history`). O motor grava cada turno terminado (o interrompido, com o parcial) como
+  uma linha JSON `{ at, question, answer, external }` em `history\AAAA-MM-DD.jsonl`. Um turno cancelado por reset não entra.
+  Dias com mais de 90 dias são apagados ao iniciar e a cada gravação, mesmo com a opção desligada.
+- `buscar_conversas {termos?, de?, ate?}`: por palavras, sem acento nem plural; até 6 trechos cortados, dos que têm mais termos
+  e, no empate, dos mais novos. Lê os arquivos na hora: sem índice, o volume de 90 dias é pequeno.
+- Passa pelo canal, com a mesma política. Depois da web ou da tela, pergunta: uma página poderia querer levar embora o histórico.
+- **Contaminação que atravessa conversas:** `external` diz se o worker tinha lido web, tela ou um trecho assim (sem token,
+  assume que sim). Entregar um trecho desses marca o worker atual antes de a resposta sair, e as outras ações passam a
+  perguntar; buscar de novo, não.
+- Risco residual: como na tela, `WebSearch`/`WebFetch` não passam pelo canal depois de uma busca no histórico.
+- Comandos: `history_info` → `{ count, since }`, `history_clear` (só apaga os arquivos de dia).
 
 ### Visão da tela (`ver_tela`, `src-tauri/src/vision.rs`)
 

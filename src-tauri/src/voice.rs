@@ -1012,6 +1012,11 @@ pub fn memory_enabled(app: &AppHandle) -> bool {
     hub(app).is_some_and(|h| lock(&h.settings).memory)
 }
 
+/// A opção "histórico das conversas" está ligada?
+pub fn history_enabled(app: &AppHandle) -> bool {
+    hub(app).is_some_and(|h| lock(&h.settings).history)
+}
+
 /// Opções de atualização: (verificar sozinho, instalar sem perguntar).
 pub fn update_options(app: &AppHandle) -> (bool, bool) {
     hub(app).map_or((true, false), |h| {

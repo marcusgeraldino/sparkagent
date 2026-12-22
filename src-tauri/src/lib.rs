@@ -4,6 +4,7 @@
 mod confirm;
 mod display;
 mod engine;
+mod history;
 mod island;
 mod memory;
 mod settings;
@@ -389,6 +390,7 @@ pub fn run() {
                 });
             }
             memory::setup(app.handle()); // antes do motor, que a consulta
+            history::setup(app.handle());
             engine::setup(app.handle())?;
             voice::setup(app.handle());
             shortcut::setup(app.handle()); // depois da voz, que carrega o settings.json
@@ -426,6 +428,8 @@ pub fn run() {
             memory::memory_list,
             memory::memory_forget,
             memory::memory_clear,
+            history::history_info,
+            history::history_clear,
             updater::update_status,
             updater::update_check,
             updater::update_install,

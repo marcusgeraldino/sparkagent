@@ -96,6 +96,7 @@ const TOOL_LABELS: Record<string, string> = {
   ver_tela: "vendo a sua tela",
   lembrar: "guardando na memória",
   esquecer: "apagando da memória",
+  buscar_conversas: "procurando nas conversas",
 };
 
 // Prioridade: erro novo > ouvindo > transcrevendo > motor fora > aviso de voz > confirmação > ferramenta >

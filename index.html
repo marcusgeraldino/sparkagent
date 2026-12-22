@@ -238,6 +238,19 @@
                     <p class="inuse">O que você apagar aqui deixa de valer na próxima conversa.</p>
                     <button type="button" class="btn" id="memory-clear">Apagar tudo</button>
                   </div>
+                  <div class="card row">
+                    <div class="row-text">
+                      <label class="row-title" for="history-on">Guardar o histórico das conversas</label>
+                      <p class="row-help" id="history-on-help">
+                        Guarda o texto das perguntas e respostas neste computador por 90 dias. Trechos vão à Anthropic só quando o Spark procura neles. Desligar não apaga o que já foi guardado.
+                      </p>
+                    </div>
+                    <div class="row-control"><input type="checkbox" role="switch" class="switch" id="history-on" aria-describedby="history-on-help" /></div>
+                  </div>
+                  <div class="page-foot">
+                    <p class="inuse" id="history-info"></p>
+                    <button type="button" class="btn" id="history-clear" disabled>Apagar histórico</button>
+                  </div>
                 </section>
 
                 <section class="page" role="tabpanel" id="page-shortcuts" aria-labelledby="tab-shortcuts" tabindex="-1" hidden>

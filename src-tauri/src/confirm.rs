@@ -51,6 +51,7 @@ pub enum Acao {
     VerTela,
     Lembrar,
     Esquecer,
+    BuscarConversas,
 }
 
 impl Acao {
@@ -110,7 +111,7 @@ pub struct Response {
     /// Só no `ver_tela` aprovado.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub imagens: Vec<Quadro>,
-    /// Só na memória: o resultado, para o modelo.
+    /// Só na memória e no histórico: o resultado, para o modelo.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub texto: Option<String>,
     /// Falha ao executar no núcleo (mensagem para o modelo).
@@ -250,6 +251,7 @@ enum Gate {
     Screen,
     Remember,
     Forget,
+    History,
 }
 
 const TOOL_OPEN: &str = "mcp__spark__abrir_app";
@@ -257,6 +259,7 @@ const TOOL_VOLUME: &str = "mcp__spark__definir_volume";
 const TOOL_SCREEN: &str = "mcp__spark__ver_tela";
 const TOOL_REMEMBER: &str = "mcp__spark__lembrar";
 const TOOL_FORGET: &str = "mcp__spark__esquecer";
+const TOOL_HISTORY: &str = "mcp__spark__buscar_conversas";
 
 impl Gate {
     fn of(a: Acao) -> Self {
@@ -265,6 +268,7 @@ impl Gate {
             Acao::VerTela => Gate::Screen,
             Acao::Lembrar => Gate::Remember,
             Acao::Esquecer => Gate::Forget,
+            Acao::BuscarConversas => Gate::History,
             _ => Gate::Open,
         }
     }
@@ -276,6 +280,7 @@ impl Gate {
             TOOL_SCREEN => Some(Gate::Screen),
             TOOL_REMEMBER => Some(Gate::Remember),
             TOOL_FORGET => Some(Gate::Forget),
+            TOOL_HISTORY => Some(Gate::History),
             _ => None,
         }
     }
@@ -298,6 +303,8 @@ const AFIRMATIVAS: &[&str] = &[
     "pode lembrar",
     "pode esquecer",
     "pode apagar",
+    "pode procurar",
+    "pode buscar",
     "confirma",
     "confirmo",
     "confirmado",
@@ -361,6 +368,8 @@ struct WorkerFlags {
     web: bool,
     /// Viu a tela (`ver_tela`): o que estava nela também é conteúdo não confiável.
     tela: bool,
+    /// Recebeu trechos de uma conversa antiga que tinha lido conteúdo externo.
+    historico: bool,
     /// PID do processo `claude` do worker (raiz da árvore a que o `spark-mcp` deve pertencer).
     pid: Option<u32>,
     /// Créditos (barreira): `tool_use` completos de ferramentas de ação vistos no stdout NO TURNO
@@ -489,11 +498,29 @@ impl State {
 
     /// O contexto do worker tem conteúdo não confiável que importa para `acao`? A web vale para tudo. A
     /// tela vale para as ações no PC, mas não para olhar a tela de novo (senão toda pergunta de sequência
-    /// sobre ela pediria confirmação, sem expor nada de um tipo novo).
+    /// sobre ela pediria confirmação, sem expor nada de um tipo novo). O histórico segue a mesma regra.
     pub fn contaminated(&self, token: &str, acao: Acao) -> bool {
+        self.workers.get(token).is_some_and(|w| {
+            w.web
+                || (w.tela && acao != Acao::VerTela)
+                || (w.historico && acao != Acao::BuscarConversas)
+        })
+    }
+
+    /// O contexto do worker tem algum conteúdo externo?
+    pub fn saw_external(&self, token: &str) -> bool {
         self.workers
             .get(token)
-            .is_some_and(|w| w.web || (w.tela && acao != Acao::VerTela))
+            .is_none_or(|w| w.web || w.tela || w.historico)
+    }
+
+    /// Entrega ao worker trechos do histórico, se o turno dele ainda valer.
+    pub fn deliver_history(&mut self, token: &str, external: bool) -> Result<(), Motivo> {
+        self.worker_pid(token)?;
+        if external && let Some(w) = self.workers.get_mut(token) {
+            w.historico = true;
+        }
+        Ok(())
     }
 
     /// PID do `claude` do worker dono do turno atual, se `token` for o dele.
@@ -677,6 +704,14 @@ pub trait Ui: Send + Sync + 'static {
     fn memory_check(&self, _acao: Acao, _entrada: &serde_json::Value) -> Result<String, String> {
         Err("memória indisponível".into())
     }
+    /// Valida uma busca no histórico e a descreve, para mostrar ao usuário.
+    fn history_check(&self, _entrada: &serde_json::Value) -> Result<String, String> {
+        Err("histórico indisponível".into())
+    }
+    /// Busca no histórico (bloqueante): os trechos e se algum veio de conversa com conteúdo externo.
+    fn history_search(&self, _entrada: &serde_json::Value) -> Result<(String, bool), String> {
+        Err("histórico indisponível".into())
+    }
     /// Grava ou apaga o fato (bloqueante). Só é chamado depois da aprovação.
     fn memory_apply(&self, _acao: Acao, _entrada: &serde_json::Value) -> Result<String, String> {
         Err("memória indisponível".into())
@@ -824,6 +859,9 @@ impl Hub {
         if req.acao.is_memory() {
             return self.handle_memory(req, client_pid).await;
         }
+        if req.acao == Acao::BuscarConversas {
+            return self.handle_history(req, client_pid).await;
+        }
         if req.acao != Acao::VerTela {
             return self.decide(req, client_pid, None).await;
         }
@@ -888,6 +926,43 @@ impl Hub {
             Ok(Err(m)) => Response::failed(m),
             Err(_) => Response::failed("Falha ao mudar a memória.".into()),
         }
+    }
+
+    /// `buscar_conversas`. Depois da web, pergunta: uma página poderia querer levar embora o que você conversou.
+    async fn handle_history(&self, mut req: Request, client_pid: Option<u32>) -> Response {
+        if let Err(m) = self.authenticate(&req.token, client_pid) {
+            return Response::denied(m);
+        }
+        req.alvo = match self.ui.history_check(&req.entrada) {
+            Ok(d) => d,
+            Err(m) => return Response::failed(m),
+        };
+        req.descricao = "Procurar nas conversas antigas?".into();
+        let (token, entrada) = (req.token.clone(), req.entrada.clone());
+        let resp = self.decide(req, client_pid, None).await;
+        if !resp.aprovado {
+            return resp;
+        }
+        let ui = self.ui.clone();
+        let (texto, external) =
+            match tokio::task::spawn_blocking(move || ui.history_search(&entrada)).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(m)) => return Response::failed(m),
+                Err(_) => return Response::failed("Falha ao buscar no histórico.".into()),
+            };
+        // A marca entra ANTES de os trechos saírem daqui.
+        if let Err(m) = self.lock().deliver_history(&token, external) {
+            return Response::denied(m);
+        }
+        Response {
+            texto: Some(texto),
+            ..resp
+        }
+    }
+
+    /// O contexto do worker `token` tem conteúdo externo (web, tela ou histórico com eles)?
+    pub fn saw_external(&self, token: &str) -> bool {
+        self.lock().saw_external(token)
     }
 
     /// O cliente tem de ser descendente do processo `claude` do worker dono do token, em turno.
@@ -1265,6 +1340,14 @@ impl Ui for TauriUi {
 
     fn memory_apply(&self, acao: Acao, entrada: &serde_json::Value) -> Result<String, String> {
         crate::memory::apply(&self.0, acao, entrada)
+    }
+
+    fn history_check(&self, entrada: &serde_json::Value) -> Result<String, String> {
+        crate::history::check(&self.0, entrada)
+    }
+
+    fn history_search(&self, entrada: &serde_json::Value) -> Result<(String, bool), String> {
+        crate::history::search(&self.0, entrada)
     }
 }
 
@@ -1832,6 +1915,12 @@ mod tests {
             self.memory.lock().unwrap().push(a);
             Ok("Guardado.".into())
         }
+        fn history_check(&self, _: &serde_json::Value) -> Result<String, String> {
+            Ok("\"viagem\"".into())
+        }
+        fn history_search(&self, e: &serde_json::Value) -> Result<(String, bool), String> {
+            Ok(("trechos".into(), e["termos"] == "web"))
+        }
     }
 
     const CLIENT: Option<u32> = Some(200);
@@ -1852,6 +1941,149 @@ mod tests {
 
     fn nomes(ui: &FakeUi) -> Vec<&'static str> {
         ui.events.lock().unwrap().iter().map(|e| e.0).collect()
+    }
+
+    #[tokio::test]
+    async fn historico_com_conteudo_externo_contamina_a_conversa() {
+        let ui = Arc::new(FakeUi::default());
+        let hub = Hub::new(ui.clone(), ConfirmMode::Auto);
+        hub.begin_turn(1, T, Some(100));
+        for (termos, externo) in [("viagem", false), ("web", true), ("web", true)] {
+            let entrada = json!({"termos": termos});
+            hub.observe_call(T, TOOL_HISTORY, &entrada, true);
+            let mut r = req(Acao::BuscarConversas);
+            r.entrada = entrada;
+            let r = hub.handle(r, CLIENT).await;
+            assert_eq!(r.texto.as_deref(), Some("trechos"));
+            assert_eq!(hub.saw_external(T), externo);
+        }
+        assert!(nomes(&ui).is_empty(), "buscar de novo não pergunta");
+        let st = hub.lock();
+        for a in [Acao::AbrirUrl, Acao::Lembrar, Acao::VerTela] {
+            assert!(st.contaminated(T, a), "{a:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn historico_depois_da_web_pergunta() {
+        let ui = Arc::new(FakeUi::default());
+        let hub = Hub::new(ui.clone(), ConfirmMode::Auto);
+        hub.begin_turn(1, T, Some(100));
+        hub.observe_tool(T, "WebFetch");
+        let h2 = hub.clone();
+        let t = tokio::spawn(async move { h2.handle(req(Acao::BuscarConversas), CLIENT).await });
+        espera_pendente(&hub).await;
+        hub.deny_pending(Via::Usuario);
+        assert_eq!(t.await.unwrap(), Response::denied(Motivo::Usuario));
+    }
+
+    /// O modelo REAL procura no histórico quando precisa, e só então. Requer `npm run build:sidecar`.
+    /// Rodar: `cargo test -p spark --lib -- --ignored --nocapture real_historico`
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore]
+    async fn real_historico() {
+        use crate::engine::{clock, config::DEFAULT_SYSTEM_PROMPT, parser::Parsed, process};
+        use crate::history::History;
+        struct Real(History);
+        impl Ui for Real {
+            fn emit(&self, e: &'static str, _: serde_json::Value) {
+                panic!("não devia perguntar: {e}");
+            }
+            fn show_overlay(&self, _: u64) {}
+            fn voice_begin(&self, _: u64, _: u64, _: &str) {}
+            fn voice_ended(&self, _: u64) {}
+            fn client_belongs(&self, c: u32, r: u32) -> bool {
+                is_descendant_os(c, r)
+            }
+            fn history_check(&self, e: &serde_json::Value) -> Result<String, String> {
+                History::check_request(e)
+            }
+            fn history_search(&self, e: &serde_json::Value) -> Result<(String, bool), String> {
+                self.0.run_request(e)
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("spark-historico-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let h = History::open(dir.clone());
+        let ago = |d| {
+            let day = chrono::Local::now().date_naive() - chrono::Days::new(d);
+            day.format("%Y-%m-%d").to_string()
+        };
+        let filme = "Recomendo A Chegada, de Denis Villeneuve.";
+        h.add_for_test(
+            &ago(9),
+            "Me indica um filme de ficção científica?",
+            filme,
+            false,
+        );
+        let bolo = "Asse o bolo de fubá por quarenta minutos.";
+        h.add_for_test(
+            &ago(1),
+            "Quanto tempo o bolo de fubá fica no forno?",
+            bolo,
+            false,
+        );
+        let hub = Hub::new(Arc::new(Real(h)), ConfirmMode::Auto);
+        let pipe = new_pipe_name().unwrap();
+        serve(&pipe, hub.clone()).unwrap();
+        let exe =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/debug/spark-mcp.exe");
+        // Em paralelo não dá: o Hub tem um turno por vez.
+        for (turn, pergunta, na_resposta, busca) in [
+            (
+                1,
+                "Qual era mesmo aquele filme que você me indicou?",
+                "chegada",
+                true,
+            ),
+            (2, "O que a gente conversou ontem?", "fubá", true),
+            (3, "Quanto é 7 vezes 8?", "", false),
+        ] {
+            let token = format!("tok-{turn}");
+            let cfg = std::env::temp_dir().join(format!(
+                "spark-historico-mcp-{turn}-{}.json",
+                std::process::id()
+            ));
+            let env = json!({"SPARK_CONFIRM_PIPE": pipe, "SPARK_CONFIRM_TOKEN": token,
+                "SPARK_CONFIRM_PID": std::process::id().to_string()});
+            let mcp = json!({"mcpServers": {"spark": {"command": exe, "args": [], "env": env}}});
+            std::fs::write(&cfg, mcp.to_string()).unwrap();
+            let _cfg = process::TempFile(cfg.clone());
+            let spec = process::SpawnSpec {
+                claude: process::resolve_claude("claude").unwrap(),
+                model: "haiku".into(),
+                system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
+                mcp_config: Some(cfg),
+            };
+            let mut w = process::spawn(&spec, turn).unwrap();
+            w.warm_up().await.unwrap();
+            let mut io = w.io.take().unwrap();
+            hub.begin_turn(turn, &token, w.pid());
+            io.send(&clock::with_clock(pergunta)).await.unwrap();
+            let mut buscou = false;
+            let texto = loop {
+                let ev = tokio::time::timeout(Duration::from_secs(45), io.rx.recv());
+                match ev.await.expect("prazo").expect("claude encerrou") {
+                    Parsed::ToolStart(n) => hub.observe_tool(&token, &n),
+                    Parsed::ToolCalls(cs) => {
+                        for (n, i) in cs {
+                            println!("  {n} {i}");
+                            buscou |= n == TOOL_HISTORY;
+                            hub.observe_call(&token, &n, &i, true);
+                        }
+                    }
+                    Parsed::Result(r) => break r.text,
+                    _ => {}
+                }
+            };
+            hub.end_turn(turn);
+            w.kill();
+            println!("{pergunta} -> {texto}\n");
+            assert!(texto.to_lowercase().contains(na_resposta));
+            assert_eq!(buscou, busca);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

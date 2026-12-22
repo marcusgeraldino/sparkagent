@@ -45,6 +45,7 @@ let settings = {
   wake_display: true,
   screen_vision: false,
   memory: true,
+  history: false,
   auto_update_check: true,
   auto_update_install: false,
 };
@@ -55,6 +56,7 @@ let voiceOptions = [
   { id: "tts-pt-jeff", name: "Jeff", description: "Masculina.", size_mb: 67, installed: false, current: false },
 ];
 
+let historyCount = 128;
 let facts = [
   { id: 1, text: "Prefere respostas curtas e diretas.", created: "20/12/2026" },
   { id: 2, text: "Trabalha num assistente de voz em Rust chamado Spark.", created: "21/12/2026" },
@@ -171,6 +173,11 @@ const commands: Record<string, Handler> = {
   voice_options: () => voiceOptions.map((v) => ({ ...v })),
   set_voice: (a) => {
     voiceOptions = voiceOptions.map((v) => ({ ...v, current: v.id === a.id, installed: v.installed || v.id === a.id }));
+    return null;
+  },
+  history_info: () => ({ count: historyCount, since: historyCount > 0 ? "03/12/2026" : null }),
+  history_clear: () => {
+    historyCount = 0;
     return null;
   },
   memory_list: () => facts.map((f) => ({ ...f })),
@@ -404,6 +411,17 @@ async function seqMemory(): Promise<void> {
   box.click();
   await sleep(100);
   check("memória: desligar grava só esse campo", settings.memory === false && JSON.stringify(last(calls("set_settings"))) === '{"settings":{"memory":false}}', last(calls("set_settings")));
+  const hist = $<HTMLButtonElement>("history-clear");
+  check("histórico: desligado, com o que já foi guardado", $<HTMLInputElement>("history-on").checked === false && $("history-info").textContent === "128 perguntas guardadas desde 03/12/2026.", $("history-info").textContent);
+  $<HTMLInputElement>("history-on").click();
+  await sleep(100);
+  check("histórico: ligar grava só esse campo", JSON.stringify(last(calls("set_settings"))) === '{"settings":{"history":true}}');
+  hist.focus();
+  hist.click();
+  check("histórico: apagar pede um segundo clique", historyCount === 128 && hist.textContent === "Apagar mesmo?");
+  hist.click();
+  await sleep(150);
+  check("histórico: apagado", historyCount === 0 && hist.disabled && $("history-info").textContent === "Nenhuma conversa guardada.");
   closeSettings();
   emit("spark://voice-turn", { turn_id: 1, text: "Lembra que eu moro em Recife" });
   emit("spark://tool", { turn_id: 1, name: "mcp__spark__lembrar" });

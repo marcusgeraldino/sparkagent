@@ -565,6 +565,7 @@ checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
  "num-traits",
+ "serde",
  "windows-link 0.2.1",
 ]
 
@@ -4004,7 +4005,7 @@ dependencies = [
 
 [[package]]
 name = "spark"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4027,7 +4028,7 @@ dependencies = [
 
 [[package]]
 name = "spark-mcp"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "rmcp",
  "schemars 1.2.3",
@@ -4040,7 +4041,7 @@ dependencies = [
 
 [[package]]
 name = "spark-models"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bzip2 0.5.2",
  "reqwest 0.12.28",
@@ -4053,7 +4054,7 @@ dependencies = [
 
 [[package]]
 name = "spark-voice"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "cpal",
  "log",
