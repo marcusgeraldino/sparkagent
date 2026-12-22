@@ -1,0 +1,83 @@
+# Spark — Interface "ilha" (cápsula dinâmica)
+
+Substitui o overlay central de 680x420. O Spark vive numa cápsula no topo central da tela, que cresce e encolhe conforme
+o uso. Visual: escuro próprio (não segue o tema claro/escuro do Windows), com tipografia, cantos e controles no padrão do
+Windows 11, acento azul e o mascote Nodal.
+
+## Formas
+
+| Forma | Quando | Conteúdo | Foco do teclado |
+|---|---|---|---|
+| `rest` | nada acontecendo | conforme `rest_mode` | nunca |
+| `active` | ouvindo, transcrevendo, pensando, ferramenta, falando, baixando voz, erro | mascote + sinal visual do estado; sem transcrição | nunca |
+| `peek` | mouse parado sobre a ilha (~250 ms) | última pergunta e resposta, botão parar | nunca |
+| `panel` | clique, toque em Ctrl+Espaço, bandeja | campo de texto, microfone, conversa, seletor rápido de aparência, configurações | sim |
+| `confirm` | `spark://confirm` | cartão de confirmação; tem prioridade sobre todas as outras | sim |
+
+- A transcrição da fala e a resposta **não** aparecem sozinhas: só em `peek` e `panel`. Exceções que sempre aparecem:
+  confirmação de ação e mensagem curta de erro (uma linha em `active`, por ~6 s).
+- Fim da interação por voz: volta a `rest` após ~1,5 s. `panel` aberto pelo usuário só fecha por Esc, clique fora ou atalho.
+- O painel muda de tamanho conforme a página (conversa, configurações e suas seções), sempre com animação.
+
+## Aparência em repouso (`rest_mode`)
+
+| Valor | Em repouso |
+|---|---|
+| `capsule` (padrão) | cápsula mínima e discreta no topo central |
+| `line` | traço luminoso fino encostado na borda superior; vira cápsula com o mouse |
+| `mascot` | só o mascote, semitransparente (`mascot_opacity`), opaco em uso; arrastável, com a posição lembrada |
+| `hidden` | nada na tela; a ilha surge ao chamar o Spark e some ao terminar |
+
+Em todos os modos, chamar o Spark (voz, atalho, bandeja) mostra a ilha.
+
+## Contrato interface ⇄ núcleo
+
+```ts
+type RestMode = "capsule" | "line" | "mascot" | "hidden";
+type Appearance = {
+  rest_mode: RestMode;            // padrão "capsule"
+  mascot_opacity: number;         // 0.2 a 1, padrão 0.45
+  hide_in_fullscreen: boolean;    // padrão true: em repouso, some com app em tela cheia
+};
+type Layout = {                   // onde a ilha se prende dentro da janela
+  origin_x: "left" | "center" | "right";
+  origin_y: "top" | "bottom";
+};
+```
+
+| Comando | Args | Efeito |
+|---|---|---|
+| `get_appearance` | — | `Promise<Appearance>` |
+| `set_appearance` | `appearance` | valida, grava em `settings.json`, aplica na hora e emite `spark://appearance` |
+| `island_layout` | `{ shape, width, height }` | px lógicos da área visível **e clicável**, já com a margem da sombra; devolve `Promise<Layout>` |
+| `island_open` | — | o usuário abriu o painel: marca "em uso" e dá foco à janela |
+| `island_drag` | — | começa a arrastar a janela (só no modo `mascot`); o núcleo grava a posição ao soltar |
+| `hide_overlay` | — | recolhe para `rest` (nome mantido); nega confirmação pendente, como antes |
+
+| Evento | Payload | Interface faz |
+|---|---|---|
+| `spark://overlay-shown` | `{ reason: "text" \| "voice" \| "confirm" }` | `text`: abre `panel` e foca o campo; `voice`: `active`; `confirm`: espera `spark://confirm` |
+| `spark://island-rest` | `null` | recolhe para `rest` (perda de foco, atalho, bandeja) |
+| `spark://appearance` | `Appearance` | reaplica o modo |
+
+Ao **crescer**, a interface chama `island_layout` com o tamanho novo, espera e só então anima. Ao **encolher**, anima e só
+então chama. Assim nada é cortado e fora da ilha os cliques passam para o app de trás.
+
+## Regras do núcleo
+
+- **"Em uso" não é "visível".** `island::is_engaged` = `panel` aberto ou confirmação na tela. Ele substitui `is_visible()` em
+  `display.rs` (senão o monitor nunca dormiria) e `updater.rs` (senão "Instalar sem perguntar" nunca instalaria).
+- Só `panel` e `confirm` tomam o foco. `rest`, `active` e `peek` aparecem sem ativar a janela nem tirar o foco do app atual.
+- Atalho Ctrl+Espaço, toque: com voz ativa, cancela a voz; com painel aberto, recolhe; senão abre o painel. Segurar
+  continua sendo falar. (Sem foco, o Esc não chega à ilha; o atalho e o botão parar fazem esse papel.)
+- Perder o foco recolhe para `rest`, exceto com confirmação pendente.
+- Posição pela área útil do monitor principal; refeita quando a resolução, a escala ou os monitores mudam. Uma posição
+  salva do mascote fora da tela volta para dentro.
+- As garantias da confirmação (`confirm.rs`: trava de 700 ms, pressão nova, prazo, negar ao recolher) não mudam.
+
+## Tema
+
+Fundo quase preto, borda branca a ~8 %, sombra curta. Acento `#269fff`/`#76deff`; âmbar para confirmação; vermelho para erro.
+Segoe UI Variable. Cantos: cápsula totalmente redonda, painel 20 px, cartões 8 px, controles 4 px. Contraste mínimo AA.
+Movimento de 180 a 320 ms com leve desaceleração; `prefers-reduced-motion` troca por esmaecimento. Em `rest` nada anima
+continuamente (CPU perto de zero).
