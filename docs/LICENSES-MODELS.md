@@ -13,21 +13,21 @@ Onde a licença não pôde ser confirmada na fonte, está marcado como **a confi
 
 | id | Modelo | Licença do modelo | Atribuição exigida |
 |---|---|---|---|
-| `kws-en` | Zipformer KWS, GigaSpeech 3.3M (sherpa-onnx) | Apache-2.0 | Sim, pela licença Apache-2.0 (aviso de copyright e NOTICE, se houver) |
+| `kws-en` | Zipformer KWS zh-en 3M, 2025-12-20 (sherpa-onnx) | **a confirmar** (ver seção) | **a confirmar** |
 | `vad` | Silero VAD | MIT | Sim, manter o aviso de copyright da licença MIT |
 | `asr-pt` | NVIDIA parakeet-tdt-0.6b-v3 (int8, sherpa-onnx) | CC-BY-4.0 | **Sim**, com menção à NVIDIA e indicação de modificações |
 | `tts-pt` | Piper `pt_BR-faber-medium` (VITS, sherpa-onnx) | **a confirmar** (ver seção) | **a confirmar** |
 
-## kws-en: Zipformer KWS, GigaSpeech 3.3M
+## kws-en: Zipformer KWS zh-en 3M (2025-12-20)
 
-- **Licença:** Apache-2.0. Conferido no front matter do `README.md` instalado em
-  `%APPDATA%\com.spark.assistant\models\kws-en\README.md` (`license: Apache License 2.0`).
-- **Autor / origem:** modelo treinado com icefall e convertido para ONNX para o sherpa-onnx (k2-fsa).
-  O README instalado aponta o repositório ModelScope `pkufool/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01`.
-- **URL de origem (releases do sherpa-onnx):** https://github.com/k2-fsa/sherpa-onnx/releases
-- **URL exata baixada:** https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2
-- **sha256 do catálogo (arquivo compactado):** `f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a`
-- **A confirmar:** termos próprios do dataset de treino GigaSpeech. A licença do modelo acima não depende deles, mas a confirmação fica pendente.
+- **Licença:** **a confirmar.** O pacote não traz README nem LICENSE, e a página de documentação do sherpa-onnx não declara
+  a licença deste modelo. O Spark não o redistribui: baixa do release oficial.
+- **Autor / origem:** projeto k2-fsa (sherpa-onnx), modelo chinês e inglês com fonemas ARPAbet para o inglês.
+- **Documentação:** https://k2-fsa.github.io/sherpa/onnx/kws/pretrained_models/index.html
+- **URL exata baixada:** https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2
+- **sha256 do catálogo (arquivo compactado):** `68447f4fbc67e70eee3a93961f36e81e98f47aef73ce7e7ca00885c6cd3616a6` (igual ao `checksum.txt` do release)
+- **A confirmar:** datasets de treino e seus termos.
+- **Até a v0.1.4:** o modelo era o GigaSpeech 3.3M (Apache-2.0).
 
 ## vad: Silero VAD
 

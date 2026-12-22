@@ -2,7 +2,7 @@
 //!
 //! | id       | conteúdo                                                        |
 //! |----------|-----------------------------------------------------------------|
-//! | `kws-en` | sherpa-onnx-kws-zipformer-gigaspeech-3.3M (encoder/decoder/joiner int8, tokens.txt) |
+//! | `kws-en` | sherpa-onnx-kws-zipformer-zh-en-3M, fonemas ARPAbet (encoder/decoder/joiner, tokens.txt, en.phone) |
 //! | `vad`    | `silero_vad.onnx`                                               |
 //! | `asr-pt` | NeMo parakeet-tdt-0.6b-v3 int8 (encoder/decoder/joiner `.int8.onnx`, tokens.txt) |
 //! | `tts-pt` | vits-piper-pt_BR-faber-medium (`*.onnx`, tokens.txt, espeak-ng-data/) |
@@ -68,10 +68,11 @@ fn require_file(dir: &Path, name: &str) -> Result<PathBuf, VoiceError> {
 /// Confere (barato, sem carregar) que as pastas/arquivos dos quatro modelos existem.
 pub fn preflight(models_dir: &Path) -> Result<(), VoiceError> {
     let kws = require_dir(models_dir, "kws-en")?;
-    for p in ["encoder", "decoder", "joiner"] {
+    for p in [KWS_ENCODER, KWS_DECODER, KWS_JOINER] {
         find_onnx(&kws, p)?;
     }
     require_file(&kws, "tokens.txt")?;
+    require_file(&kws, "en.phone")?;
     require_file(&require_dir(models_dir, "vad")?, "silero_vad.onnx")?;
     let asr = require_dir(models_dir, "asr-pt")?;
     for p in ["encoder", "decoder", "joiner"] {
@@ -86,72 +87,55 @@ pub fn preflight(models_dir: &Path) -> Result<(), VoiceError> {
 
 // ---------------------------------------------------------------- KWS
 
-/// Tokens BPE (do `bpe.model` do modelo KWS, gerados com sentencepiece) para variantes de "SPARK".
-/// "SPARK" -> `▁SP AR K`; a pronúncia brasileira "Ispárk" costuma ser reconhecida como "ESPARK"/"ISPARK".
-const SPARK_VARIANTS: &[&str] = &["▁SP AR K", "▁E S P AR K", "▁IS P AR K"];
+// O pacote traz blocos de 160 ms (chunk-8) e 320 ms (chunk-16). O de 160 ms responde antes e reconheceu
+// mais gente nas gravações de teste. O nome completo evita misturar os dois (ou o modelo antigo).
+const KWS_ENCODER: &str = "encoder-epoch-13-avg-2-chunk-8-";
+const KWS_DECODER: &str = "decoder-epoch-13-avg-2-chunk-8-";
+const KWS_JOINER: &str = "joiner-epoch-13-avg-2-chunk-8-";
+
+/// Pronúncias de "SPARK" em fonemas ARPAbet. O brasileiro costuma engolir ou aspirar o R, e o modelo
+/// ouve "spék"/"spók"; o "i" inicial de "ispárk" não atrapalha (grafias com ele nunca dispararam).
+/// Calibrado com gravações reais de cinco pessoas (exemplo `kws_files`).
+const SPARK_VARIANTS: &[&str] = &["S P AA1 R K", "S P AE1 K", "S P AA1 K"];
 
 /// Gera o conteúdo do arquivo de keywords do sherpa-onnx (`tokens :boost #threshold @nome`).
 ///
-/// Para "SPARK" usa tokens BPE pré-computados (idênticos ao `text2token --tokens-type bpe`);
-/// para outras palavras faz um casamento guloso mais-longo-primeiro contra `tokens.txt`
-/// (aproximação do BPE: funciona, mas confira com `text2token` se mudar a palavra).
-pub fn keywords_content(keyword: &str, tokens_txt: &str, boost: f32, threshold: f32) -> String {
+/// "SPARK" usa as pronúncias acima; outras palavras são procuradas no léxico `en.phone` do modelo
+/// (`PALAVRA F O N E M A S`). `None` se alguma palavra não estiver no léxico.
+pub fn keywords_content(
+    keyword: &str,
+    lexicon: &str,
+    boost: f32,
+    threshold: f32,
+) -> Option<String> {
     let kw = keyword.trim().to_uppercase();
     let variants: Vec<String> = if kw == "SPARK" {
         SPARK_VARIANTS.iter().map(|s| s.to_string()).collect()
     } else {
-        vec![greedy_bpe(&kw, tokens_txt)]
+        let phones: Option<Vec<&str>> = kw
+            .split_whitespace()
+            .map(|w| {
+                lexicon.lines().find_map(|l| {
+                    let (word, phones) = l.split_once(char::is_whitespace)?;
+                    (word == w).then_some(phones.trim())
+                })
+            })
+            .collect();
+        vec![phones.filter(|p| !p.is_empty())?.join(" ")]
     };
-    variants
-        .iter()
-        .enumerate()
-        .map(|(i, toks)| {
-            // Variantes de pronúncia usam limiar um pouco mais alto (menos disparo à toa).
-            let thr = if i == 0 { threshold } else { threshold * 1.2 };
-            format!("{toks} :{boost} #{thr} @{kw}\n")
-        })
-        .collect()
-}
-
-fn greedy_bpe(word: &str, tokens_txt: &str) -> String {
-    let vocab: std::collections::HashSet<&str> = tokens_txt
-        .lines()
-        .filter_map(|l| l.rsplit_once(' ').map(|(t, _)| t))
-        .collect();
-    let mut out = Vec::new();
-    for (wi, w) in word.split_whitespace().enumerate() {
-        let _ = wi;
-        let chars: Vec<char> = w.chars().collect();
-        let mut i = 0;
-        let mut first = true;
-        while i < chars.len() {
-            let mut matched = None;
-            for end in (i + 1..=chars.len()).rev() {
-                let piece: String = chars[i..end].iter().collect();
-                let cand = if first {
-                    format!("▁{piece}")
-                } else {
-                    piece.clone()
-                };
-                if vocab.contains(cand.as_str()) {
-                    matched = Some((cand, end));
-                    break;
-                }
-            }
-            match matched {
-                Some((tok, end)) => {
-                    out.push(tok);
-                    i = end;
-                }
-                None => {
-                    // sem token: pula o caractere
-                    i += 1;
-                }
-            }
-            first = false;
-        }
-    }
-    out.join(" ")
+    // O nome (@) não pode ter espaço no formato do sherpa-onnx.
+    let name = kw.replace(' ', "_");
+    Some(
+        variants
+            .iter()
+            .enumerate()
+            .map(|(i, toks)| {
+                // Variantes de pronúncia usam limiar um pouco mais alto (menos disparo à toa).
+                let thr = if i == 0 { threshold } else { threshold * 1.2 };
+                format!("{toks} :{boost} #{thr} @{name}\n")
+            })
+            .collect(),
+    )
 }
 
 pub fn load_kws(
@@ -161,14 +145,12 @@ pub fn load_kws(
     boost: f32,
 ) -> Result<KeywordSpotter, VoiceError> {
     let dir = require_dir(models_dir, "kws-en")?;
-    let tokens_txt = std::fs::read_to_string(require_file(&dir, "tokens.txt")?)
+    let lexicon = std::fs::read_to_string(require_file(&dir, "en.phone")?)
         .map_err(|e| VoiceError::ModelMissing(e.to_string()))?;
-    load_kws_with(
-        models_dir,
-        &keywords_content(keyword, &tokens_txt, boost, threshold),
-        threshold,
-        boost,
-    )
+    let keywords = keywords_content(keyword, &lexicon, boost, threshold).ok_or_else(|| {
+        VoiceError::ModelLoad(format!("kws-en: pronúncia desconhecida para '{keyword}'"))
+    })?;
+    load_kws_with(models_dir, &keywords, threshold, boost)
 }
 
 /// Como [`load_kws`], mas com o conteúdo do arquivo de keywords já pronto (calibração/diagnóstico).
@@ -181,9 +163,9 @@ pub fn load_kws_with(
     let dir = require_dir(models_dir, "kws-en")?;
     let tokens = require_file(&dir, "tokens.txt")?;
     let mut c = KeywordSpotterConfig::default();
-    c.model_config.transducer.encoder = Some(path_str(&find_onnx(&dir, "encoder")?));
-    c.model_config.transducer.decoder = Some(path_str(&find_onnx(&dir, "decoder")?));
-    c.model_config.transducer.joiner = Some(path_str(&find_onnx(&dir, "joiner")?));
+    c.model_config.transducer.encoder = Some(path_str(&find_onnx(&dir, KWS_ENCODER)?));
+    c.model_config.transducer.decoder = Some(path_str(&find_onnx(&dir, KWS_DECODER)?));
+    c.model_config.transducer.joiner = Some(path_str(&find_onnx(&dir, KWS_JOINER)?));
     c.model_config.tokens = Some(path_str(&tokens));
     c.model_config.num_threads = 1;
     c.model_config.provider = Some("cpu".into());
@@ -306,4 +288,27 @@ impl Synthesizer {
 
 fn keep_going_after(a: &sherpa_onnx::GeneratedAudio) -> bool {
     !a.samples().is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keywords_content;
+
+    const LEXICON: &str = "HEY HH EY1\nSPARKY S P AA1 R K IY0\n";
+
+    #[test]
+    fn spark_uses_the_calibrated_pronunciations() {
+        let c = keywords_content(" spark ", "", 1.0, 0.25).unwrap();
+        assert_eq!(c.lines().count(), 3);
+        assert_eq!(c.lines().next(), Some("S P AA1 R K :1 #0.25 @SPARK"));
+        assert!(c.lines().all(|l| l.ends_with("@SPARK")));
+    }
+
+    #[test]
+    fn other_words_come_from_the_lexicon() {
+        let c = keywords_content("Hey Sparky", LEXICON, 1.0, 0.25).unwrap();
+        assert_eq!(c, "HH EY1 S P AA1 R K IY0 :1 #0.25 @HEY_SPARKY\n");
+        assert_eq!(keywords_content("hey fulano", LEXICON, 1.0, 0.25), None);
+        assert_eq!(keywords_content("  ", LEXICON, 1.0, 0.25), None);
+    }
 }
