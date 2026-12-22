@@ -1,0 +1,581 @@
+// Controlador da ilha: um único elemento que muda de forma (rest, active, peek, panel, confirm).
+// Largura, altura e raio animam por CSS; o conteúdo troca com esmaecimento curto. A ordem das chamadas
+// ao núcleo segue o contrato (crescer: chama, espera, anima; encolher: anima, chama) e, em trocas
+// rápidas, vale sempre a última forma pedida.
+import { invoke } from "@tauri-apps/api/core";
+import {
+  type Appearance,
+  DEFAULT_APPEARANCE,
+  ERROR_MS,
+  type Geometry,
+  LINGER_MS,
+  type Layout,
+  PEEK_DELAY_MS,
+  PEEK_LEAVE_MS,
+  type RestMode,
+  type Shape,
+  type Signal,
+  type Size,
+  exceedsDrag,
+  geometry,
+  planLayout,
+  resolveShape,
+  windowSize,
+} from "./island.js";
+
+const SIZE_MS = 300; // igual a --t-size no CSS
+const FADE_MS = 160; // tempo até esconder a camada que saiu
+const LEVEL_MIN_GAP_MS = 33; // ondas da voz: no máximo ~30 atualizações por segundo
+
+function byId<T extends HTMLElement>(id: string): T {
+  const node = document.getElementById(id);
+  if (node === null) throw new Error(`Elemento #${id} não encontrado`);
+  return node as T;
+}
+
+const rootEl = document.documentElement;
+const zoneEl = byId<HTMLElement>("zone");
+const islandEl = byId<HTMLElement>("island");
+const liveEl = byId<HTMLElement>("live");
+const waveBars = Array.from(byId<HTMLElement>("wave").children) as HTMLElement[];
+const signalEl = byId<HTMLElement>("signal");
+const sigFill = byId<HTMLElement>("sig-fill");
+const sigPct = byId<HTMLElement>("sig-pct");
+const sigError = byId<HTMLElement>("sig-error");
+const peekStatus = byId<HTMLElement>("peek-status");
+const peekQ = byId<HTMLElement>("peek-q");
+const peekA = byId<HTMLElement>("peek-a");
+const peekError = byId<HTMLElement>("peek-error");
+const peekHint = byId<HTMLElement>("peek-hint");
+const peekStop = byId<HTMLButtonElement>("peek-stop");
+const promptEl = byId<HTMLInputElement>("prompt");
+
+const layers: Record<Shape, HTMLElement> = {
+  rest: islandEl.querySelector<HTMLElement>('[data-layer="rest"]') as HTMLElement,
+  active: islandEl.querySelector<HTMLElement>('[data-layer="active"]') as HTMLElement,
+  peek: islandEl.querySelector<HTMLElement>('[data-layer="peek"]') as HTMLElement,
+  panel: islandEl.querySelector<HTMLElement>('[data-layer="panel"]') as HTMLElement,
+  confirm: islandEl.querySelector<HTMLElement>('[data-layer="confirm"]') as HTMLElement,
+};
+const SHAPES = Object.keys(layers) as Shape[];
+
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+export interface IslandHooks {
+  // O usuário clicou na ilha fora do painel: a ilha chama island_open e abre o painel.
+  onOpenedByUser?: () => void;
+  onStop?: () => void;
+  // Clique fora do painel aberto.
+  onClickOutside?: () => void;
+  onShape?: (shape: Shape) => void;
+}
+
+let hooks: IslandHooks = {};
+
+// ---- estado ----
+let restMode: RestMode = DEFAULT_APPEARANCE.rest_mode;
+let panelOpen = false;
+let confirmOn = false;
+let hoverOn = false;
+let pointerInside = false;
+let rawSignal: Signal | null = null;
+let errorKey: string | null = null;
+let errorUntil = 0;
+let lingerUntil = 0;
+let lastEffective: Signal | null = null;
+let focusPending = false;
+let forceLayout = false; // aparência nova ou chamada do núcleo: avisa de novo mesmo sem mudar de tamanho
+let started = false; // nada vai ao núcleo antes de a interface estar ouvindo os eventos dele
+let sentShape: Shape | null = null; // forma do último island_layout: o núcleo decide "em uso" por ela
+
+let shape: Shape = "rest"; // forma já aplicada ao DOM
+let targetKey = "";
+let seq = 0;
+let lastWindow: Size | null = null;
+let layoutChain: Promise<unknown> = Promise.resolve();
+
+let peekTimer: number | undefined;
+let leaveTimer: number | undefined;
+let lingerTimer: number | undefined;
+let errorTimer: number | undefined;
+let refreshTimer: number | undefined;
+const hideTimers = new Map<Shape, number>();
+
+// ---- sinal efetivo (erro expira; fim da interação tem uma folga) ----
+
+function effectiveSignal(): Signal | null {
+  if (rawSignal === "error" && Date.now() >= errorUntil) return null;
+  return rawSignal;
+}
+
+function schedule(timer: "linger" | "error", at: number): void {
+  const delay = Math.max(0, at - Date.now()) + 20;
+  if (timer === "linger") {
+    clearTimeout(lingerTimer);
+    lingerTimer = window.setTimeout(recompute, delay);
+  } else {
+    clearTimeout(errorTimer);
+    errorTimer = window.setTimeout(recompute, delay);
+  }
+}
+
+export function setSignal(signal: Signal | null, key = ""): void {
+  if (signal === "error") {
+    if (errorKey !== key) {
+      errorKey = key;
+      errorUntil = Date.now() + ERROR_MS;
+      schedule("error", errorUntil);
+    }
+  } else {
+    errorKey = null;
+  }
+  rawSignal = signal;
+  recompute();
+}
+
+// Chamar o Spark por voz mostra a ilha mesmo antes de o primeiro sinal chegar.
+export function pulse(): void {
+  lingerUntil = Date.now() + LINGER_MS;
+  schedule("linger", lingerUntil);
+  recompute();
+}
+
+export function setConfirm(on: boolean): void {
+  if (confirmOn === on) return;
+  confirmOn = on;
+  if (on) hoverOn = false;
+  recompute();
+}
+
+export function isPanelOpen(): boolean {
+  return panelOpen;
+}
+
+export function setPanelOpen(on: boolean, focus = false): void {
+  if (panelOpen === on && !focus) return;
+  panelOpen = on;
+  if (on) {
+    hoverOn = false;
+    clearTimeout(peekTimer);
+    clearTimeout(leaveTimer);
+    focusPending = focus;
+    if (focus) {
+      forceLayout = true;
+      targetKey = "";
+    }
+  } else {
+    focusPending = false;
+  }
+  recompute();
+}
+
+// Recolher tudo para rest (evento spark://island-rest, Esc, atalho).
+export function collapse(): void {
+  panelOpen = false;
+  hoverOn = false;
+  lingerUntil = 0;
+  focusPending = false;
+  clearTimeout(peekTimer);
+  clearTimeout(leaveTimer);
+  recompute();
+}
+
+export function setRestMode(a: Appearance): void {
+  restMode = a.rest_mode;
+  rootEl.style.setProperty("--mascot-opacity", String(a.mascot_opacity));
+  forceLayout = true;
+  targetKey = "";
+  recompute();
+}
+
+export function currentShape(): Shape {
+  return shape;
+}
+
+export function setHover(on: boolean): void {
+  if (hoverOn === on) return;
+  hoverOn = on;
+  recompute();
+}
+
+// O conteúdo mudou de altura (conversa crescendo, página nova): refaz a medida.
+export function refreshSize(): void {
+  if (refreshTimer !== undefined) return; // no máximo uma vez a cada 40 ms, mesmo com texto chegando sem pausa
+  refreshTimer = window.setTimeout(() => {
+    refreshTimer = undefined;
+    recompute();
+  }, 40);
+}
+
+// ---- conteúdo de active e peek ----
+
+export interface IslandContent {
+  kind: string;
+  label: string;
+  question: string;
+  answer: string;
+  canStop: boolean;
+  downloadPct: number | null; // null = indeterminado
+  errorText: string;
+}
+
+let lastLabel = "";
+let lastLevelAt = 0;
+
+export function setContent(c: IslandContent): void {
+  // O motivo do erro vai no quadro; o cabeçalho não o repete.
+  peekStatus.textContent = c.label === c.errorText ? "indisponível" : c.label;
+  peekError.textContent = c.errorText;
+  peekError.hidden = c.errorText === "";
+  const hasTurn = c.question !== "";
+  peekQ.textContent = c.question;
+  peekQ.hidden = !hasTurn;
+  peekA.textContent = c.answer;
+  peekA.hidden = c.answer === "";
+  peekHint.hidden = hasTurn || c.errorText !== "";
+  peekStop.hidden = !c.canStop;
+  sigError.textContent = c.errorText;
+  if (c.downloadPct === null) {
+    sigPct.textContent = "";
+    sigFill.style.transform = "scaleX(0.35)";
+  } else {
+    sigPct.textContent = `${c.downloadPct}%`;
+    sigFill.style.transform = `scaleX(${(c.downloadPct / 100).toFixed(3)})`;
+  }
+  if (c.label !== lastLabel) {
+    lastLabel = c.label;
+    // Em panel e confirm o próprio conteúdo já é anunciado.
+    liveEl.textContent = shape === "panel" || shape === "confirm" ? "" : c.label;
+  }
+}
+
+// Nível real da voz: as 7 barras mostram os últimos níveis, da direita para a esquerda.
+const levels: number[] = new Array<number>(waveBars.length).fill(0);
+export function pushLevel(level: number): void {
+  levels.shift();
+  levels.push(level);
+  const now = performance.now();
+  if (now - lastLevelAt < LEVEL_MIN_GAP_MS) return;
+  lastLevelAt = now;
+  if (shape !== "active" || islandEl.dataset.signal !== "listening") return;
+  for (let i = 0; i < waveBars.length; i++) {
+    waveBars[i].style.setProperty("--l", (0.16 + 0.84 * Math.min(1, levels[i] * 1.4)).toFixed(3));
+  }
+}
+
+export function resetLevels(): void {
+  levels.fill(0);
+  for (const bar of waveBars) bar.style.removeProperty("--l");
+}
+
+// ---- transição ----
+
+// Régua fora da tela, com a mesma fonte do erro (o canvas mede a fonte variável do Windows com outra largura).
+const textRuler = document.createElement("span");
+textRuler.className = "ruler";
+textRuler.setAttribute("aria-hidden", "true");
+
+// Largura da mensagem curta de erro (a camada dela pode estar escondida).
+function errorTextWidth(signal: Signal | null): number {
+  if (signal !== "error") return 0;
+  if (!textRuler.isConnected) document.body.append(textRuler);
+  textRuler.textContent = sigError.textContent;
+  const width = textRuler.getBoundingClientRect().width;
+  textRuler.textContent = "";
+  return width;
+}
+
+function showLayer(s: Shape, g: Geometry): void {
+  const layer = layers[s];
+  clearTimeout(hideTimers.get(s));
+  hideTimers.delete(s);
+  layer.hidden = false;
+  layer.style.width = `${g.w}px`;
+  if (s === "rest" || s === "active") layer.style.height = `${g.h}px`;
+}
+
+function syncMotion(s: Shape): void {
+  const run = s !== "rest" && document.visibilityState === "visible";
+  rootEl.dataset.motion = run ? "running" : "paused";
+}
+
+function waitAnimation(changed: boolean): Promise<void> {
+  if (!changed || reducedMotion.matches) return new Promise((r) => window.setTimeout(r, 0));
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      islandEl.removeEventListener("transitionend", onEnd);
+      resolve();
+    };
+    const onEnd = (e: TransitionEvent): void => {
+      if (e.target === islandEl && (e.propertyName === "height" || e.propertyName === "width")) finish();
+    };
+    const t = window.setTimeout(finish, SIZE_MS + 80);
+    islandEl.addEventListener("transitionend", onEnd);
+  });
+}
+
+function normalizeLayout(l: Layout | null | undefined): Layout | null {
+  if (l === null || l === undefined) return null;
+  const ox = l.origin_x === "left" || l.origin_x === "right" ? l.origin_x : "center";
+  const oy = l.origin_y === "bottom" ? "bottom" : "top";
+  return { origin_x: ox, origin_y: oy };
+}
+
+// A janela já foi reposicionada pelo núcleo: a ilha troca de canto na hora, sem deslizar.
+function applyOrigin(l: Layout): void {
+  if (rootEl.dataset.ox === l.origin_x && rootEl.dataset.oy === l.origin_y) return;
+  islandEl.style.transition = "none";
+  rootEl.dataset.ox = l.origin_x;
+  rootEl.dataset.oy = l.origin_y;
+  void islandEl.offsetWidth;
+  islandEl.style.transition = "";
+}
+
+// Pede o tamanho ao núcleo. As chamadas saem em fila, então a última a ser pedida é a última a chegar.
+function callLayout(s: Shape, size: Size): Promise<void> {
+  lastWindow = size;
+  sentShape = s;
+  zoneEl.style.width = `${size.w}px`;
+  zoneEl.style.height = `${size.h}px`;
+  const p = layoutChain
+    .then(() => invoke<Layout>("island_layout", { shape: s, width: size.w, height: size.h }))
+    .then(
+      (l) => {
+        const n = normalizeLayout(l);
+        if (n !== null) applyOrigin(n);
+      },
+      (err: unknown) => {
+        console.error("island_layout falhou:", err);
+      },
+    );
+  layoutChain = p;
+  return p;
+}
+
+function applyVisual(s: Shape, g: Geometry, signal: Signal | null): boolean {
+  const before = `${islandEl.style.width}|${islandEl.style.height}|${islandEl.style.borderRadius}`;
+  const prev = shape;
+  shape = s;
+  syncMotion(s);
+  islandEl.dataset.shape = s;
+  islandEl.dataset.rest = restMode;
+  islandEl.dataset.signal = signal ?? "";
+  signalEl.dataset.signal = signal ?? "";
+  islandEl.style.width = `${g.w}px`;
+  islandEl.style.height = `${g.h}px`;
+  islandEl.style.borderRadius = `${g.radius}px`;
+  zoneEl.style.setProperty("--padx", `${g.padX}px`);
+  zoneEl.style.setProperty("--near", `${g.near}px`);
+  zoneEl.style.setProperty("--far", `${g.far}px`);
+  for (const k of SHAPES) {
+    const on = k === s;
+    layers[k].inert = !on;
+    layers[k].classList.toggle("on", on);
+    if (on) continue;
+    if (k === prev && !layers[k].hidden) {
+      clearTimeout(hideTimers.get(k));
+      hideTimers.set(
+        k,
+        window.setTimeout(() => {
+          hideTimers.delete(k);
+          if (shape !== k) layers[k].hidden = true;
+        }, FADE_MS),
+      );
+    } else if (!hideTimers.has(k)) {
+      layers[k].hidden = true;
+    }
+  }
+  if (prev !== s) hooks.onShape?.(s);
+  return before !== `${islandEl.style.width}|${islandEl.style.height}|${islandEl.style.borderRadius}`;
+}
+
+function recompute(): void {
+  if (started) void transition();
+}
+
+export function startIsland(): void {
+  started = true;
+  recompute();
+}
+
+async function transition(): Promise<void> {
+  const signal = effectiveSignal();
+  if (lastEffective !== null && signal === null && lastEffective !== "error" && lastEffective !== "downloading") {
+    lingerUntil = Date.now() + LINGER_MS;
+    schedule("linger", lingerUntil);
+  }
+  lastEffective = signal;
+  const s = resolveShape({
+    confirm: confirmOn,
+    panelOpen,
+    hover: hoverOn,
+    signal,
+    lingering: Date.now() < lingerUntil,
+  });
+
+  // Mede o conteúdo natural (precisa da camada visível e com a largura da forma).
+  const textW = errorTextWidth(signal);
+  const wide = geometry(s, restMode, signal, 0, undefined, textW);
+  showLayer(s, wide);
+  const contentH = s === "peek" || s === "panel" || s === "confirm" ? layers[s].offsetHeight : 0;
+  const maxH = Math.max(240, Math.min(600, (window.screen.availHeight || 900) - 80));
+  const g = geometry(s, restMode, signal, contentH, maxH, textW);
+  const win = windowSize(g, s, restMode);
+  const key = `${s}|${restMode}|${signal}|${g.w}x${g.h}|${win.w}x${win.h}`;
+  if (key === targetKey) {
+    if (focusPending && s === "panel" && shape === "panel") {
+      focusPending = false;
+      promptEl.focus({ preventScroll: true });
+      promptEl.select();
+    }
+    return;
+  }
+  targetKey = key;
+  const mine = ++seq;
+
+  const plan = planLayout(lastWindow, win);
+  // Mesmo tamanho, mas forma nova (ou pedido explícito): o núcleo precisa saber.
+  if (plan.grow === null && plan.shrink === null && (forceLayout || s !== sentShape)) plan.grow = win;
+  forceLayout = false;
+  if (plan.grow !== null) {
+    await callLayout(s, plan.grow);
+    if (mine !== seq) return;
+  }
+  const changed = applyVisual(s, g, signal);
+  if (focusPending && s === "panel") {
+    focusPending = false;
+    promptEl.focus({ preventScroll: true });
+    promptEl.select();
+  }
+  await waitAnimation(changed);
+  if (mine !== seq) return;
+  if (plan.shrink !== null) {
+    await callLayout(s, plan.shrink);
+    if (mine !== seq) return;
+  }
+  syncMotion(s);
+}
+
+// ---- mouse: peek, clique e arrasto do mascote ----
+
+function eligibleForPeek(): boolean {
+  return !panelOpen && !confirmOn && (shape === "rest" || shape === "active" || shape === "peek");
+}
+
+function armPeek(): void {
+  clearTimeout(leaveTimer);
+  if (hoverOn || !eligibleForPeek()) return;
+  clearTimeout(peekTimer);
+  peekTimer = window.setTimeout(() => {
+    if (pointerInside && eligibleForPeek()) setHover(true);
+  }, PEEK_DELAY_MS);
+}
+
+function disarmPeek(): void {
+  clearTimeout(peekTimer);
+  if (!hoverOn) return;
+  clearTimeout(leaveTimer);
+  leaveTimer = window.setTimeout(() => {
+    if (!pointerInside) setHover(false);
+  }, PEEK_LEAVE_MS);
+}
+
+interface PointerDown {
+  x: number;
+  y: number;
+  interactive: boolean;
+}
+let down: PointerDown | null = null;
+
+// Vale também no peek: ele abre com o mouse parado sobre o mascote, justo antes de o usuário arrastar.
+function canDrag(): boolean {
+  return restMode === "mascot" && (shape === "rest" || shape === "active" || shape === "peek");
+}
+
+async function startDrag(): Promise<void> {
+  try {
+    await invoke("island_drag");
+  } catch (err) {
+    console.error("island_drag falhou:", err);
+  }
+}
+
+export async function openByUser(): Promise<void> {
+  if (panelOpen) return;
+  try {
+    await invoke("island_open");
+  } catch (err) {
+    console.error("island_open falhou:", err);
+  }
+  setPanelOpen(true, true);
+  hooks.onOpenedByUser?.();
+}
+
+function bindPointer(): void {
+  zoneEl.addEventListener("pointerenter", () => {
+    pointerInside = true;
+    armPeek();
+  });
+  zoneEl.addEventListener("pointerleave", (e) => {
+    pointerInside = false;
+    if (!zoneEl.hasPointerCapture(e.pointerId)) down = null;
+    disarmPeek();
+  });
+  zoneEl.addEventListener("pointermove", (e) => {
+    if (down !== null) {
+      // Com o botão apertado não se abre o peek.
+      if (canDrag() && !down.interactive && exceedsDrag(e.clientX - down.x, e.clientY - down.y)) {
+        down = null;
+        clearTimeout(peekTimer);
+        zoneEl.releasePointerCapture(e.pointerId);
+        void startDrag();
+      }
+      return;
+    }
+    if (!hoverOn) armPeek();
+  });
+  zoneEl.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    clearTimeout(peekTimer);
+    const target = e.target as Element;
+    down = { x: e.clientX, y: e.clientY, interactive: target.closest("button, input, select, a, textarea") !== null };
+    if (canDrag() && !down.interactive) zoneEl.setPointerCapture(e.pointerId);
+  });
+  zoneEl.addEventListener("pointercancel", () => {
+    down = null;
+  });
+  zoneEl.addEventListener("pointerup", (e) => {
+    const d = down;
+    down = null;
+    if (d === null || e.button !== 0 || d.interactive) return;
+    if (confirmOn) return;
+    if (panelOpen) {
+      if (e.target === zoneEl) hooks.onClickOutside?.();
+      return;
+    }
+    if (shape === "rest" && restMode === "hidden") return;
+    void openByUser();
+  });
+  // O foco posto por código depois de um clique não deve desenhar anel (ver styles.css).
+  document.addEventListener("pointerdown", () => (rootEl.dataset.input = "pointer"), true);
+  document.addEventListener("keydown", () => (rootEl.dataset.input = "keyboard"), true);
+  peekStop.addEventListener("click", () => hooks.onStop?.());
+  reducedMotion.addEventListener("change", recompute);
+  document.addEventListener("visibilitychange", () => syncMotion(shape));
+}
+
+export function initIsland(h: IslandHooks): void {
+  hooks = h;
+  // Estado inicial em rest, sem animação: fixa as medidas antes da primeira chamada ao núcleo.
+  const g = geometry("rest", restMode, null, 0);
+  islandEl.style.width = `${g.w}px`;
+  islandEl.style.height = `${g.h}px`;
+  islandEl.style.borderRadius = `${g.radius}px`;
+  const ro = new ResizeObserver(() => refreshSize());
+  for (const s of ["peek", "panel", "confirm"] as const) ro.observe(layers[s]);
+  bindPointer();
+}

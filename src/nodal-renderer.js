@@ -163,7 +163,7 @@ export function initNodal(root=document) {
     for(const s of scenes){
       const size=Math.round(s.el.getBoundingClientRect().width*Math.min(devicePixelRatio||1,2));
       if(size&&size!==s.size){s.size=size;s.canvas.width=size;s.canvas.height=size;draw(s,0,true);}
-      if(reduced.matches||!active(s))draw(s,0,true);
+      if(s.size&&!s.el.closest('[hidden]')&&(reduced.matches||!active(s)))draw(s,0,true);
     }
     if(reduced.matches||!scenes.some(active)){cancelAnimationFrame(raf);clearTimeout(timer);raf=0;timer=0;last=0;}
     else if(!raf&&!timer){last=0;raf=requestAnimationFrame(frame);}

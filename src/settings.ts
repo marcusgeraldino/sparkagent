@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { hideFeedback, showFeedback } from "./feedback.js";
 import { checkNow, describe, onUpdate, type UpdateStatus } from "./updates.js";
 
 // Painel de configurações do overlay. Contrato com o núcleo (comandos Tauri e evento spark://audio-device).
@@ -21,8 +22,6 @@ export interface SettingsDeps {
   // Chamado sempre que o painel abre ou fecha, para a conversa ser redesenhada.
   onToggle: () => void;
 }
-
-const FEEDBACK_OK_MS = 1800;
 
 function byId<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -50,7 +49,8 @@ const updateCheckBtn = byId<HTMLButtonElement>("update-check");
 const testBtn = byId<HTMLButtonElement>("audio-test");
 const refreshBtn = byId<HTMLButtonElement>("audio-refresh");
 const inUseEl = byId<HTMLElement>("audio-inuse");
-const feedbackEl = byId<HTMLElement>("settings-feedback");
+const chatView = byId<HTMLElement>("chat-view");
+const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
 
 let deps: SettingsDeps | null = null;
 let isOpen = false;
@@ -68,7 +68,7 @@ let loading = false;
 let saving = false;
 let testing = false;
 let checking = false;
-let feedbackTimer: number | undefined;
+let page: PageId = "appearance";
 
 export function isSettingsOpen(): boolean {
   return isOpen;
@@ -84,27 +84,6 @@ function syncControls(): void {
   updateCheckBtn.disabled = checking;
   testBtn.disabled = testing;
   refreshBtn.disabled = loading;
-}
-
-function showFeedback(text: string, kind: "ok" | "error"): void {
-  if (feedbackTimer !== undefined) clearTimeout(feedbackTimer);
-  feedbackTimer = undefined;
-  feedbackEl.textContent = text;
-  feedbackEl.className = `settings-feedback ${kind}`;
-  feedbackEl.hidden = false;
-  // Confirmação curta some sozinha; erro fica até a próxima ação.
-  if (kind === "ok") {
-    feedbackTimer = window.setTimeout(() => {
-      feedbackTimer = undefined;
-      feedbackEl.hidden = true;
-    }, FEEDBACK_OK_MS);
-  }
-}
-
-function hideFeedback(): void {
-  if (feedbackTimer !== undefined) clearTimeout(feedbackTimer);
-  feedbackTimer = undefined;
-  feedbackEl.hidden = true;
 }
 
 // Preenche um select: "Padrão do Windows (…)" com valor vazio (= null), depois os dispositivos.
@@ -126,6 +105,7 @@ function fillSelect(
     select.append(new Option("Dispositivo indisponível", current));
   }
   select.value = current ?? "";
+  select.title = select.selectedOptions[0]?.text ?? ""; // nome comprido: inteiro na dica
 }
 
 function renderSelects(): void {
@@ -234,7 +214,7 @@ function renderUpdateInfo(s: UpdateStatus): void {
   let text = `Versão atual: ${s.current}`;
   if (s.message !== null) text += ` · ${s.message}`;
   else if (s.version !== null) text += ` · v${s.version} disponível`;
-  else if (s.up_to_date) text += " · você está na versão mais recente";
+  else if (s.up_to_date) text += " · atualizado";
   updateInfoEl.textContent = text;
   updateInfoEl.title = text;
   if (s.phase === "checking") updateInfoEl.textContent = `Versão atual: ${s.current} · verificando…`;
@@ -271,14 +251,33 @@ async function playTest(): Promise<void> {
   }
 }
 
-export function openSettings(): void {
-  if (isOpen) return;
-  isOpen = true;
-  panelEl.hidden = false;
-  gearBtn.setAttribute("aria-expanded", "true");
+export type PageId = "appearance" | "audio" | "vision" | "updates";
+const PAGES: PageId[] = ["appearance", "audio", "vision", "updates"];
+
+// Mostra uma página (as outras ficam escondidas); o painel muda de altura junto.
+export function selectPage(id: PageId, focusTab = false): void {
+  page = id;
+  for (const tab of tabs) {
+    const on = tab.id === `tab-${id}`;
+    tab.setAttribute("aria-selected", String(on));
+    tab.tabIndex = on ? 0 : -1;
+    if (on && focusTab) tab.focus();
+  }
+  for (const p of PAGES) byId<HTMLElement>(`page-${p}`).hidden = p !== id;
   hideFeedback();
   deps?.onToggle();
-  outputSelect.focus();
+}
+
+export function openSettings(id: PageId = page): void {
+  if (isOpen) {
+    selectPage(id);
+    return;
+  }
+  isOpen = true;
+  chatView.hidden = true;
+  panelEl.hidden = false;
+  gearBtn.setAttribute("aria-expanded", "true");
+  selectPage(id, true);
   void loadDevices(false);
 }
 
@@ -287,9 +286,22 @@ export function closeSettings(): void {
   isOpen = false;
   const hadFocus = panelEl.contains(document.activeElement);
   panelEl.hidden = true;
+  chatView.hidden = false;
   gearBtn.setAttribute("aria-expanded", "false");
   if (hadFocus) gearBtn.focus();
   deps?.onToggle();
+}
+
+function onTabKey(e: KeyboardEvent): void {
+  const i = PAGES.indexOf(page);
+  let next = i;
+  if (e.key === "ArrowRight") next = (i + 1) % PAGES.length;
+  else if (e.key === "ArrowLeft") next = (i + PAGES.length - 1) % PAGES.length;
+  else if (e.key === "Home") next = 0;
+  else if (e.key === "End") next = PAGES.length - 1;
+  else return;
+  e.preventDefault();
+  selectPage(PAGES[next], true);
 }
 
 export function toggleSettings(): void {
@@ -308,6 +320,10 @@ export function initSettings(options: SettingsDeps): void {
   deps = options;
   gearBtn.addEventListener("click", () => toggleSettings());
   backBtn.addEventListener("click", () => closeSettings());
+  for (const tab of tabs) {
+    tab.addEventListener("click", () => selectPage(tab.id.replace("tab-", "") as PageId));
+    tab.addEventListener("keydown", onTabKey);
+  }
   outputSelect.addEventListener("change", () => void changeDevice("output"));
   inputSelect.addEventListener("change", () => void changeDevice("input"));
   wakeDisplayBox.addEventListener("change", () => void changeOption("wake_display", wakeDisplayBox));

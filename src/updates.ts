@@ -82,7 +82,7 @@ function renderBanner(s: UpdateStatus): void {
   barEl.hidden = s.phase !== "downloading";
   const pct = percent(s);
   barEl.classList.toggle("indeterminate", pct === null);
-  fillEl.style.width = pct === null ? "" : `${pct}%`;
+  fillEl.style.transform = pct === null ? "" : `scaleX(${(pct / 100).toFixed(3)})`;
 }
 
 function apply(s: UpdateStatus): void {

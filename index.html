@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="pt-BR" data-motion="paused">
+<html lang="pt-BR" data-motion="paused" data-ox="center" data-oy="top">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -10,155 +10,229 @@
   </head>
 
   <body>
-    <main class="card" id="card">
-      <div class="prompt">
-        <span class="nodal" data-state="starting" data-tool="action" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" aria-hidden="true" focusable="false">
-<g fill="none" stroke="#269fff" stroke-width="2"><path d="M36 151 A98 42 -20 1 1 220 105"/><path d="M111 218 A42 93 -25 1 1 145 38"/></g>
-<path d="M128 76 L173 102 L173 154 L128 180 L83 154 L83 102Z" fill="#0f3a63" stroke="#269fff" stroke-width="2"/>
-<path d="M128 81 L169 104 L169 152 L128 175 L87 152 L87 104Z" fill="#103c65" stroke="#269fff" stroke-width="1.5"/>
-<path d="M128 81 L146 119 M169 104 L144 139 M169 152 L126 148 M128 175 L110 137 M87 152 L112 117 M87 104 L130 108" fill="none" stroke="#76deff" stroke-width="3"/>
-<circle cx="128" cy="128" r="20" fill="#0a1f35" stroke="#76deff" stroke-width="3.5"/><path d="M111 128 H115 M141 128 H145" stroke="#e0f7ff" stroke-width="2"/>
-<circle cx="128" cy="128" r="16" fill="#269fff" opacity=".18"/><circle cx="128" cy="128" r="9" fill="#269fff"/><circle cx="128" cy="128" r="6" fill="#76deff"/>
-<g fill="none" stroke="#76deff" stroke-width="2"><path d="M220 105 A98 42 -20 0 1 36 151"/><path d="M145 38 A42 93 -25 0 1 111 218"/></g>
-<circle cx="204" cy="98" r="14" fill="#76deff" opacity=".16"/><circle cx="204" cy="98" r="7" fill="#2f94dd"/><circle cx="202" cy="96" r="3.5" fill="#a9ecff"/>
-</svg></span>
-        <input
-          id="prompt"
-          type="text"
-          placeholder="Pergunte ao Spark…"
-          aria-label="Pergunte ao Spark"
-          autocomplete="off"
-          spellcheck="false"
-          autofocus
-        />
-        <button
-          type="button"
-          class="gear"
-          id="settings-toggle"
-          aria-label="Configurações"
-          aria-controls="settings"
-          aria-expanded="false"
-          title="Configurações (Ctrl+,)"
-        >
-          <svg class="gear-icon" viewBox="0 0 24 24" aria-hidden="true">
-            <path
-              fill="currentColor"
-              d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84a.48.48 0 0 0-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.49.49 0 0 0 .12.61l2.03 1.58c-.05.3-.07.63-.07.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.47.41h3.84c.24 0 .44-.17.48-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.01-1.58ZM12 15.6a3.6 3.6 0 1 1 0-7.2 3.6 3.6 0 0 1 0 7.2Z"
-            />
-          </svg>
-        </button>
-        <button
-          type="button"
-          class="mic"
-          id="mic"
-          aria-label="Falar com o Spark"
-          title="Falar com o Spark"
-          disabled
-        >
-          <svg class="mic-icon" viewBox="0 0 24 24" aria-hidden="true">
-            <path
-              fill="currentColor"
-              d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2Z"
-            />
-          </svg>
-          <span class="meter" id="meter" aria-hidden="true" hidden
-            ><i></i><i></i><i></i><i></i><i></i
-          ></span>
-        </button>
-      </div>
+    <div class="sr-only" id="live" role="status" aria-live="polite"></div>
 
-      <section class="answer" id="answer" tabindex="0" aria-label="Resposta">
-        <div class="empty" id="empty"><span class="nodal nodal-large" data-state="starting" data-tool="action" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" aria-hidden="true" focusable="false">
-<g fill="none" stroke="#269fff" stroke-width="2"><path d="M36 151 A98 42 -20 1 1 220 105"/><path d="M111 218 A42 93 -25 1 1 145 38"/></g>
-<path d="M128 76 L173 102 L173 154 L128 180 L83 154 L83 102Z" fill="#0f3a63" stroke="#269fff" stroke-width="2"/>
-<path d="M128 81 L169 104 L169 152 L128 175 L87 152 L87 104Z" fill="#103c65" stroke="#269fff" stroke-width="1.5"/>
-<path d="M128 81 L146 119 M169 104 L144 139 M169 152 L126 148 M128 175 L110 137 M87 152 L112 117 M87 104 L130 108" fill="none" stroke="#76deff" stroke-width="3"/>
-<circle cx="128" cy="128" r="20" fill="#0a1f35" stroke="#76deff" stroke-width="3.5"/><path d="M111 128 H115 M141 128 H145" stroke="#e0f7ff" stroke-width="2"/>
-<circle cx="128" cy="128" r="16" fill="#269fff" opacity=".18"/><circle cx="128" cy="128" r="9" fill="#269fff"/><circle cx="128" cy="128" r="6" fill="#76deff"/>
-<g fill="none" stroke="#76deff" stroke-width="2"><path d="M220 105 A98 42 -20 0 1 36 151"/><path d="M145 38 A42 93 -25 0 1 111 218"/></g>
-<circle cx="204" cy="98" r="14" fill="#76deff" opacity=".16"/><circle cx="204" cy="98" r="7" fill="#2f94dd"/><circle cx="202" cy="96" r="3.5" fill="#a9ecff"/>
-</svg></span><p>Digite uma pergunta e pressione Enter.</p></div>
-        <div id="turn" hidden>
-          <div class="question" id="question"></div>
-          <div class="response" id="response"></div>
-          <div class="error-box" id="error" hidden></div>
+    <div class="zone" id="zone">
+      <main class="island" id="island" data-shape="rest" data-rest="capsule" aria-label="Spark">
+        <!-- rest: cápsula, linha ou mascote -->
+        <div class="layer l-rest" data-layer="rest">
+          <svg class="rest-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M12 3.5 19.4 7.75v8.5L12 20.5l-7.4-4.25v-8.5L12 3.5Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
+            <circle cx="12" cy="12" r="2.6" fill="currentColor" />
+          </svg>
+          <span class="nodal nodal-rest" data-state="ready" data-tool="action" aria-hidden="true"></span>
         </div>
-        <section
-          class="settings"
-          id="settings"
-          aria-labelledby="settings-title"
-          hidden
-        >
-          <header class="settings-head">
-            <h2 class="settings-title" id="settings-title">Configurações</h2>
-            <button type="button" class="settings-btn" id="settings-back">
-              Voltar <kbd>Esc</kbd>
+
+        <!-- active: mascote pequeno + sinal do estado, sem transcrição -->
+        <div class="layer l-active" data-layer="active" hidden>
+          <span class="nodal nodal-sm" data-state="ready" data-tool="action" aria-hidden="true"></span>
+          <div class="signal" id="signal" data-signal="" aria-hidden="true">
+            <span class="wave" id="wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+            <span class="dots-soft"><i></i><i></i><i></i></span>
+            <span class="sweep"><i></i></span>
+            <span class="sig-progress"><span class="bar"><i id="sig-fill"></i></span><span class="pct" id="sig-pct"></span></span>
+            <span class="sig-error"><span class="err-dot"></span><span class="err-text" id="sig-error"></span></span>
+          </div>
+        </div>
+
+        <!-- peek: última pergunta e resposta, sem foco -->
+        <div class="layer l-peek" data-layer="peek" hidden>
+          <div class="peek-head">
+            <span class="nodal nodal-sm" data-state="ready" data-tool="action" aria-hidden="true"></span>
+            <span class="peek-status" id="peek-status"></span>
+            <button type="button" class="btn small" id="peek-stop" hidden>Parar</button>
+          </div>
+          <p class="peek-q" id="peek-q"></p>
+          <p class="peek-a" id="peek-a"></p>
+          <p class="error-box" id="peek-error" hidden></p>
+          <p class="peek-hint" id="peek-hint">Clique para conversar</p>
+        </div>
+
+        <!-- panel: campo de texto, microfone, conversa, configurações -->
+        <div class="layer l-panel" data-layer="panel" hidden>
+          <header class="panel-head">
+            <span class="nodal nodal-sm" data-state="ready" data-tool="action" aria-hidden="true"></span>
+            <input
+              id="prompt"
+              type="text"
+              placeholder="Pergunte ao Spark"
+              aria-label="Pergunte ao Spark"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="button" class="icon-btn mic" id="mic" aria-label="Falar com o Spark" title="Falar com o Spark" disabled>
+              <svg class="mic-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="currentColor"
+                  d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2Z"
+                />
+              </svg>
+              <span class="meter" id="meter" aria-hidden="true" hidden><i></i><i></i><i></i><i></i><i></i></span>
+            </button>
+            <button
+              type="button"
+              class="icon-btn gear"
+              id="settings-toggle"
+              aria-label="Configurações"
+              aria-controls="settings"
+              aria-expanded="false"
+              title="Configurações (Ctrl+,)"
+            >
+              <svg class="gear-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="currentColor"
+                  d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84a.48.48 0 0 0-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.49.49 0 0 0 .12.61l2.03 1.58c-.05.3-.07.63-.07.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.47.41h3.84c.24 0 .44-.17.48-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.01-1.58ZM12 15.6a3.6 3.6 0 1 1 0-7.2 3.6 3.6 0 0 1 0 7.2Z"
+                />
+              </svg>
             </button>
           </header>
-          <div class="settings-body" id="settings-body">
-            <!-- Uma seção por bloco: <section class="settings-section"> com título <h3>. -->
-            <section class="settings-section" aria-labelledby="audio-title">
-              <h3 class="settings-section-title" id="audio-title">Áudio</h3>
-              <div class="settings-row">
-                <label class="settings-label" for="audio-output">Saída de áudio</label>
-                <div class="settings-control">
-                  <select class="settings-select" id="audio-output"></select>
-                  <button type="button" class="settings-btn" id="audio-test">Testar som</button>
-                </div>
+
+          <!-- Conversa -->
+          <div class="view chat-view" id="chat-view">
+            <section class="answer" id="answer" tabindex="0" aria-label="Conversa">
+              <div class="empty" id="empty">
+                <p class="empty-title">Como posso ajudar?</p>
+                <p class="empty-sub">Digite ou segure Ctrl+Espaço para falar.</p>
               </div>
-              <div class="settings-row">
-                <label class="settings-label" for="audio-input">Microfone</label>
-                <div class="settings-control">
-                  <select class="settings-select" id="audio-input"></select>
-                </div>
-              </div>
-              <div class="settings-check">
-                <input type="checkbox" id="wake-display" aria-describedby="wake-display-help" />
-                <label for="wake-display">Acordar o monitor quando eu chamar o Spark</label>
-                <p class="settings-help" id="wake-display-help">
-                  Útil quando o som sai pelo monitor e ele desliga sozinho.
-                </p>
-              </div>
-              <div class="settings-foot">
-                <p class="settings-inuse" id="audio-inuse">Em uso agora: —</p>
-                <button type="button" class="settings-btn" id="audio-refresh">Atualizar lista</button>
+              <div id="turn" hidden>
+                <div class="question" id="question"></div>
+                <div class="response" id="response"></div>
+                <div class="error-box" id="error" role="alert" hidden></div>
               </div>
             </section>
-            <section class="settings-section" aria-labelledby="vision-title">
-              <h3 class="settings-section-title" id="vision-title">Visão</h3>
-              <div class="settings-check">
-                <input type="checkbox" id="screen-vision" aria-describedby="screen-vision-help" />
-                <label for="screen-vision">Deixar o Spark ver a tela</label>
-                <p class="settings-help" id="screen-vision-help">
-                  Guarda os últimos 10 s só na memória. As imagens vão para a Anthropic apenas quando o Spark olha a tela para responder.
-                </p>
-              </div>
+            <section class="appearance-quick" id="appearance-quick" aria-labelledby="aq-title">
+              <h3 class="caps" id="aq-title">Aparência em repouso</h3>
+              <div class="rest-options" data-group="quick" role="radiogroup" aria-labelledby="aq-title"></div>
             </section>
-            <section class="settings-section" aria-labelledby="updates-title">
-              <h3 class="settings-section-title" id="updates-title">Atualizações</h3>
-              <div class="settings-check">
-                <input type="checkbox" id="update-auto-check" aria-describedby="update-auto-check-help" />
-                <label for="update-auto-check">Verificar atualizações automaticamente</label>
-                <p class="settings-help" id="update-auto-check-help">
-                  Ao abrir e a cada 24 h, consulta o GitHub. Só isso é enviado: seu IP e o nome do programa.
-                </p>
+            <footer class="panel-foot">
+              <div class="status kind-starting" id="status" aria-live="polite">
+                <span class="dot" aria-hidden="true"></span>
+                <span class="status-text" id="status-text">iniciando</span>
+                <span class="dots" id="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                <button type="button" class="btn small" id="voice-stop" hidden>Parar</button>
               </div>
-              <div class="settings-check">
-                <input type="checkbox" id="update-auto-install" aria-describedby="update-auto-install-help" />
-                <label for="update-auto-install">Instalar sem perguntar</label>
-                <p class="settings-help" id="update-auto-install-help">
-                  Instala sozinho só com o Spark ocioso e esta janela fechada.
-                </p>
-              </div>
-              <div class="settings-foot">
-                <p class="settings-inuse" id="update-info">Versão atual: —</p>
-                <button type="button" class="settings-btn" id="update-check">Verificar agora</button>
-              </div>
-            </section>
+              <span class="model" id="model"></span>
+            </footer>
           </div>
-          <p class="settings-feedback" id="settings-feedback" role="status" hidden></p>
-        </section>
-        <div class="confirm-slot" id="confirm-slot">
+
+          <!-- Configurações, em páginas -->
+          <section class="view settings-view" id="settings" aria-labelledby="settings-title" hidden>
+            <header class="settings-head">
+              <button type="button" class="icon-btn" id="settings-back" aria-label="Voltar" title="Voltar (Esc)">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M15.7 4.3a1 1 0 0 1 0 1.4L9.4 12l6.3 6.3a1 1 0 1 1-1.4 1.4l-7-7a1 1 0 0 1 0-1.4l7-7a1 1 0 0 1 1.4 0Z" /></svg>
+              </button>
+              <h2 class="settings-title" id="settings-title">Configurações</h2>
+              <p class="settings-feedback" id="settings-feedback" role="status"></p>
+            </header>
+            <div class="tabs" role="tablist" aria-label="Páginas das configurações">
+              <button type="button" role="tab" class="tab" id="tab-appearance" aria-controls="page-appearance" aria-selected="true" tabindex="0">Aparência</button>
+              <button type="button" role="tab" class="tab" id="tab-audio" aria-controls="page-audio" aria-selected="false" tabindex="-1">Áudio</button>
+              <button type="button" role="tab" class="tab" id="tab-vision" aria-controls="page-vision" aria-selected="false" tabindex="-1">Visão</button>
+              <button type="button" role="tab" class="tab" id="tab-updates" aria-controls="page-updates" aria-selected="false" tabindex="-1">Atualizações</button>
+            </div>
+
+            <div class="pages">
+              <section class="page" role="tabpanel" id="page-appearance" aria-labelledby="tab-appearance" tabindex="-1">
+                <div class="card card-stack">
+                  <h3 class="caps" id="ap-title">Em repouso</h3>
+                  <div class="rest-options" data-group="page" role="radiogroup" aria-labelledby="ap-title"></div>
+                </div>
+                <div class="card row" id="opacity-row">
+                  <div class="row-text">
+                    <label class="row-title" for="mascot-opacity">Opacidade do mascote</label>
+                    <p class="row-help">Em repouso, no modo mascote.</p>
+                  </div>
+                  <div class="row-control slider-wrap">
+                    <input type="range" id="mascot-opacity" min="20" max="100" step="5" value="45" aria-describedby="mascot-opacity-val" />
+                    <output class="slider-val" id="mascot-opacity-val" for="mascot-opacity">45%</output>
+                  </div>
+                </div>
+                <div class="card row">
+                  <div class="row-text">
+                    <label class="row-title" for="hide-fullscreen">Esconder em tela cheia</label>
+                    <p class="row-help">Em repouso, some com um app em tela cheia.</p>
+                  </div>
+                  <div class="row-control"><input type="checkbox" role="switch" class="switch" id="hide-fullscreen" /></div>
+                </div>
+              </section>
+
+              <section class="page" role="tabpanel" id="page-audio" aria-labelledby="tab-audio" tabindex="-1" hidden>
+                <div class="card field">
+                  <div class="field-head">
+                    <label class="row-title" for="audio-output">Saída de áudio</label>
+                    <button type="button" class="btn small" id="audio-test">Testar som</button>
+                  </div>
+                  <select class="select" id="audio-output"></select>
+                </div>
+                <div class="card field">
+                  <div class="field-head"><label class="row-title" for="audio-input">Microfone</label></div>
+                  <select class="select" id="audio-input"></select>
+                </div>
+                <div class="card row">
+                  <div class="row-text">
+                    <label class="row-title" for="wake-display">Acordar o monitor</label>
+                    <p class="row-help" id="wake-display-help">Ao chamar o Spark, se o monitor estiver desligado.</p>
+                  </div>
+                  <div class="row-control"><input type="checkbox" role="switch" class="switch" id="wake-display" aria-describedby="wake-display-help" /></div>
+                </div>
+                <div class="page-foot">
+                  <p class="inuse" id="audio-inuse">Em uso agora: —</p>
+                  <button type="button" class="btn" id="audio-refresh">Atualizar lista</button>
+                </div>
+              </section>
+
+              <section class="page" role="tabpanel" id="page-vision" aria-labelledby="tab-vision" tabindex="-1" hidden>
+                <div class="card row">
+                  <div class="row-text">
+                    <label class="row-title" for="screen-vision">Deixar o Spark ver a tela</label>
+                    <p class="row-help" id="screen-vision-help">
+                      Guarda os últimos 10 s só na memória. As imagens vão para a Anthropic apenas quando o Spark olha a tela para responder.
+                    </p>
+                  </div>
+                  <div class="row-control"><input type="checkbox" role="switch" class="switch" id="screen-vision" aria-describedby="screen-vision-help" /></div>
+                </div>
+              </section>
+
+              <section class="page" role="tabpanel" id="page-updates" aria-labelledby="tab-updates" tabindex="-1" hidden>
+                <div class="card row">
+                  <div class="row-text">
+                    <label class="row-title" for="update-auto-check">Verificar automaticamente</label>
+                    <p class="row-help" id="update-auto-check-help">Ao abrir e a cada 24 h. Só seu IP e o nome do programa vão ao GitHub.</p>
+                  </div>
+                  <div class="row-control"><input type="checkbox" role="switch" class="switch" id="update-auto-check" aria-describedby="update-auto-check-help" /></div>
+                </div>
+                <div class="card row">
+                  <div class="row-text">
+                    <label class="row-title" for="update-auto-install">Instalar sem perguntar</label>
+                    <p class="row-help" id="update-auto-install-help">Só com o Spark ocioso e esta janela fechada.</p>
+                  </div>
+                  <div class="row-control"><input type="checkbox" role="switch" class="switch" id="update-auto-install" aria-describedby="update-auto-install-help" /></div>
+                </div>
+                <div class="page-foot">
+                  <p class="inuse" id="update-info">Versão atual: —</p>
+                  <button type="button" class="btn" id="update-check">Verificar agora</button>
+                </div>
+              </section>
+            </div>
+          </section>
+
+          <!-- Faixas discretas: download de voz e atualização -->
+          <div class="bands">
+            <div class="band download" id="download" hidden>
+              <span class="band-text" id="download-text"></span>
+              <span class="progress" id="download-bar"><i id="download-fill"></i></span>
+            </div>
+            <div class="band update" id="update" role="status" hidden>
+              <span class="band-text" id="update-text"></span>
+              <span class="progress" id="update-bar" hidden><i id="update-fill"></i></span>
+              <button type="button" class="btn small primary" id="update-now">Atualizar agora</button>
+              <button type="button" class="btn small" id="update-later">Depois</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- confirm: confirmação de ação sensível -->
+        <div class="layer l-confirm" data-layer="confirm" hidden>
           <section
             class="confirm-card"
             id="confirm-card"
@@ -168,67 +242,23 @@
             hidden
           >
             <div class="confirm-head">
-              <svg class="confirm-icon" viewBox="0 0 24 24" aria-hidden="true">
-                <path
-                  fill="currentColor"
-                  d="M12 2 1 21h22L12 2Zm0 5.5 7.5 13h-15L12 7.5Zm-1 4v4h2v-4h-2Zm0 5.5v2h2v-2h-2Z"
-                />
-              </svg>
+              <span class="nodal nodal-md" data-state="confirm" data-tool="action" aria-hidden="true"></span>
               <h2 class="confirm-title" id="confirm-title"></h2>
             </div>
             <p class="confirm-detail" id="confirm-detail"></p>
-            <p class="confirm-note" id="confirm-note" hidden>
-              Pedido feito depois de o Spark ler a web ou a sua tela. Confira o endereço.
-            </p>
-            <div class="confirm-foot">
-              <span class="confirm-hint">Tab para Confirmar · Esc cancela</span>
-              <span class="confirm-timer" aria-hidden="true">
-                <span class="confirm-bar"><i id="confirm-bar"></i></span>
-                <span id="confirm-time"></span>
-              </span>
-              <div class="confirm-actions">
-                <button type="button" class="confirm-btn" id="confirm-no" disabled>
-                  Cancelar <kbd>Esc</kbd>
-                </button>
-                <button type="button" class="confirm-btn primary" id="confirm-ok" disabled>
-                  Confirmar
-                </button>
-              </div>
+            <p class="confirm-note" id="confirm-note" hidden>Pedido feito depois de o Spark ler a web ou a sua tela. Confira o endereço.</p>
+            <div class="confirm-timer" aria-hidden="true">
+              <span class="confirm-bar"><i id="confirm-bar"></i></span>
+              <span id="confirm-time"></span>
+            </div>
+            <div class="confirm-actions">
+              <button type="button" class="btn" id="confirm-no" disabled>Cancelar <kbd>Esc</kbd></button>
+              <button type="button" class="btn primary" id="confirm-ok" disabled>Confirmar</button>
             </div>
           </section>
           <p class="confirm-result" id="confirm-result" role="status" hidden></p>
         </div>
-      </section>
-
-      <div class="status kind-starting" id="status" aria-live="polite">
-        <span class="dot" aria-hidden="true"></span>
-        <span class="status-text" id="status-text">iniciando</span>
-        <span class="dots" id="dots" aria-hidden="true"><i></i><i></i><i></i></span>
-        <svg id="speaker" class="speaker" viewBox="0 0 24 24" aria-hidden="true" hidden>
-          <path
-            fill="currentColor"
-            d="M3 10v4h4l5 4V6L7 10H3Zm13.5 2a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4Z"
-          />
-        </svg>
-        <button type="button" class="stop" id="voice-stop" hidden>parar</button>
-      </div>
-
-      <div class="download" id="download" hidden>
-        <span class="download-text" id="download-text"></span>
-        <span class="download-bar" id="download-bar"><i id="download-fill"></i></span>
-      </div>
-
-      <div class="update" id="update" role="status" hidden>
-        <span class="update-text" id="update-text"></span>
-        <span class="download-bar" id="update-bar" hidden><i id="update-fill"></i></span>
-        <button type="button" class="update-btn primary" id="update-now">Atualizar agora</button>
-        <button type="button" class="update-btn" id="update-later">Depois</button>
-      </div>
-
-      <footer class="footer">
-        <span class="hints">Enter enviar · Esc fechar · Ctrl+L nova conversa · segure Ctrl+Espaço para falar</span>
-        <span class="model" id="model"></span>
-      </footer>
-    </main>
+      </main>
+    </div>
   </body>
 </html>
