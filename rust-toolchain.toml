@@ -1,0 +1,5 @@
+# Mesma versão do Rust no CI e em qualquer máquina. O Dependabot propõe as novas.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

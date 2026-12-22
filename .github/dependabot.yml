@@ -1,0 +1,37 @@
+# Um PR por mês com todas as atualizações juntas. Correções de segurança chegam em PRs separados, na hora.
+version: 2
+
+multi-ecosystem-groups:
+  dependencias:
+    schedule:
+      interval: monthly
+      timezone: America/Sao_Paulo
+
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    patterns: ["*"]
+    multi-ecosystem-group: dependencias
+    ignore:
+      # Troca de versão major muda API: fica para um PR próprio. Não afeta os avisos de segurança.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: npm
+    directory: /
+    patterns: ["*"]
+    multi-ecosystem-group: dependencias
+    ignore:
+      # Troca de versão major muda API: fica para um PR próprio. Não afeta os avisos de segurança.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    patterns: ["*"]
+    multi-ecosystem-group: dependencias
+
+  - package-ecosystem: rust-toolchain
+    directory: /
+    patterns: ["*"]
+    multi-ecosystem-group: dependencias
