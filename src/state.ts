@@ -166,3 +166,19 @@ export function initialRead(edited: boolean, saved: boolean, saving: boolean): "
   if (saved) return "ignore";
   return edited && saving ? "remember" : "apply";
 }
+
+// ---- captura de atalho (página Atalhos) ----
+
+export type HotkeyInput = Pick<KeyboardEvent, "key" | "code" | "keyCode" | "ctrlKey" | "altKey" | "shiftKey" | "metaKey">;
+
+// Combinação apertada, no formato do núcleo ("control+alt+KeyK"); null = só modificadores até agora.
+// Letras e números saem de keyCode (o código do Windows, que respeita o layout do teclado); `code` é a posição
+// física, e num teclado AZERTY trocaria A por Q. Quem decide se a combinação vale é o núcleo.
+export function hotkeyFromEvent(e: HotkeyInput): string | null {
+  if (["Control", "Alt", "AltGraph", "Shift", "Meta"].includes(e.key)) return null;
+  let key = e.code;
+  if (e.keyCode >= 65 && e.keyCode <= 90) key = `Key${String.fromCharCode(e.keyCode)}`;
+  else if (e.keyCode >= 48 && e.keyCode <= 57) key = `Digit${String.fromCharCode(e.keyCode)}`;
+  const mods = [e.ctrlKey && "control", e.altKey && "alt", e.shiftKey && "shift", e.metaKey && "super"];
+  return [...mods.filter((m) => m !== false), key].join("+");
+}

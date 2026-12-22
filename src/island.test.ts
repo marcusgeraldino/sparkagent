@@ -17,6 +17,7 @@ import {
 import {
   applyModelEvent,
   errorKey,
+  hotkeyFromEvent,
   indicator,
   indicatorReason,
   initialRead,
@@ -210,6 +211,18 @@ eq("erro de ação aparece", line.textContent, "Teste de som falhou");
 saveFinished("screen_vision", null);
 showFeedback("Lista atualizada", "ok");
 eq("sem pendência, a ação confirma", line.textContent, "Lista atualizada");
+
+// ---- captura de atalho ----
+const keyInput = (key: string, code: string, keyCode: number, mods: object = {}) => ({
+  key, code, keyCode, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, ...mods,
+});
+eq("só modificador: espera", hotkeyFromEvent(keyInput("Control", "ControlLeft", 17, { ctrlKey: true })), null);
+eq("Ctrl+Alt+K", hotkeyFromEvent(keyInput("k", "KeyK", 75, { ctrlKey: true, altKey: true })), "control+alt+KeyK");
+eq("espaço", hotkeyFromEvent(keyInput(" ", "Space", 32, { altKey: true })), "alt+Space");
+eq("F9 sozinha", hotkeyFromEvent(keyInput("F9", "F9", 120)), "F9");
+eq("número com Shift", hotkeyFromEvent(keyInput("!", "Digit1", 49, { ctrlKey: true, shiftKey: true })), "control+shift+Digit1");
+eq("AZERTY: vale a letra, não a posição", hotkeyFromEvent(keyInput("a", "KeyQ", 65, { ctrlKey: true })), "control+KeyA");
+eq("teclado numérico não vira número", hotkeyFromEvent(keyInput("1", "Numpad1", 97, { ctrlKey: true })), "control+Numpad1");
 
 if (failures > 0) {
   console.error(`${failures} falha(s)`);

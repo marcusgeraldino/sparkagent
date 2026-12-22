@@ -22,7 +22,8 @@ ilha    ◄── eventos spark://delta | spark://done | ... ◄─────�
 | Caminho | Dono | Conteúdo |
 |---|---|---|
 | `Cargo.toml` | núcleo | workspace (`src-tauri`, `crates/spark-mcp`), perfil release |
-| `src-tauri/src/lib.rs`, `main.rs` | núcleo | builder Tauri, bandeja, atalho global |
+| `src-tauri/src/lib.rs`, `main.rs` | núcleo | builder Tauri, bandeja, o que o atalho global faz (toque, segurar) |
+| `src-tauri/src/shortcut.rs` | núcleo | qual é o atalho global: validação, registro e troca |
 | `src-tauri/src/island.rs` | núcleo | janela `overlay` (a "ilha"): geometria, visibilidade, foco, aparência |
 | `src-tauri/src/engine/**` | engine | gerência do processo `claude`, parser stream-json, comandos Tauri |
 | `crates/spark-mcp/**` | módulos | servidor MCP stdio com as ferramentas do Spark |
@@ -251,7 +252,7 @@ Configurações persistentes em `%APPDATA%\com.spark.assistant\settings.json` (s
 ausente ou corrompido = padrão do Windows):
 
 ```json
-{ "output_device": null, "input_device": null, "voice": null, "wake_display": true, "screen_vision": false,
+{ "output_device": null, "input_device": null, "voice": null, "hotkey": null, "wake_display": true, "screen_vision": false,
   "auto_update_check": true, "auto_update_install": false,
   "appearance": { "rest_mode": "capsule", "mascot_opacity": 0.45, "hide_in_fullscreen": true },
   "mascot_position": null }
@@ -261,14 +262,19 @@ ausente ou corrompido = padrão do Windows):
 campos ficam com os padrões. `appearance` é a aparência da ilha (tipo em [INTERFACE.md](INTERFACE.md)) e
 `mascot_position` o centro do mascote em px físicos (`null` = topo central); um valor inválido em um deles vira o padrão
 sem descartar o resto do arquivo. `set_settings` aceita um objeto **parcial** (campo ausente fica como está; `null` em
-dispositivo = padrão do Windows) e **não muda** a voz, as opções de atualização, a aparência nem a posição, mesmo se
-vierem: elas só mudam por `set_voice`, `set_update_options`, `set_appearance` e o arrasto do mascote.
+dispositivo = padrão do Windows) e **não muda** a voz, o atalho, as opções de atualização, a aparência nem a posição, mesmo se
+vierem: elas só mudam por `set_voice`, `set_hotkey`, `set_update_options`, `set_appearance` e o arrasto do mascote.
 
 **Voz do Spark:** `voice` é o id de uma voz de `spark_models::VOICES` (`null` ou desconhecido = a padrão, `tts-pt`). Só a
 escolhida é baixada. `set_voice` baixa e carrega **antes** de gravar, então uma falha deixa a anterior valendo; a troca passa
 pela fila de síntese (`Voice::set_voice`) e as frases já enfileiradas saem na voz antiga. Uma troca por vez, e nenhuma
 enquanto a voz está em `loading`. Todas usam os mesmos dados do espeak-ng, que são globais no processo: ao incluir uma voz,
 confira que o `espeak-ng-data` do pacote é igual ao das outras. Na partida, locks de download que sobraram são apagados.
+
+**Atalho global:** `hotkey` é a combinação (`"control+alt+KeyK"`; `null` ou inválida = Ctrl+Espaço). Precisa de Ctrl ou Alt,
+exceto F1 a F24; tecla Windows, pontuação, teclado numérico e combinações essenciais (Ctrl+C, Alt+F4...) são recusadas.
+`set_hotkey` registra o novo e grava antes de soltar o antigo, então uma falha deixa o antigo valendo. Durante a captura
+(`hotkey_capture`, só com o painel aberto) o atalho atual não age: o núcleo emite `spark://hotkey-pressed`.
 
 Gravações do `settings.json` são uma por vez e fora da thread principal; as leituras nunca esperam o disco.
 
@@ -280,6 +286,9 @@ Gravações do `settings.json` são uma por vez e fora da thread principal; as l
 | `test_output` | — | fala "Teste de som do Spark." na saída atual; erro legível se a voz não carregou |
 | `voice_options` | — | `Promise<{ id, name, description, size_mb, installed, current }[]>`: vozes disponíveis |
 | `set_voice` | `id` | baixa a voz se faltar, carrega, grava e aplica na hora; só responde no fim (ver "Voz do Spark") |
+| `hotkey_status` | — | `Promise<{ label, is_default, registered }>`; `registered: false` = outro programa usa a combinação |
+| `set_hotkey` | `hotkey: string \| null` | valida, registra, grava e aplica na hora (`null` = o padrão); devolve o mesmo que `hotkey_status` |
+| `hotkey_capture` | `active: bool` | a página Atalhos começou ou parou de esperar uma combinação |
 | `audio_in_use` | — | `Promise<{ output: string, input: string }>`: rótulos em uso agora (extra; `""` = ainda não aberto) |
 
 | Evento | Payload |

@@ -465,7 +465,7 @@ fn engaged(panel_open: bool, confirm_pending: bool) -> bool {
     panel_open || confirm_pending
 }
 
-/// Toque em Ctrl+Espaço.
+/// Toque no atalho.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tap {
     CancelVoice,
@@ -1097,7 +1097,7 @@ pub fn dismiss(app: &AppHandle, notify: bool) {
     collapse(app, notify);
 }
 
-/// Toque curto em Ctrl+Espaço.
+/// Toque curto no atalho.
 pub fn tap(app: &AppHandle) {
     let open = island(app).is_some_and(|st| st.lock().panel_open);
     match tap_action(
