@@ -367,6 +367,12 @@ pub fn setup(app: &AppHandle) {
     tauri::async_runtime::spawn(async move { init(app).await });
 }
 
+/// Texto do status durante o download: soma só os modelos que faltam.
+fn download_message(missing: &[&spark_models::ModelSpec]) -> String {
+    let mb: u32 = missing.iter().map(|s| s.size_hint_mb).sum();
+    format!("Baixando modelos de voz (~{mb} MB)…")
+}
+
 async fn init(app: AppHandle) {
     let Some(h) = hub(&app) else { return };
     let models_dir = match app.path().app_data_dir() {
@@ -381,16 +387,13 @@ async fn init(app: AppHandle) {
         }
     };
 
-    let missing = MODEL_IDS
+    let missing: Vec<_> = MODEL_IDS
         .iter()
         .filter_map(|id| spark_models::spec(id))
-        .any(|s| !spark_models::is_ready(&models_dir, s));
-    if missing {
-        h.set_status(
-            &app,
-            VoiceState::Loading,
-            Some("Baixando modelos de voz (~740 MB, só na primeira vez)…".into()),
-        );
+        .filter(|s| !spark_models::is_ready(&models_dir, s))
+        .collect();
+    if !missing.is_empty() {
+        h.set_status(&app, VoiceState::Loading, Some(download_message(&missing)));
         let progress_app = app.clone();
         let res = spark_models::ensure_all(&models_dir, MODEL_IDS, move |p| {
             let _ = progress_app.emit(
@@ -1119,6 +1122,25 @@ mod tests {
         assert!(a.notice().unwrap().contains("Saída e microfone"));
         a.output_fallback = false;
         assert!(a.notice().unwrap().contains("microfone"));
+    }
+
+    #[test]
+    fn download_message_sums_only_missing_models() {
+        let kws = spark_models::spec("kws-en").unwrap();
+        assert_eq!(
+            download_message(&[kws]),
+            "Baixando modelos de voz (~31 MB)…"
+        );
+
+        let all: Vec<_> = MODEL_IDS
+            .iter()
+            .map(|id| spark_models::spec(id).unwrap())
+            .collect();
+        let total: u32 = all.iter().map(|s| s.size_hint_mb).sum();
+        assert_eq!(
+            download_message(&all),
+            format!("Baixando modelos de voz (~{total} MB)…")
+        );
     }
 
     fn started() -> (Conv, u64) {

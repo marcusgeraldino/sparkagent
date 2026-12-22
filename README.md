@@ -141,7 +141,7 @@ cargo test --workspace    # testes #[ignore] precisam de modelos de voz e do cla
 npm run build
 ```
 
-O build baixa bibliotecas estáticas pré-compiladas do sherpa-onnx (precisa de internet na primeira vez). Arquitetura:
+O build baixa bibliotecas estáticas pré-compiladas do sherpa-onnx e do piper-phonemize (precisa de internet na primeira vez). Arquitetura:
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## Code signing policy

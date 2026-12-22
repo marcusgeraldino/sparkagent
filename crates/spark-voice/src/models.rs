@@ -15,7 +15,7 @@ use sherpa_onnx::{
     VoiceActivityDetector,
 };
 
-use crate::VoiceError;
+use crate::{VoiceError, phonemize};
 
 fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
@@ -239,6 +239,8 @@ impl Transcriber {
 /// Sintetizador (Piper VITS pt-BR).
 pub struct Synthesizer {
     tts: OfflineTts,
+    /// Voz do espeak-ng que gera os fonemas (ex.: "pt-br"), lida do modelo.
+    voice: String,
 }
 
 impl Synthesizer {
@@ -247,15 +249,16 @@ impl Synthesizer {
         let mut c = OfflineTtsConfig::default();
         c.model.vits.model = Some(path_str(&find_onnx(&dir, "")?));
         c.model.vits.tokens = Some(path_str(&require_file(&dir, "tokens.txt")?));
-        let espeak = dir.join("espeak-ng-data");
-        if espeak.is_dir() {
-            c.model.vits.data_dir = Some(path_str(&espeak));
-        }
+        phonemize::init(&dir.join("espeak-ng-data"))?;
         c.model.num_threads = 2;
         c.model.provider = Some("cpu".into());
         c.max_num_sentences = 1;
         let tts = OfflineTts::create(&c).ok_or_else(|| VoiceError::ModelLoad("tts-pt".into()))?;
-        Ok(Self { tts })
+        let voice = Some(tts.lang()).filter(|v| !v.is_empty());
+        Ok(Self {
+            tts,
+            voice: voice.unwrap_or_else(|| "pt-br".into()),
+        })
     }
 
     pub fn sample_rate(&self) -> i32 {
@@ -269,16 +272,19 @@ impl Synthesizer {
         text: &str,
         keep_going: impl Fn() -> bool + 'static,
     ) -> Option<Vec<f32>> {
+        let phonemes = phonemize::phonemize(text, &self.voice);
+        if phonemes.is_empty() {
+            return None;
+        }
         let cfg = GenerationConfig {
+            phoneme_codepoints: Some(phonemes),
             speed: 1.0,
             silence_scale: 0.2,
             ..Default::default()
         };
-        let audio = self.tts.generate_with_config(
-            text,
-            &cfg,
-            Some(move |_: &[f32], _: f32| keep_going()),
-        )?;
+        let audio =
+            self.tts
+                .generate_with_config("", &cfg, Some(move |_: &[f32], _: f32| keep_going()))?;
         if !keep_going_after(&audio) {
             return None;
         }
