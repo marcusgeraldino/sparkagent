@@ -125,7 +125,8 @@ const confirmNoBtn = el<HTMLButtonElement>("confirm-no");
 const confirmOkBtn = el<HTMLButtonElement>("confirm-ok");
 const confirmBlockedEl = el<HTMLElement>("confirm-blocked");
 const confirmResultEl = el<HTMLElement>("confirm-result");
-const appearanceQuickEl = el<HTMLElement>("appearance-quick");
+const sendBtn = el<HTMLButtonElement>("send");
+const closeBtn = el<HTMLButtonElement>("panel-close");
 
 const CONFIRM_LOCK_MS = 700; // Enter e os botões só depois disso (evita confirmar digitando em outro app)
 const CONFIRM_RESULT_MS = 2000; // tempo em que a linha de resultado fica visível
@@ -360,7 +361,6 @@ function render(): void {
 
   renderConfirm();
 
-  appearanceQuickEl.classList.toggle("compact", hasTurn);
   if (session.turnActive && nearBottom) answerEl.scrollTop = answerEl.scrollHeight;
   syncIsland(i, calm, first);
 }
@@ -778,6 +778,8 @@ function bindKeys(): void {
     }
   });
 
+  sendBtn.addEventListener("click", () => void sendQuestion());
+  closeBtn.addEventListener("click", () => void hideOverlay());
   micBtn.addEventListener("click", () => void onMicClick());
   stopBtn.addEventListener("click", () => void cancelVoice());
 }

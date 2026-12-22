@@ -1,8 +1,8 @@
 # Spark — Interface "ilha" (cápsula dinâmica)
 
-Substitui o overlay central de 680x420. O Spark vive numa cápsula no topo central da tela, que cresce e encolhe conforme
-o uso. Visual: escuro próprio (não segue o tema claro/escuro do Windows), com tipografia, cantos e controles no padrão do
-Windows 11, acento azul e o mascote Nodal.
+Substitui o overlay central de 680x420. O Spark vive numa cápsula encostada no topo central da tela, que cresce e encolhe
+conforme o uso. Visual: tema claro, escuro ou o do Windows, com tipografia, cantos e controles no padrão do Windows 11,
+acento azul e o mascote Nodal.
 
 ## Formas
 
@@ -11,8 +11,8 @@ Windows 11, acento azul e o mascote Nodal.
 | `rest` | nada acontecendo | conforme `rest_mode` | nunca |
 | `active` | ouvindo, transcrevendo, pensando, ferramenta, falando, baixando voz, erro | mascote + sinal visual do estado; sem transcrição | nunca |
 | `peek` | mouse parado sobre a ilha (~250 ms) | última pergunta e resposta, botão parar | nunca |
-| `panel` | clique, toque em Ctrl+Espaço, bandeja | campo de texto, microfone, conversa, seletor rápido de aparência, configurações | sim |
-| `confirm` | `spark://confirm` | cartão de confirmação; tem prioridade sobre todas as outras | sim |
+| `panel` | clique, toque em Ctrl+Espaço, bandeja | menu lateral fixo (Conversa, Aparência, Áudio, Visão, Atualizações) e a página escolhida | sim |
+| `confirm` | `spark://confirm` | cartão de confirmação; tem prioridade sobre todas as outras. Se o painel já estava aberto, aparece dentro dele; abrir o painel depois não move o cartão | sim |
 
 - A transcrição da fala e a resposta **não** aparecem sozinhas: só em `peek` e `panel`. Exceções que sempre aparecem:
   confirmação de ação e mensagem curta de erro (uma linha em `active`, por ~6 s).
@@ -20,7 +20,9 @@ Windows 11, acento azul e o mascote Nodal.
   abre a cápsula, e só sem uso: fora da carga, sem conversa, voz ou turno em andamento, confirmação, painel aberto nem
   ação recente. Microfone (`"input"`) e erros sem origem (`null`) sempre aparecem.
 - Fim da interação por voz: volta a `rest` após ~1,5 s. `panel` aberto pelo usuário só fecha por Esc, clique fora ou atalho.
-- O painel muda de tamanho conforme a página (conversa, configurações e suas seções), sempre com animação.
+- O painel tem tamanho fixo (720 x 430): trocar de página não mexe na ilha nem chama o núcleo. O que não cabe rola dentro
+  da página. Em tela estreita o menu lateral mostra só os ícones.
+- A ilha fica encostada na borda de cima, só com os cantos de baixo redondos. No modo `mascot`, que é arrastável, ela flutua.
 
 ## Aparência em repouso (`rest_mode`)
 
@@ -37,7 +39,9 @@ Em todos os modos, chamar o Spark (voz, atalho, bandeja) mostra a ilha.
 
 ```ts
 type RestMode = "capsule" | "line" | "mascot" | "hidden";
+type Theme = "system" | "light" | "dark";
 type Appearance = {
+  theme: Theme;                   // padrão "system": segue o Windows (prefers-color-scheme no WebView2)
   rest_mode: RestMode;            // padrão "capsule"
   mascot_opacity: number;         // 0.2 a 1, padrão 0.45
   hide_in_fullscreen: boolean;    // padrão true: em repouso, some com app em tela cheia
@@ -76,13 +80,13 @@ A interface só chama `island_layout` depois de registrar os ouvintes dos evento
 Ao **crescer**, a interface chama `island_layout` com o tamanho novo, espera e só então anima. Ao **encolher**, anima e só
 então chama. Assim nada é cortado e fora da ilha os cliques passam para o app de trás.
 
-- **Tamanho máximo:** 480 x 640 px lógicos, menor se a área útil não comportar (`max_width` / `max_height` da resposta).
+- **Tamanho máximo:** 752 x 480 px lógicos, menor se a área útil não comportar (`max_width` / `max_height` da resposta).
   Um pedido maior é cortado sem erro; a interface dimensiona e rola o conteúdo dentro desse limite.
 - **Pedido do cartão:** com `shape: "confirm"`, o núcleo só aplica se `confirmId` for o do pedido pendente (sem pedido
   pendente, como na linha do resultado, `confirmId: null`). Cada pedido novo precisa do seu `island_layout`, mesmo com o
   mesmo tamanho: até ele chegar, o recorte é a janela inteira.
 - **Confirmação pendente:** só esse `confirm` muda o recorte (`rest`, `active`, `peek` e `panel` voltam com
-  `applied: false`), e o núcleo nunca recorta menos que 472 x 234 (o menor cartão).
+  `applied: false`), e o núcleo nunca recorta menos que 472 x 226 (o menor cartão).
 - **Fim da confirmação:** se a ilha não está em primeiro plano, o painel que estava aberto não volta: o núcleo emite
   `spark://island-rest` (depois do `spark://confirm-end`).
 - **Pedido perdido:** o núcleo reenvia o `spark://confirm` pendente (mesmo `id`, `expira_ms` = prazo restante) quando a
@@ -113,7 +117,9 @@ então chama. Assim nada é cortado e fora da ilha os cliques passam para o app 
 
 ## Tema
 
-Fundo quase preto, borda branca a ~8 %, sombra curta. Acento `#269fff`/`#76deff`; âmbar para confirmação; vermelho para erro.
+Dois conjuntos de cores em `styles.css`, trocados por `data-theme`. Escuro: fundo quase preto, borda branca a ~8 %, acento
+`#269fff`/`#76deff`. Claro: fundo quase branco, borda escura a ~11 %, acento `#0067c0`. Nos dois, sombra curta, âmbar para
+confirmação e vermelho para erro.
 Segoe UI Variable. Cantos: cápsula totalmente redonda, painel 20 px, cartões 8 px, controles 4 px. Contraste mínimo AA.
 Movimento de 180 a 320 ms com leve desaceleração; `prefers-reduced-motion` troca por esmaecimento. Em `rest` nada anima
 continuamente (CPU perto de zero).

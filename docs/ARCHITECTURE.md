@@ -33,7 +33,7 @@ ilha    ◄── eventos spark://delta | spark://done | ... ◄─────�
 As formas, a aparência em repouso e os comandos e eventos da ilha são o contrato de [INTERFACE.md](INTERFACE.md). Aqui
 fica só como o núcleo (`src-tauri/src/island.rs`) cumpre.
 
-- **Sem tremor:** a janela `overlay` é transparente, de tamanho fixo (480 x 640 lógicos), e `SetWindowRgn` recorta a área
+- **Sem tremor:** a janela `overlay` é transparente, de tamanho fixo (752 x 480 lógicos), e `SetWindowRgn` recorta a área
   visível e clicável, filhos do WebView2 inclusive. Redimensionar a janela desloca o conteúdo por alguns quadros; trocar
   só o recorte, não.
 - **Sem roubar foco:** mostrar e esconder é Win32 direto (`SW_SHOWNOACTIVATE`), nunca `show()`/`hide()` do Tauri. Só o

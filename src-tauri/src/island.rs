@@ -20,10 +20,10 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Tamanho máximo da janela, em px lógicos (menor se a área útil do monitor não comportar). A interface
-/// não consegue uma área maior que esta. Justo ao maior pedido da interface (472 x 632, em `src/island.ts`):
+/// não consegue uma área maior que esta. Justo ao maior pedido da interface (o painel, 752 de largura, em `src/island.ts`):
 /// superfície transparente maior só gasta memória de vídeo.
-pub const WINDOW_W: f64 = 480.0;
-pub const WINDOW_H: f64 = 640.0;
+pub const WINDOW_W: f64 = 752.0;
+pub const WINDOW_H: f64 = 480.0;
 /// Caixa do repouso enquanto a interface ainda não informou a dela (px lógicos).
 const DEFAULT_REST_BOX: (f64, f64) = (60.0, 60.0);
 /// Um clique na bandeja logo depois de a perda de foco fechar o painel significa "fechar".
@@ -32,13 +32,23 @@ const TRAY_AFTER_BLUR: Duration = Duration::from_millis(500);
 const DRAG_LIMIT: Duration = Duration::from_secs(60);
 /// Menor recorte com confirmação pendente (px lógicos): o menor cartão da interface (título e detalhe de
 /// uma linha, sem aviso), com as margens. Quem mede o cartão de verdade é a interface.
-const CONFIRM_MIN: (f64, f64) = (472.0, 234.0);
+const CONFIRM_MIN: (f64, f64) = (472.0, 226.0);
 /// Segunda tentativa de foco (o Windows o recusa enquanto um menu está aberto).
 const FOCUS_RETRY: Duration = Duration::from_millis(150);
 /// Grava e aplica a aparência na mesma ordem (fila justa: quem chegou primeiro).
 static APPEARANCE_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // ───────────────────────── tipos do contrato ─────────────────────────
+
+/// Tema da interface. `System` segue o do Windows (quem resolve é o WebView2, por `prefers-color-scheme`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -56,6 +66,8 @@ pub const OPACITY_DEFAULT: f64 = 0.45;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Appearance {
+    #[serde(default)]
+    pub theme: Theme,
     pub rest_mode: RestMode,
     pub mascot_opacity: f64,
     pub hide_in_fullscreen: bool,
@@ -64,6 +76,7 @@ pub struct Appearance {
 impl Default for Appearance {
     fn default() -> Self {
         Self {
+            theme: Theme::default(),
             rest_mode: RestMode::default(),
             mascot_opacity: OPACITY_DEFAULT,
             hide_in_fullscreen: true,
@@ -88,6 +101,10 @@ impl Appearance {
         let v = serde_json::Value::deserialize(d)?;
         let def = Self::default();
         Ok(Self {
+            theme: v
+                .get("theme")
+                .and_then(|t| Theme::deserialize(t).ok())
+                .unwrap_or(def.theme),
             rest_mode: v
                 .get("rest_mode")
                 .and_then(|m| RestMode::deserialize(m).ok())
@@ -2226,6 +2243,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Appearance::default()).unwrap(),
             serde_json::json!({
+                "theme": "system",
                 "rest_mode": "capsule",
                 "mascot_opacity": 0.45,
                 "hide_in_fullscreen": true
@@ -2317,7 +2335,7 @@ mod tests {
         let small = monitor(0, 0, 1366, 768, 1.5, true);
         assert_eq!(max_area(&small), (WINDOW_W, 464.0));
         let narrow = monitor(0, 0, 700, 1000, 1.75, true);
-        assert_eq!(max_area(&narrow), (400.0, 523.0));
+        assert_eq!(max_area(&narrow), (400.0, WINDOW_H));
 
         let mut s = state(RestMode::Capsule, None);
         s.monitors = vec![small];

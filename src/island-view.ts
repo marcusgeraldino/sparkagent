@@ -83,6 +83,9 @@ let restMode: RestMode = DEFAULT_APPEARANCE.rest_mode;
 let panelOpen = false;
 let confirmOn = false;
 let confirmId: number | null = null; // pedido pendente no cartão (null na linha de resultado)
+// Decidido quando o cartão surge e mantido até o fim: abrir o painel no meio não pode mover os botões de
+// um cartão que a pessoa já está lendo.
+let confirmInPanel = false;
 let requestNo = 0; // número do último island_layout pedido
 let savedFocus: HTMLElement | null = null; // foco do painel antes do cartão
 let restoreFocus = false;
@@ -108,6 +111,7 @@ let seq = 0;
 type Cut = Size & { id: number | null };
 let lastWindow: Size | null = null; // último tamanho pedido
 let clipped: Cut | null = null; // o que está recortado: o último recorte que o núcleo aplicou
+let docked = false; // o cartão está dentro do painel aberto, que continua visível atrás
 let drawn: Cut | null = null; // o cartão pendente que applyVisual pôs na tela (null fora dele)
 let layoutChain: Promise<unknown> = Promise.resolve();
 
@@ -166,6 +170,7 @@ export function setConfirm(on: boolean, id: number | null = null): void {
     const active = document.activeElement;
     savedFocus = active instanceof HTMLElement && layers.panel.contains(active) ? active : null;
     hoverOn = false;
+    confirmInPanel = panelOpen;
   }
   if (id !== confirmId) {
     resetCardTries();
@@ -238,7 +243,7 @@ export function setHover(on: boolean): void {
   recompute();
 }
 
-// O conteúdo mudou de altura (conversa crescendo, página nova): refaz a medida.
+// O conteúdo mudou de altura (resposta crescendo no peek, cartão): refaz a medida.
 export function refreshSize(): void {
   if (refreshTimer !== undefined) return; // no máximo uma vez a cada 40 ms, mesmo com texto chegando sem pausa
   refreshTimer = window.setTimeout(() => {
@@ -353,7 +358,7 @@ function showLayer(s: Shape, g: Geometry, maxH: number): void {
   hideTimers.delete(s);
   layer.hidden = false;
   layer.style.width = `${g.w}px`;
-  if (s === "rest" || s === "active") layer.style.height = `${g.h}px`;
+  if (s === "rest" || s === "active" || s === "panel") layer.style.height = `${g.h}px`;
   else layer.style.maxHeight = `${maxH}px`; // o excesso rola por dentro (ver styles.css)
 }
 
@@ -512,6 +517,10 @@ function callLayout(s: Shape, size: Size): Promise<unknown> {
   return layoutChain;
 }
 
+function corners(g: Geometry): string {
+  return g.attached ? `0 0 ${g.radius}px ${g.radius}px` : `${g.radius}px`;
+}
+
 function applyVisual(s: Shape, g: Geometry, signal: Signal | null): void {
   const prev = shape;
   shape = s;
@@ -522,20 +531,33 @@ function applyVisual(s: Shape, g: Geometry, signal: Signal | null): void {
   signalEl.dataset.signal = signal ?? "";
   islandEl.style.width = `${g.w}px`;
   islandEl.style.height = `${g.h}px`;
-  islandEl.style.borderRadius = `${g.radius}px`;
+  islandEl.style.borderRadius = corners(g);
+  islandEl.classList.toggle("docked", docked);
   drawn = s === "confirm" && confirmId !== null ? { id: confirmId, ...windowSize(g, s, restMode) } : null;
   if (s === "confirm") {
     layers.confirm.style.width = `${g.w}px`; // contido no recorte, o conteúdo encolhe junto
     layers.confirm.style.maxHeight = `${g.h}px`;
+    layers.confirm.style.height = docked ? `${g.h}px` : "";
+    // O painel atrás do cartão fica do tamanho da ilha, mesmo contida num recorte menor.
+    if (docked) {
+      layers.panel.style.width = `${g.w}px`;
+      layers.panel.style.height = `${g.h}px`;
+    }
   }
   zoneEl.style.setProperty("--padx", `${g.padX}px`);
   zoneEl.style.setProperty("--near", `${g.near}px`);
   zoneEl.style.setProperty("--far", `${g.far}px`);
   for (const k of SHAPES) {
     const on = k === s;
+    const behind = docked && k === "panel"; // visível, mas sem foco nem cliques
     layers[k].inert = !on;
-    layers[k].classList.toggle("on", on);
-    if (on) continue;
+    layers[k].classList.toggle("on", on || behind);
+    if (behind) {
+      clearTimeout(hideTimers.get(k));
+      hideTimers.delete(k);
+      layers[k].hidden = false;
+    }
+    if (on || behind) continue;
     if (k === prev && !layers[k].hidden) {
       clearTimeout(hideTimers.get(k));
       hideTimers.set(
@@ -553,12 +575,19 @@ function applyVisual(s: Shape, g: Geometry, signal: Signal | null): void {
   if (s === "confirm") void presentCard();
 }
 
+// O campo de pergunta só existe na página Conversa; nas outras o foco vai para o item do menu.
+function panelFocusTarget(): HTMLElement {
+  if (promptEl.closest("[hidden]") === null) return promptEl;
+  return layers.panel.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') ?? promptEl;
+}
+
 function focusPanel(): void {
   if (focusPending) {
     focusPending = false;
     restoreFocus = false;
-    promptEl.focus({ preventScroll: true });
-    if (focusSelect) promptEl.select();
+    const target = panelFocusTarget();
+    target.focus({ preventScroll: true });
+    if (focusSelect && target === promptEl) promptEl.select();
     focusSelect = false;
     return;
   }
@@ -566,7 +595,7 @@ function focusPanel(): void {
   restoreFocus = false;
   const usable =
     savedFocus !== null && savedFocus.isConnected && savedFocus.closest("[hidden]") === null && !savedFocus.matches(":disabled");
-  (usable ? (savedFocus as HTMLElement) : promptEl).focus({ preventScroll: true });
+  (usable ? (savedFocus as HTMLElement) : panelFocusTarget()).focus({ preventScroll: true });
 }
 
 function recompute(): void {
@@ -601,17 +630,19 @@ async function transition(): Promise<void> {
   // Mede o conteúdo natural (precisa da camada visível, com a largura e o teto da forma).
   const textW = errorTextWidth(signal);
   const space = area();
-  const wide = fitArea(geometry(s, restMode, signal, 0, undefined, textW), space);
+  const dock = s === "confirm" && confirmInPanel;
+  const wide = fitArea(geometry(s, restMode, signal, 0, undefined, textW, dock), space);
   const maxH = Math.max(0, Math.min(MAX_H, Math.floor(space.h - wide.near - wide.far)));
   // O cartão à vista só muda de medida quando o recorte novo for respondido: medir não pode mexer nele.
   const card = layers.confirm.style;
-  const held = s === "confirm" && drawn !== null && drawn.id === confirmId ? [card.width, card.maxHeight] : null;
+  const held = s === "confirm" && drawn !== null && drawn.id === confirmId ? [card.width, card.maxHeight, card.height] : null;
+  if (s === "confirm") card.height = ""; // mede a altura natural
   showLayer(s, wide, maxH);
-  const contentH = s === "peek" || s === "panel" || s === "confirm" ? layers[s].offsetHeight : 0;
-  if (held !== null) [card.width, card.maxHeight] = held;
-  const g = fitArea(geometry(s, restMode, signal, contentH, maxH, textW), space);
+  const contentH = s === "peek" || (s === "confirm" && !dock) ? layers[s].getBoundingClientRect().height : 0; // com fração: arredondar para baixo criaria rolagem
+  if (held !== null) [card.width, card.maxHeight, card.height] = held;
+  const g = fitArea(geometry(s, restMode, signal, contentH, maxH, textW, dock), space);
   const win = windowSize(g, s, restMode);
-  const key = `${s}|${restMode}|${signal}|${confirmId}|${g.w}x${g.h}|${win.w}x${win.h}`;
+  const key = `${s}|${dock}|${restMode}|${signal}|${confirmId}|${g.w}x${g.h}|${win.w}x${win.h}`;
   if (key === targetKey) {
     if (s === "panel" && shape === "panel") focusPanel();
     return;
@@ -629,6 +660,7 @@ async function transition(): Promise<void> {
   if (mine !== seq) return;
   // Cartão que já tinha recorte e teve o maior recusado: fica na medida recortada.
   const shown = s === "confirm" && confirmId !== null && clipped?.id === confirmId ? fitArea(g, clipped) : g;
+  docked = dock;
   applyVisual(s, shown, signal);
   if (s === "panel") focusPanel();
   await settled(islandEl, SIZE_PROPS, SIZE_MS + 80);
@@ -756,8 +788,8 @@ export function initIsland(h: IslandHooks): void {
   const g = geometry("rest", restMode, null, 0);
   islandEl.style.width = `${g.w}px`;
   islandEl.style.height = `${g.h}px`;
-  islandEl.style.borderRadius = `${g.radius}px`;
+  islandEl.style.borderRadius = corners(g);
   const ro = new ResizeObserver(() => refreshSize());
-  for (const s of ["peek", "panel", "confirm"] as const) ro.observe(layers[s]);
+  for (const s of ["peek", "confirm"] as const) ro.observe(layers[s]);
   bindPointer();
 }

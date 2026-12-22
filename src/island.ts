@@ -2,8 +2,10 @@
 // O contrato com o núcleo está em docs/INTERFACE.md.
 
 export type RestMode = "capsule" | "line" | "mascot" | "hidden";
+export type Theme = "system" | "light" | "dark";
 export type Shape = "rest" | "active" | "peek" | "panel" | "confirm";
 export type Appearance = {
+  theme: Theme;
   rest_mode: RestMode;
   mascot_opacity: number; // 0,2 a 1
   hide_in_fullscreen: boolean;
@@ -22,7 +24,7 @@ export type Size = { w: number; h: number };
 // Sinal do estado mostrado na forma `active` (sem transcrição).
 export type Signal = "listening" | "transcribing" | "thinking" | "tool" | "speaking" | "downloading" | "error";
 
-export const DEFAULT_APPEARANCE: Appearance = { rest_mode: "capsule", mascot_opacity: 0.45, hide_in_fullscreen: true };
+export const DEFAULT_APPEARANCE: Appearance = { theme: "system", rest_mode: "capsule", mascot_opacity: 0.45, hide_in_fullscreen: true };
 
 // Tempos (ms).
 export const PEEK_DELAY_MS = 250; // mouse parado antes de abrir o peek
@@ -33,10 +35,12 @@ export const DRAG_PX = 4; // movimento mínimo para virar arrasto no mascote
 export const MIN_OPACITY = 0.2;
 
 // Medidas (px lógicos).
-export const PANEL_W = 440;
+// O painel tem tamanho fixo: trocar de página não mexe na ilha.
+export const PANEL_W = 720;
+export const PANEL_H = 430;
 export const PEEK_W = 372;
 export const CONFIRM_W = 440;
-export const MAX_H = 600;
+export const MAX_H = 448; // janela (480) menos as folgas
 
 export interface Geometry {
   w: number; // largura visível
@@ -45,6 +49,7 @@ export interface Geometry {
   padX: number; // folga lateral (sombra / área de mouse)
   near: number; // folga do lado da borda de origem (cima ou baixo)
   far: number; // folga do lado oposto
+  attached: boolean; // encostada na borda de cima: só os cantos de baixo são redondos
 }
 
 export interface ShapeInputs {
@@ -80,7 +85,8 @@ export function activeWidth(signal: Signal | null, textW = 0): number {
   return Math.min(448, Math.max(240, Math.ceil(textW) + 104));
 }
 
-// `contentH` só conta para peek, panel e confirm (altura natural do conteúdo); `textW`, para o erro.
+// `contentH` só conta para peek e confirm (altura natural do conteúdo); `textW`, para o erro;
+// `docked`, para o cartão de confirmação com o painel aberto.
 export function geometry(
   shape: Shape,
   mode: RestMode,
@@ -88,27 +94,33 @@ export function geometry(
   contentH: number,
   maxH = MAX_H,
   textW = 0,
+  docked = false,
 ): Geometry {
+  // O mascote é arrastável, então a ilha dele flutua; nos outros modos ela desce da borda da tela.
+  const attached = mode !== "mascot";
+  const near = attached ? 0 : 8;
   switch (shape) {
     case "rest":
       switch (mode) {
         case "line":
-          return { w: 120, h: 3, radius: 2, padX: 10, near: 0, far: 9 };
+          return { w: 120, h: 3, radius: 2, padX: 10, near: 0, far: 9, attached: false };
         case "mascot":
-          return { w: 52, h: 52, radius: 26, padX: 4, near: 4, far: 4 };
+          return { w: 52, h: 52, radius: 26, padX: 4, near: 4, far: 4, attached };
         case "hidden":
-          return { w: 84, h: 22, radius: 11, padX: 0, near: 0, far: 0 };
+          return { w: 84, h: 22, radius: 11, padX: 0, near: 0, far: 0, attached };
         default:
-          return { w: 84, h: 22, radius: 11, padX: 4, near: 6, far: 4 };
+          return { w: 84, h: 22, radius: 11, padX: 4, near: 0, far: 6, attached };
       }
     case "active":
-      return { w: activeWidth(signal, textW), h: 44, radius: 22, padX: 14, near: 8, far: 18 };
+      return { w: activeWidth(signal, textW), h: 44, radius: 22, padX: 14, near, far: 18, attached };
     case "peek":
-      return { w: PEEK_W, h: Math.max(64, clampHeight(contentH, maxH)), radius: 22, padX: 14, near: 8, far: 20 };
+      return { w: PEEK_W, h: Math.max(64, clampHeight(contentH, maxH)), radius: 22, padX: 14, near, far: 20, attached };
     case "panel":
-      return { w: PANEL_W, h: Math.max(96, clampHeight(contentH, maxH)), radius: 20, padX: 16, near: 8, far: 24 };
+      return { w: PANEL_W, h: clampHeight(PANEL_H, maxH), radius: 20, padX: 16, near, far: 24, attached };
     case "confirm":
-      return { w: CONFIRM_W, h: Math.max(96, clampHeight(contentH, maxH)), radius: 20, padX: 16, near: 8, far: 24 };
+      // Com o painel aberto, o cartão aparece dentro dele, sem a ilha mudar de tamanho.
+      if (docked) return geometry("panel", mode, signal, contentH, maxH);
+      return { w: CONFIRM_W, h: Math.max(96, clampHeight(contentH, maxH)), radius: 20, padX: 16, near, far: 24, attached };
   }
 }
 
@@ -154,8 +166,11 @@ export function clampOpacity(v: number): number {
 
 export function normalizeAppearance(a: Partial<Appearance> | null | undefined): Appearance {
   const modes: RestMode[] = ["capsule", "line", "mascot", "hidden"];
+  const themes: Theme[] = ["system", "light", "dark"];
+  const theme = a?.theme !== undefined && themes.includes(a.theme) ? a.theme : DEFAULT_APPEARANCE.theme;
   const mode = a?.rest_mode !== undefined && modes.includes(a.rest_mode) ? a.rest_mode : DEFAULT_APPEARANCE.rest_mode;
   return {
+    theme,
     rest_mode: mode,
     mascot_opacity: clampOpacity(a?.mascot_opacity ?? DEFAULT_APPEARANCE.mascot_opacity),
     hide_in_fullscreen: a?.hide_in_fullscreen ?? DEFAULT_APPEARANCE.hide_in_fullscreen,

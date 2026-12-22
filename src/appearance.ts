@@ -1,22 +1,22 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { type Appearance, DEFAULT_APPEARANCE, type RestMode, clampOpacity, normalizeAppearance } from "./island.js";
+import { type Appearance, DEFAULT_APPEARANCE, type RestMode, type Theme, clampOpacity, normalizeAppearance } from "./island.js";
 import { saveFinished, saveStarted } from "./feedback.js";
 import { initialRead } from "./state.js";
 
-// Aparência em repouso: seletor rápido do painel, página Aparência das configurações e sincronia com o núcleo
+// Aparência: tema, forma em repouso (página Aparência das configurações) e sincronia com o núcleo
 // (get_appearance, set_appearance, evento spark://appearance).
 
 const OPTIONS: { value: RestMode; label: string; thumb: string }[] = [
   {
     value: "capsule",
     label: "Cápsula",
-    thumb: `<rect x="31" y="7" width="34" height="9" rx="4.5" fill="#05060a" stroke="#ffffff" stroke-opacity=".22"/><circle cx="37.5" cy="11.5" r="1.9" fill="#269fff"/>`,
+    thumb: `<rect x="31" y="7" width="34" height="9" rx="4.5" fill="var(--bg)" stroke="var(--stroke-3)"/><circle cx="37.5" cy="11.5" r="1.9" fill="var(--accent)"/>`,
   },
   {
     value: "line",
     label: "Linha",
-    thumb: `<rect x="28" y="6.5" width="40" height="2.4" rx="1.2" fill="#76deff"/>`,
+    thumb: `<rect x="28" y="6.5" width="40" height="2.4" rx="1.2" fill="var(--accent)"/>`,
   },
   {
     value: "mascot",
@@ -26,7 +26,7 @@ const OPTIONS: { value: RestMode; label: string; thumb: string }[] = [
   {
     value: "hidden",
     label: "Oculto",
-    thumb: `<rect x="31" y="7" width="34" height="9" rx="4.5" fill="none" stroke="#9aa3b2" stroke-width="1.2" stroke-dasharray="3 3"/>`,
+    thumb: `<rect x="31" y="7" width="34" height="9" rx="4.5" fill="none" stroke="var(--off)" stroke-width="1.2" stroke-dasharray="3 3"/>`,
   },
 ];
 
@@ -39,6 +39,13 @@ let edited = false; // já houve um ajuste nesta execução
 let saved = false; // o núcleo já aceitou um ajuste
 
 const rootEl = document.documentElement;
+// Só avisa quando o Windows troca de tema: nada fica rodando em repouso.
+const systemLight = window.matchMedia("(prefers-color-scheme: light)");
+
+function paintTheme(): void {
+  const { theme } = appearance;
+  rootEl.dataset.theme = theme === "system" ? (systemLight.matches ? "light" : "dark") : theme;
+}
 
 function byId<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -62,7 +69,7 @@ function buildOptions(host: HTMLElement): void {
     label.innerHTML =
       `<input type="radio" name="rest-${group}" value="${o.value}" />` +
       `<span class="thumb"><svg viewBox="0 0 96 60" aria-hidden="true" focusable="false">` +
-      `<rect width="96" height="60" rx="7" fill="#262a33"/><rect x="0" y="0" width="96" height="60" rx="7" fill="none" stroke="#ffffff" stroke-opacity=".08"/>` +
+      `<rect width="96" height="60" rx="7" fill="var(--thumb)"/>` +
       `${o.thumb}</svg></span><span class="rest-name">${o.label}</span>`;
     host.append(label);
   }
@@ -72,11 +79,16 @@ function radios(): HTMLInputElement[] {
   return Array.from(document.querySelectorAll<HTMLInputElement>('.rest-options input[type="radio"]'));
 }
 
+function themeRadios(): HTMLInputElement[] {
+  return Array.from(document.querySelectorAll<HTMLInputElement>('input[name="theme"]'));
+}
+
 function percent(v: number): number {
   return Math.round(v * 100);
 }
 
 function syncControls(): void {
+  for (const r of themeRadios()) r.checked = r.value === appearance.theme;
   for (const r of radios()) r.checked = r.value === appearance.rest_mode;
   const slider = byId<HTMLInputElement>("mascot-opacity");
   slider.value = String(percent(appearance.mascot_opacity));
@@ -89,6 +101,7 @@ function syncControls(): void {
 
 function apply(next: Appearance): void {
   appearance = normalizeAppearance(next);
+  paintTheme();
   syncControls();
   onChange(appearance);
 }
@@ -97,18 +110,10 @@ export function getAppearance(): Appearance {
   return appearance;
 }
 
-// Erro aparece onde o usuário está: no seletor rápido (e no cabeçalho das configurações, por feedback.ts).
-function showQuickError(text: string): void {
-  const quick = byId<HTMLElement>("aq-error");
-  quick.textContent = text;
-  quick.hidden = text === "";
-}
-
 // Aplica na hora e grava em seguida; ajustes feitos durante a gravação são agrupados e o último sempre vai.
 function change(next: Appearance): void {
   edited = true;
   apply(next);
-  showQuickError("");
   saveStarted("appearance");
   queued = appearance;
   void flush();
@@ -134,7 +139,6 @@ async function flush(): Promise<void> {
     }
   }
   saving = false;
-  showQuickError(failure ?? "");
   saveFinished("appearance", failure);
 }
 
@@ -147,6 +151,12 @@ export async function initAppearance(cb: (a: Appearance) => void): Promise<void>
       if (r.checked) change({ ...appearance, rest_mode: r.value as RestMode });
     });
   }
+  for (const r of themeRadios()) {
+    r.addEventListener("change", () => {
+      if (r.checked) change({ ...appearance, theme: r.value as Theme });
+    });
+  }
+  systemLight.addEventListener("change", paintTheme);
   const slider = byId<HTMLInputElement>("mascot-opacity");
   slider.addEventListener("input", () => {
     const v = clampOpacity(Number(slider.value) / 100);

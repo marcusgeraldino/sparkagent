@@ -249,12 +249,13 @@ mod tests {
         std::fs::write(
             &p,
             r#"{"output_device":"o","mascot_position":{"x":"a"},
-                "appearance":{"rest_mode":"balão","mascot_opacity":9,"hide_in_fullscreen":false}}"#,
+                "appearance":{"theme":"roxo","rest_mode":"balão","mascot_opacity":9,"hide_in_fullscreen":false}}"#,
         )
         .unwrap();
         let s = load(&p);
         assert_eq!(s.output_device.as_deref(), Some("o"));
         assert_eq!(s.mascot_position, None);
+        assert_eq!(s.appearance.theme, crate::island::Theme::System);
         assert_eq!(s.appearance.rest_mode, RestMode::Capsule);
         assert_eq!(s.appearance.mascot_opacity, 1.0);
         assert!(!s.appearance.hide_in_fullscreen, "o campo bom vale");
@@ -269,6 +270,7 @@ mod tests {
         let p = tmp("look");
         let a = Settings {
             appearance: Appearance {
+                theme: crate::island::Theme::Light,
                 rest_mode: RestMode::Mascot,
                 mascot_opacity: 0.8,
                 hide_in_fullscreen: false,

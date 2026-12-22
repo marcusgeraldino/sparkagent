@@ -2,7 +2,7 @@
 // Exemplos: /?demo=listening   /?demo=panel&bg=light   /?demo=settings-audio   /?demo=rest&rest=line
 // Sequências com verificação (resultado em window.__seq): /?demo=seq-download, seq-settings, seq-confirm,
 // seq-transition, seq-error, seq-duplicates, seq-idle-error, seq-privacy, seq-persistent, seq-appearance,
-// seq-clip, seq-card, seq-source. `maxh=400` simula uma área útil baixa.
+// seq-clip, seq-card, seq-source, seq-side. `maxh=400` simula uma área útil baixa.
 // Este módulo só é importado dentro de `if (import.meta.env.DEV)` em main.ts e não entra no build.
 import type { Appearance, RestMode } from "./island.js";
 import * as island from "./island-view.js";
@@ -34,6 +34,7 @@ const listeners = new Map<string, number[]>();
 let counter = 0;
 
 let appearance: Appearance = {
+  theme: (params.get("theme") as Appearance["theme"] | null) ?? "dark",
   rest_mode: (params.get("rest") as RestMode | null) ?? "capsule",
   mascot_opacity: Number(params.get("opacity") ?? "0.45"),
   hide_in_fullscreen: true,
@@ -121,8 +122,8 @@ const commands: Record<string, Handler> = {
       origin_x: params.get("ox") ?? "center",
       origin_y: originY ?? params.get("oy") ?? "top",
       applied,
-      max_width: areaW ?? Number(params.get("maxw") ?? "480"),
-      max_height: areaH ?? Number(params.get("maxh") ?? "640"),
+      max_width: areaW ?? Number(params.get("maxw") ?? "752"),
+      max_height: areaH ?? Number(params.get("maxh") ?? "480"),
     };
   },
   island_open: () => null,
@@ -345,7 +346,7 @@ async function seqConfirm(): Promise<void> {
     await sleep(600);
     const sent = last(w.__layoutLog);
     const h = Math.round($("island").getBoundingClientRect().height);
-    check(`A → resultado → B (${label}): B pede a própria medida`, sent?.confirmId === a + 1 && sent.applied && sent.height === h + 32, { sent, h });
+    check(`A → resultado → B (${label}): B pede a própria medida`, sent?.confirmId === a + 1 && sent.applied && sent.height === h + 24, { sent, h });
     await sleep(600);
     check(`A → resultado → B (${label}): B destrava`, !$<HTMLButtonElement>("confirm-no").disabled);
     emit("spark://confirm-end", { id: a + 1, aprovado: false, motivo: "cancelado" });
@@ -383,7 +384,7 @@ async function seqTransition(): Promise<void> {
   const h = $("island").getBoundingClientRect().height;
   check("redução em curso: recorte ainda não encolheu", (w.__layoutLog?.length ?? 0) === 0 || h < 46, { h, log: w.__layoutLog });
   await sleep(700);
-  check("redução em curso: encolhe no fim", last(w.__layoutLog)?.shape === "active" && last(w.__layoutLog)?.height === 70, last(w.__layoutLog));
+  check("redução em curso: encolhe no fim", last(w.__layoutLog)?.shape === "active" && last(w.__layoutLog)?.height === 62, last(w.__layoutLog));
 
   // Falha do IPC não fica registrada como enviada.
   voice("idle");
@@ -652,12 +653,12 @@ async function seqAppearance(): Promise<void> {
   emit("spark://overlay-shown", { reason: "text" });
   await sleep(400);
   delays.set("set_appearance", 900);
-  document.querySelector<HTMLInputElement>('input[name="rest-quick"][value="mascot"]')?.click();
+  document.querySelector<HTMLInputElement>('input[name="rest-page"][value="mascot"]')?.click();
   await sleep(100);
   release("get_appearance"); // a leitura antiga (Cápsula) chega durante a gravação
   await sleep(1400);
   delays.delete("set_appearance");
-  const checked = document.querySelector<HTMLInputElement>('input[name="rest-quick"]:checked')?.value;
+  const checked = document.querySelector<HTMLInputElement>('input[name="rest-page"]:checked')?.value;
   check("leitura inicial atrasada não vence a edição", checked === "mascot" && $("island").dataset.rest === "mascot", `${checked} ${$("island").dataset.rest}`);
 }
 
@@ -860,14 +861,14 @@ async function seqCard(): Promise<void> {
     w.__layoutLog = w.__layoutLog?.slice(-1);
     clipLimit = { w: Infinity, h: clip };
     limitRefusals = times;
-    areaH = 640;
+    areaH = 480;
     let overflow = 0; // quanto a ilha passou do recorte aplicado
     let hidden = 0; // amostras com botão fora da ilha enquanto o recorte maior não foi aceito
     let relocked = 0;
     emit("spark://appearance", appearance);
     for (let k = 0; k < 150; k++) {
       await sleep(20);
-      overflow = Math.max(overflow, islandH() + 32 - Math.max(clip, applied()));
+      overflow = Math.max(overflow, islandH() + 24 - Math.max(clip, applied()));
       if (applied() <= clip && !inside()) hidden++; // depois de aceito, a ilha cresce animando
       if (no.disabled) relocked++;
     }
@@ -898,7 +899,7 @@ async function seqCard(): Promise<void> {
     check("largura: antes, cartão destravado na área estreita", !no.disabled && clip <= 360, `recorte ${clip}`);
     clipLimit = { w: clip, h: Infinity };
     limitRefusals = Infinity;
-    areaW = 480;
+    areaW = 752;
     let excess = 0;
     emit("spark://appearance", appearance);
     for (let k = 0; k < 150; k++) {
@@ -1007,6 +1008,58 @@ async function seqSource(): Promise<void> {
   check("microfone depois da saída avisa", shapeNow() === "active" && $("sig-error").textContent === mic, $("sig-error").textContent);
 }
 
+// Menu lateral: tamanho fixo entre as páginas, teclado, tema e o cartão dentro do painel.
+async function seqSide(): Promise<void> {
+  const box = (): string => {
+    const r = $("island").getBoundingClientRect();
+    return `${Math.round(r.width)}x${Math.round(r.height)}`;
+  };
+  const key = (k: string): boolean => (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true }));
+  await conversation();
+  emit("spark://overlay-shown", { reason: "text" });
+  await sleep(900);
+  const size = box();
+  check("painel: tamanho fixo e foco no campo", size === "720x430" && document.activeElement === $("prompt"), size);
+  w.__layoutLog = [];
+  for (const [id, title] of [["appearance", "Aparência"], ["audio", "Áudio"], ["vision", "Visão"], ["updates", "Atualizações"]]) {
+    $(`tab-${id}`).click();
+    await sleep(80);
+    check(`menu: ${title}`, $("page-title").textContent === title && !$(`page-${id}`).hidden && Boolean($("chat-view").hidden) && box() === size, box());
+  }
+  check("trocar de página não pede recorte ao núcleo", w.__layoutLog.length === 0, w.__layoutLog);
+  key("ArrowDown"); // da última volta à Conversa
+  check("seta: dá a volta até a Conversa e fica no menu", !$("chat-view").hidden && document.activeElement === $("tab-chat"), document.activeElement?.id);
+  key("ArrowDown");
+  check("seta: segue para Aparência", !$("page-appearance").hidden && document.activeElement === $("tab-appearance"), document.activeElement?.id);
+  for (const theme of ["light", "dark"] as const) {
+    document.querySelector<HTMLInputElement>(`input[name="theme"][value="${theme}"]`)?.click();
+    await sleep(60);
+    check(`tema ${theme}: aplica e grava`, document.documentElement.dataset.theme === theme && (last(calls("set_appearance"))?.appearance as Appearance).theme === theme);
+  }
+  emit("spark://confirm", confirmRequest(61));
+  await sleep(500);
+  check("cartão no painel: travado no começo", $<HTMLButtonElement>("confirm-ok").disabled);
+  await sleep(1200);
+  const panel = document.querySelector('[data-layer="panel"]') as HTMLElement;
+  const card = $("confirm-card").getBoundingClientRect();
+  check("cartão no painel: a ilha não muda de tamanho", box() === size && card.width <= 408 && card.height < 430, `${box()} ${card.width}x${card.height}`);
+  check("cartão no painel: o painel fica visível e inerte atrás", !panel.hidden && panel.inert && panel.classList.contains("on"));
+  check("cartão no painel: destrava com foco em Cancelar", !$<HTMLButtonElement>("confirm-ok").disabled && document.activeElement === $("confirm-no"), document.activeElement?.id);
+  $("confirm-ok").click();
+  await sleep(2700);
+  check("fim do cartão: volta ao painel, na mesma página, com o foco", shapeNow() === "panel" && !panel.inert && !$("page-appearance").hidden && panel.contains(document.activeElement), `${shapeNow()} ${document.activeElement?.id}`);
+  key("Escape");
+  check("Esc nas configurações volta à Conversa", !$("chat-view").hidden && document.activeElement === $("prompt"), document.activeElement?.id);
+  const input = $<HTMLInputElement>("prompt");
+  input.value = "teste";
+  $("send").click();
+  await sleep(100);
+  check("botão enviar pergunta", last(calls("ask"))?.text === "teste" && input.value === "");
+  $("panel-close").click();
+  await sleep(900);
+  check("botão recolher fecha o painel", shapeNow() !== "panel" && calls("hide_overlay").length === 1, shapeNow());
+}
+
 const SEQUENCES: Record<string, () => Promise<void>> = {
   "seq-download": seqDownload,
   "seq-settings": seqSettings,
@@ -1021,6 +1074,7 @@ const SEQUENCES: Record<string, () => Promise<void>> = {
   "seq-clip": seqClip,
   "seq-card": seqCard,
   "seq-source": seqSource,
+  "seq-side": seqSide,
 };
 
 export async function start(): Promise<void> {

@@ -56,9 +56,14 @@ eq("confirm vence tudo", resolveShape({ ...base, panelOpen: true, hover: true, s
 eq("capsula", geometry("rest", "capsule", null, 0).w, 84);
 eq("capsula h", geometry("rest", "capsule", null, 0).h, 22);
 eq("linha", [geometry("rest", "line", null, 0).w, geometry("rest", "line", null, 0).h], [120, 3]);
-eq("painel largura", geometry("panel", "capsule", null, 300).w, 440);
-eq("painel altura segue o conteudo", geometry("panel", "capsule", null, 301.2).h, 302);
-eq("painel altura limitada", geometry("panel", "capsule", null, 9999, 600).h, 600);
+eq("painel largura", geometry("panel", "capsule", null, 300).w, 720);
+eq("painel tem altura fixa", geometry("panel", "capsule", null, 301.2).h, 430);
+eq("ilha encostada na borda", geometry("panel", "capsule", null, 0).near, 0);
+eq("mascote flutua", geometry("panel", "mascot", null, 0).near, 8);
+eq("cartao dentro do painel tem o tamanho dele", geometry("confirm", "line", null, 200, 448, 0, true), geometry("panel", "line", null, 0));
+eq("cartao sozinho segue o conteudo", geometry("confirm", "line", null, 210).h, 210);
+eq("tema invalido vira o do Windows", normalizeAppearance({ theme: "x" as never }).theme, "system");
+eq("painel altura limitada", geometry("panel", "capsule", null, 9999, 300).h, 300);
 eq("erro em active e mais largo", geometry("active", "capsule", "error", 0).w > geometry("active", "capsule", "listening", 0).w, true);
 eq("erro cresce com a mensagem", geometry("active", "capsule", "error", 0, 600, 300).w, 404);
 eq("erro para no limite da janela", geometry("active", "capsule", "error", 0, 600, 900).w, 448);
@@ -85,7 +90,7 @@ eq("limite e arrasto", exceedsDrag(DRAG_PX, 0), true);
 eq("diagonal", exceedsDrag(3, 3), true);
 
 // Aparência
-eq("padrao", normalizeAppearance(null), { rest_mode: "capsule", mascot_opacity: 0.45, hide_in_fullscreen: true });
+eq("padrao", normalizeAppearance(null), { theme: "system", rest_mode: "capsule", mascot_opacity: 0.45, hide_in_fullscreen: true });
 eq("opacidade limitada", normalizeAppearance({ mascot_opacity: 5 }).mascot_opacity, 1);
 eq("opacidade minima", normalizeAppearance({ mascot_opacity: 0 }).mascot_opacity, 0.2);
 eq("modo invalido", normalizeAppearance({ rest_mode: "x" as never }).rest_mode, "capsule");
@@ -100,7 +105,7 @@ eq("pronto", signalFromKind("ready", false), null);
 const low = fitArea(geometry("panel", "capsule", null, 600), { w: 480, h: 400 });
 eq("cabe na altura útil", low.h + low.near + low.far, 400);
 eq("cabe na largura útil", fitArea(geometry("confirm", "capsule", null, 200), { w: 360, h: 640 }).w, 328);
-eq("área grande não muda", fitArea(g, { w: 480, h: 640 }), g);
+eq("área grande não muda", fitArea(g, { w: 752, h: 480 }), g);
 
 // Downloads de voz (achado 1): dois ids e o fim do lote com id vazio
 const models = new Map<string, ModelEvent>();

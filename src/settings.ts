@@ -3,8 +3,8 @@ import { hideFeedback, saveFinished, saveStarted, showFeedback } from "./feedbac
 import { isFreshRead, queueWrite, withPending, type Write } from "./state.js";
 import { checkNow, describe, onUpdate, type UpdateStatus } from "./updates.js";
 
-// Painel de configurações do overlay. Contrato com o núcleo (comandos Tauri e evento spark://audio-device).
-// Novas seções: adicionar um bloco `<section class="settings-section">` em #settings-body (ver index.html).
+// Menu lateral do painel e as páginas de configurações. Contrato com o núcleo (comandos Tauri e evento
+// spark://audio-device). Página nova: um item em .nav e uma seção em .pages (index.html), mais o id em PAGES.
 
 type AudioDevice = { id: string; label: string; is_default: boolean };
 type AudioDevices = { outputs: AudioDevice[]; inputs: AudioDevice[] };
@@ -37,8 +37,8 @@ function errorText(err: unknown): string {
 }
 
 const panelEl = byId<HTMLElement>("settings");
-const gearBtn = byId<HTMLButtonElement>("settings-toggle");
-const backBtn = byId<HTMLButtonElement>("settings-back");
+const titleEl = byId<HTMLElement>("page-title");
+const promptEl = byId<HTMLInputElement>("prompt");
 const outputSelect = byId<HTMLSelectElement>("audio-output");
 const inputSelect = byId<HTMLSelectElement>("audio-input");
 const wakeDisplayBox = byId<HTMLInputElement>("wake-display");
@@ -315,17 +315,33 @@ async function playTest(): Promise<void> {
 }
 
 export type PageId = "appearance" | "audio" | "vision" | "updates";
+type NavId = "chat" | PageId;
 const PAGES: PageId[] = ["appearance", "audio", "vision", "updates"];
+const NAV: NavId[] = ["chat", ...PAGES];
 
-// Mostra uma página (as outras ficam escondidas); o painel muda de altura junto.
-export function selectPage(id: PageId, focusTab = false): void {
-  page = id;
+// Marca o item do menu e o título da página.
+function showNav(id: NavId, focusTab: boolean): void {
   for (const tab of tabs) {
     const on = tab.id === `tab-${id}`;
     tab.setAttribute("aria-selected", String(on));
     tab.tabIndex = on ? 0 : -1;
-    if (on && focusTab) tab.focus();
+    if (!on) continue;
+    titleEl.textContent = tab.title;
+    if (focusTab) tab.focus();
   }
+}
+
+// Vai para um item do menu: a conversa ou uma página de configurações.
+function goTo(id: NavId, focusTab: boolean): void {
+  if (id !== "chat") return openSettings(id);
+  closeSettings();
+  if (focusTab) showNav("chat", true);
+}
+
+// Mostra uma página (as outras ficam escondidas); o painel não muda de tamanho.
+export function selectPage(id: PageId, focusTab = false): void {
+  page = id;
+  showNav(id, focusTab);
   for (const p of PAGES) byId<HTMLElement>(`page-${p}`).hidden = p !== id;
   hideFeedback();
   deps?.onToggle();
@@ -333,13 +349,12 @@ export function selectPage(id: PageId, focusTab = false): void {
 
 export function openSettings(id: PageId = page): void {
   if (isOpen) {
-    selectPage(id);
+    selectPage(id, true);
     return;
   }
   isOpen = true;
   chatView.hidden = true;
   panelEl.hidden = false;
-  gearBtn.setAttribute("aria-expanded", "true");
   selectPage(id, true);
   void loadSettings();
   void loadDevices(false);
@@ -349,24 +364,25 @@ export function openSettings(id: PageId = page): void {
 export function closeSettings(): void {
   if (!isOpen) return;
   isOpen = false;
-  const hadFocus = panelEl.contains(document.activeElement);
+  const active = document.activeElement;
+  const hadFocus = panelEl.contains(active) || tabs.some((tab) => tab === active);
   panelEl.hidden = true;
   chatView.hidden = false;
-  gearBtn.setAttribute("aria-expanded", "false");
-  if (hadFocus) gearBtn.focus();
+  showNav("chat", false);
+  if (hadFocus) promptEl.focus({ preventScroll: true });
   deps?.onToggle();
 }
 
 function onTabKey(e: KeyboardEvent): void {
-  const i = PAGES.indexOf(page);
+  const i = NAV.indexOf(isOpen ? page : "chat");
   let next = i;
-  if (e.key === "ArrowRight") next = (i + 1) % PAGES.length;
-  else if (e.key === "ArrowLeft") next = (i + PAGES.length - 1) % PAGES.length;
+  if (e.key === "ArrowDown") next = (i + 1) % NAV.length;
+  else if (e.key === "ArrowUp") next = (i + NAV.length - 1) % NAV.length;
   else if (e.key === "Home") next = 0;
-  else if (e.key === "End") next = PAGES.length - 1;
+  else if (e.key === "End") next = NAV.length - 1;
   else return;
   e.preventDefault();
-  selectPage(PAGES[next], true);
+  goTo(NAV[next], true);
 }
 
 export function toggleSettings(): void {
@@ -388,10 +404,8 @@ function showInUse(payload: AudioInUse): void {
 
 export function initSettings(options: SettingsDeps): void {
   deps = options;
-  gearBtn.addEventListener("click", () => toggleSettings());
-  backBtn.addEventListener("click", () => closeSettings());
   for (const tab of tabs) {
-    tab.addEventListener("click", () => selectPage(tab.id.replace("tab-", "") as PageId));
+    tab.addEventListener("click", () => goTo(tab.id.replace("tab-", "") as NavId, false));
     tab.addEventListener("keydown", onTabKey);
   }
   outputSelect.addEventListener("change", () => changeDevice("output"));

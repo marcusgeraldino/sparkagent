@@ -15,8 +15,8 @@
       {
         "label": "overlay",
         "title": "Spark",
-        "width": 480,
-        "height": 640,
+        "width": 752,
+        "height": 480,
         "visible": false,
         "focus": false,
         "decorations": false,
