@@ -1,5 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="titulo descricao">
-  <title id="titulo">Pingo — principal</title>
-  <desc id="descricao">Uma gota de energia com topo em movimento e um sorriso sereno. Pose principal.</desc>
-  <g id="corpo"><path d="M146 27 C152 69 204 89 208 141 C212 191 180 223 130 226 C81 228 47 197 48 154 C49 117 77 98 102 75 C122 57 137 42 146 27Z" fill="#ff7a1a"/><path d="M143 48 C143 84 187 104 190 145 C193 181 171 205 136 208 C99 212 70 188 72 155 C74 123 104 110 121 87 C133 73 137 59 143 48Z" fill="#ffa630"/><path d="M88 137 Q89 118 108 105" fill="none" stroke="#fff0cf" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/></g><g id="rosto"><g id="olhos"><ellipse cx="112" cy="151" rx="7" ry="10" fill="#242127"/><ellipse cx="158" cy="151" rx="7" ry="10" fill="#242127"/></g><path d="M122 176 Q135 188 148 176" fill="none" stroke="#242127" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/></g><circle cx="201" cy="64" r="8" fill="#fff0cf"/>
-</svg>

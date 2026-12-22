@@ -1,5 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="titulo descricao">
-  <title id="titulo">Fagulha — principal</title>
-  <desc id="descricao">Uma raposinha de focinho em centelha que transforma curiosidade em companhia. Pose principal.</desc>
-  <g id="orelhas-e-corpo"><path d="M52 116 L30 55 Q75 45 103 78 M153 78 Q181 39 223 58 L204 116" fill="#ff7a1a"/><path d="M55 87 L53 60 L82 80 M174 80 L202 60 L200 87" fill="#fff0cf"/><path d="M128 65 C82 65 50 94 35 136 L66 175 Q93 210 128 224 Q164 210 190 175 L221 136 C206 94 174 65 128 65Z" fill="#ffa630"/><path d="M45 140 Q79 131 114 171 L128 185 L142 171 Q177 131 211 140 L185 178 Q157 212 128 224 Q99 212 71 178Z" fill="#fff0cf"/></g><g id="rosto"><g id="olhos"><ellipse cx="89" cy="133" rx="7" ry="10" fill="#242127"/><ellipse cx="167" cy="133" rx="7" ry="10" fill="#242127"/></g><path d="M116 179 Q128 173 140 179 L128 191Z" fill="#242127"/><path d="M118 198 Q128 210 138 198" fill="none" stroke="#242127" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/></g>
-</svg>
