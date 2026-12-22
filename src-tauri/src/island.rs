@@ -1,0 +1,1854 @@
+//! A "ilha": a janela `overlay` como cápsula que cresce e encolhe. Contrato em `docs/INTERFACE.md`.
+//!
+//! **Janela sem tremor:** ela tem tamanho máximo FIXO ([`WINDOW_W`] x [`WINDOW_H`] px lógicos) e é
+//! transparente; `SetWindowRgn` recorta a área visível e clicável (vale também para os filhos do
+//! WebView2). Mudar de forma só troca o recorte: o WebView2 não refaz layout.
+//!
+//! **Visibilidade sem roubar foco:** a janela é mostrada e escondida direto pela Win32
+//! (`SW_SHOWNOACTIVATE`), nunca por `show()`/`hide()` do Tauri (que ativam a janela e, para o tao,
+//! fariam a janela "continuar escondida"). Só `panel` e `confirm` tomam o foco.
+//!
+//! O arquivo tem três partes: geometria e regras (puras, testadas), o estado com os comandos, e a Win32.
+
+use serde::{Deserialize, Serialize};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+/// Tamanho máximo da janela, em px lógicos (menor se a área útil do monitor não comportar). A interface
+/// não consegue uma área maior que esta. Justo ao maior pedido da interface (472 x 632, em `src/island.ts`):
+/// superfície transparente maior só gasta memória de vídeo.
+pub const WINDOW_W: f64 = 480.0;
+pub const WINDOW_H: f64 = 640.0;
+/// Caixa do repouso enquanto a interface ainda não informou a dela (px lógicos).
+const DEFAULT_REST_BOX: (f64, f64) = (60.0, 60.0);
+/// Distância do canto para um mascote que nunca foi arrastado (px lógicos).
+const MASCOT_MARGIN: f64 = 24.0;
+/// Um clique na bandeja logo depois de a perda de foco fechar o painel significa "fechar".
+const TRAY_AFTER_BLUR: Duration = Duration::from_millis(500);
+/// Teto de um arrasto (rede de segurança se o botão "prender").
+const DRAG_LIMIT: Duration = Duration::from_secs(60);
+
+// ───────────────────────── tipos do contrato ─────────────────────────
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RestMode {
+    #[default]
+    Capsule,
+    Line,
+    Mascot,
+    Hidden,
+}
+
+pub const OPACITY_MIN: f64 = 0.2;
+pub const OPACITY_MAX: f64 = 1.0;
+pub const OPACITY_DEFAULT: f64 = 0.45;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Appearance {
+    pub rest_mode: RestMode,
+    pub mascot_opacity: f64,
+    pub hide_in_fullscreen: bool,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            rest_mode: RestMode::default(),
+            mascot_opacity: OPACITY_DEFAULT,
+            hide_in_fullscreen: true,
+        }
+    }
+}
+
+impl Appearance {
+    /// Traz a opacidade para dentro dos limites.
+    pub fn validated(mut self) -> Self {
+        self.mascot_opacity = if self.mascot_opacity.is_finite() {
+            self.mascot_opacity.clamp(OPACITY_MIN, OPACITY_MAX)
+        } else {
+            OPACITY_DEFAULT
+        };
+        self
+    }
+
+    /// Leitura tolerante do `settings.json`: um campo estragado vira o padrão dele, sem derrubar o resto
+    /// do arquivo (as escolhas de áudio continuam valendo).
+    pub fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        let def = Self::default();
+        Ok(Self {
+            rest_mode: v
+                .get("rest_mode")
+                .and_then(|m| RestMode::deserialize(m).ok())
+                .unwrap_or(def.rest_mode),
+            mascot_opacity: v
+                .get("mascot_opacity")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(def.mascot_opacity),
+            hide_in_fullscreen: v
+                .get("hide_in_fullscreen")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(def.hide_in_fullscreen),
+        }
+        .validated())
+    }
+}
+
+/// Ponto da tela em px físicos (centro do mascote).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+impl Point {
+    pub fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Self>, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(Self::deserialize(v).ok())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Shape {
+    Rest,
+    Active,
+    Peek,
+    Panel,
+    Confirm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OriginX {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OriginY {
+    Top,
+    Bottom,
+}
+
+/// Onde a ilha se prende dentro da janela.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Layout {
+    pub origin_x: OriginX,
+    pub origin_y: OriginY,
+}
+
+const TOP_CENTER: Layout = Layout {
+    origin_x: OriginX::Center,
+    origin_y: OriginY::Top,
+};
+
+/// Por que o Spark mostrou a ilha (`spark://overlay-shown`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reason {
+    Text,
+    Voice,
+    Confirm,
+}
+
+impl Reason {
+    fn takes_focus(self) -> bool {
+        matches!(self, Reason::Text | Reason::Confirm)
+    }
+}
+
+// ───────────────────────── geometria (pura) ─────────────────────────
+
+/// Retângulo em px físicos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    fn right(self) -> i32 {
+        self.x + self.w
+    }
+
+    fn bottom(self) -> i32 {
+        self.y + self.h
+    }
+
+    fn covers(self, o: Rect) -> bool {
+        self.x <= o.x && self.y <= o.y && self.right() >= o.right() && self.bottom() >= o.bottom()
+    }
+
+    /// Distância ao quadrado de um ponto até o retângulo (0 = dentro).
+    fn distance2(self, p: Point) -> i64 {
+        let dx = i64::from((self.x - p.x).max(p.x - (self.right() - 1)).max(0));
+        let dy = i64::from((self.y - p.y).max(p.y - (self.bottom() - 1)).max(0));
+        dx * dx + dy * dy
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Monitor {
+    pub bounds: Rect,
+    /// Área útil (sem a barra de tarefas).
+    pub work: Rect,
+    pub scale: f64,
+    pub primary: bool,
+}
+
+fn physical(logical: f64, scale: f64) -> i32 {
+    (logical * scale).round() as i32
+}
+
+/// Monitor da ilha: o principal; com o mascote salvo, o que contém o ponto (ou o mais próximo).
+fn pick_monitor(monitors: &[Monitor], mode: RestMode, mascot: Option<Point>) -> Option<Monitor> {
+    let primary = monitors
+        .iter()
+        .find(|m| m.primary)
+        .or_else(|| monitors.first());
+    match mascot {
+        Some(p) if mode == RestMode::Mascot => {
+            monitors.iter().min_by_key(|m| m.bounds.distance2(p))
+        }
+        _ => primary,
+    }
+    .copied()
+}
+
+fn window_size(m: &Monitor) -> (i32, i32) {
+    (
+        physical(WINDOW_W, m.scale).min(m.work.w),
+        physical(WINDOW_H, m.scale).min(m.work.h),
+    )
+}
+
+/// Caixa do repouso em px físicos (nunca maior que a área útil).
+fn rest_box_px(m: &Monitor, rest_box: (f64, f64)) -> (i32, i32) {
+    (
+        physical(rest_box.0, m.scale).clamp(1, m.work.w.max(1)),
+        physical(rest_box.1, m.scale).clamp(1, m.work.h.max(1)),
+    )
+}
+
+/// Traz o centro do mascote para onde a caixa dele cabe inteira na área útil.
+fn clamp_center(c: Point, bx: (i32, i32), work: Rect) -> Point {
+    let one = |v: i32, size: i32, start: i32, len: i32| {
+        let min = start + size / 2;
+        let max = (start + len - (size - size / 2)).max(min);
+        v.clamp(min, max)
+    };
+    Point {
+        x: one(c.x, bx.0, work.x, work.w),
+        y: one(c.y, bx.1, work.y, work.h),
+    }
+}
+
+/// Centro do mascote a usar: o salvo (trazido para dentro) ou o canto inferior direito.
+fn mascot_center(m: &Monitor, saved: Option<Point>, rest_box: (f64, f64)) -> Point {
+    let bx = rest_box_px(m, rest_box);
+    let margin = physical(MASCOT_MARGIN, m.scale);
+    let c = saved.unwrap_or(Point {
+        x: m.work.right() - margin - bx.0 / 2,
+        y: m.work.bottom() - margin - bx.1 / 2,
+    });
+    clamp_center(c, bx, m.work)
+}
+
+/// Origem pelo quadrante do mascote: a ilha cresce na direção do meio da tela. Nos outros modos, topo
+/// central.
+fn origin_for(mode: RestMode, center: Point, work: Rect) -> Layout {
+    if mode != RestMode::Mascot {
+        return TOP_CENTER;
+    }
+    Layout {
+        origin_x: if center.x < work.x + work.w / 2 {
+            OriginX::Left
+        } else {
+            OriginX::Right
+        },
+        origin_y: if center.y < work.y + work.h / 2 {
+            OriginY::Top
+        } else {
+            OriginY::Bottom
+        },
+    }
+}
+
+/// A área da ilha em coordenadas da janela. `size` em px lógicos; `None` = a janela inteira.
+fn island_rect(win: (i32, i32), layout: Layout, size: Option<(f64, f64)>, scale: f64) -> Rect {
+    let Some((lw, lh)) = size else {
+        return Rect {
+            x: 0,
+            y: 0,
+            w: win.0,
+            h: win.1,
+        };
+    };
+    // Arredonda para fora: um pixel a mais não corta a borda da ilha.
+    let w = (lw * scale).max(0.0).min(f64::from(win.0));
+    let h = (lh * scale).max(0.0).min(f64::from(win.1));
+    let (x0, x1) = match layout.origin_x {
+        OriginX::Left => (0, w.ceil() as i32),
+        OriginX::Right => (win.0 - w.ceil() as i32, win.0),
+        OriginX::Center => {
+            let left = (f64::from(win.0) - w) / 2.0;
+            (left.floor() as i32, (left + w).ceil() as i32)
+        }
+    };
+    let (y0, y1) = match layout.origin_y {
+        OriginY::Top => (0, h.ceil() as i32),
+        OriginY::Bottom => (win.1 - h.ceil() as i32, win.1),
+    };
+    Rect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    }
+}
+
+/// Posição da janela (na tela) e recorte (na janela) para uma forma.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Plan {
+    window: Rect,
+    region: Rect,
+}
+
+fn plan(
+    m: &Monitor,
+    mode: RestMode,
+    saved: Option<Point>,
+    rest_box: (f64, f64),
+    layout: Layout,
+    size: Option<(f64, f64)>,
+) -> Plan {
+    let win = window_size(m);
+    let region = island_rect(win, layout, size, m.scale);
+    let (mut x, mut y) = if mode == RestMode::Mascot {
+        // O canto (ou meio) da janela apontado pela origem coincide com o da caixa do mascote.
+        let c = mascot_center(m, saved, rest_box);
+        let bx = rest_box_px(m, rest_box);
+        let x = match layout.origin_x {
+            OriginX::Left => c.x - bx.0 / 2,
+            OriginX::Center => c.x - win.0 / 2,
+            OriginX::Right => c.x - bx.0 / 2 + bx.0 - win.0,
+        };
+        let y = match layout.origin_y {
+            OriginY::Top => c.y - bx.1 / 2,
+            OriginY::Bottom => c.y - bx.1 / 2 + bx.1 - win.1,
+        };
+        (x, y)
+    } else {
+        (m.work.x + (m.work.w - win.0) / 2, m.work.y)
+    };
+    // A ilha (não a janela, que é quase toda transparente) precisa caber na área útil.
+    let shift = |pos: i32, start: i32, len: i32, work_start: i32, work_len: i32| {
+        let min = work_start - start;
+        let max = (work_start + work_len - (start + len)).max(min);
+        pos.clamp(min, max)
+    };
+    x = shift(x, region.x, region.w, m.work.x, m.work.w);
+    y = shift(y, region.y, region.h, m.work.y, m.work.h);
+    Plan {
+        window: Rect {
+            x,
+            y,
+            w: win.0,
+            h: win.1,
+        },
+        region,
+    }
+}
+
+/// Centro do mascote a partir de onde a janela foi solta.
+fn center_from_window(window: Rect, layout: Layout, bx: (i32, i32)) -> Point {
+    Point {
+        x: match layout.origin_x {
+            OriginX::Left => window.x + bx.0 / 2,
+            OriginX::Center => window.x + window.w / 2,
+            OriginX::Right => window.right() - bx.0 + bx.0 / 2,
+        },
+        y: match layout.origin_y {
+            OriginY::Top => window.y + bx.1 / 2,
+            OriginY::Bottom => window.bottom() - bx.1 + bx.1 / 2,
+        },
+    }
+}
+
+// ───────────────────────── regras (puras) ─────────────────────────
+
+/// "Em uso": painel aberto ou confirmação na tela. Estar visível não basta.
+fn engaged(panel_open: bool, confirm_pending: bool) -> bool {
+    panel_open || confirm_pending
+}
+
+/// Toque em Ctrl+Espaço.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tap {
+    CancelVoice,
+    /// Recolher (nega a confirmação pendente).
+    Collapse,
+    OpenPanel,
+}
+
+fn tap_action(voice_active: bool, panel_open: bool, confirm_pending: bool) -> Tap {
+    if voice_active {
+        Tap::CancelVoice
+    } else if engaged(panel_open, confirm_pending) {
+        Tap::Collapse
+    } else {
+        Tap::OpenPanel
+    }
+}
+
+/// Perder o foco recolhe? Nunca com confirmação pendente; e só há o que recolher num painel ou espiada
+/// (a própria devolução do foco, ao encolher, também chega aqui).
+fn blur_collapses(panel_open: bool, confirm_pending: bool, shape: Shape) -> bool {
+    !confirm_pending && (panel_open || matches!(shape, Shape::Panel | Shape::Peek))
+}
+
+fn should_show(
+    ui_ready: bool,
+    confirm_pending: bool,
+    shape: Shape,
+    look: Appearance,
+    fullscreen: bool,
+) -> bool {
+    if confirm_pending {
+        return true; // uma confirmação pendente nunca fica invisível
+    }
+    if !ui_ready {
+        return false; // a interface ainda não desenhou nada
+    }
+    shape != Shape::Rest
+        || (look.rest_mode != RestMode::Hidden && !(look.hide_in_fullscreen && fullscreen))
+}
+
+/// Com confirmação pendente a interface não pode encolher o recorte para uma forma menor que o cartão.
+fn layout_allowed(shape: Shape, confirm_pending: bool) -> bool {
+    !confirm_pending || matches!(shape, Shape::Panel | Shape::Confirm)
+}
+
+/// Janelas do shell: cobrem o monitor sem ser um "app em tela cheia".
+fn is_shell_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "XamlExplorerHostIslandWindow"
+            | "MultitaskingViewFrame"
+            | "ForegroundStaging"
+            | "Windows.UI.Core.CoreWindow"
+    )
+}
+
+/// A janela em primeiro plano.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Foreground {
+    hwnd: isize,
+    rect: Rect,
+    class: String,
+    /// Maximizada comum (com barra de título): cobre o monitor quando a barra de tarefas se esconde.
+    maximized_captioned: bool,
+    own: bool,
+}
+
+impl Foreground {
+    /// Um app de terceiros (nem o Spark, nem o shell).
+    fn is_app(&self) -> bool {
+        !self.own && !is_shell_class(&self.class)
+    }
+
+    fn is_fullscreen_on(&self, monitor: Rect) -> bool {
+        self.is_app() && !self.maximized_captioned && self.rect.covers(monitor)
+    }
+}
+
+/// Só vale acompanhar os movimentos da janela da frente se a tela cheia pode esconder a ilha.
+fn follows_fullscreen(look: Appearance) -> bool {
+    look.hide_in_fullscreen && look.rest_mode != RestMode::Hidden
+}
+
+/// Aviso do Windows entregue à vigia.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    /// Outra janela veio para a frente (ou a vigia acabou de começar).
+    Foreground,
+    /// A janela da frente mudou de posição ou tamanho.
+    Moved,
+    /// Resolução, monitores ou área útil (barra de tarefas) mudaram.
+    Screen,
+    /// A aparência mudou.
+    Settings,
+}
+
+// ───────────────────────── estado ─────────────────────────
+
+struct Inner {
+    /// HWND da janela `overlay` (0 = indisponível).
+    hwnd: isize,
+    look: Appearance,
+    mascot: Option<Point>,
+    shape: Shape,
+    /// Área pedida (px lógicos); `None` = a janela inteira (provisório, até a interface informar).
+    size: Option<(f64, f64)>,
+    rest_box: (f64, f64),
+    /// Origem que a interface conhece: só `island_layout` a muda (senão o desenho e o recorte divergem).
+    layout: Layout,
+    /// A interface já chamou `island_layout` ao menos uma vez.
+    ui_ready: bool,
+    /// Chamado antes de a interface carregar: repetido quando ela aparecer.
+    queued: Option<Reason>,
+    panel_open: bool,
+    fullscreen: bool,
+    dragging: bool,
+    /// Para onde devolver o foco.
+    previous: isize,
+    blur_closed_at: Option<Instant>,
+    region: Option<Rect>,
+}
+
+pub struct Island(Mutex<Inner>);
+
+impl Island {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn island(app: &AppHandle) -> Option<State<'_, Island>> {
+    app.try_state::<Island>()
+}
+
+/// Cria o estado. Roda depois de `voice::setup` (dono do `settings.json`). Nada aparece até a interface
+/// chamar `island_layout`.
+pub fn setup(app: &AppHandle) {
+    let (look, mascot) = crate::voice::island_settings(app);
+    let hwnd = app
+        .get_webview_window(crate::OVERLAY)
+        .and_then(|w| w.hwnd().ok())
+        .map_or(0, |h| h.0 as isize);
+    if hwnd == 0 {
+        log::warn!("ilha: janela indisponível");
+    }
+    app.manage(Island(Mutex::new(Inner {
+        hwnd,
+        look,
+        mascot,
+        shape: Shape::Rest,
+        size: Some((0.0, 0.0)),
+        rest_box: DEFAULT_REST_BOX,
+        layout: TOP_CENTER,
+        ui_ready: false,
+        queued: None,
+        panel_open: false,
+        fullscreen: false,
+        dragging: false,
+        previous: 0,
+        blur_closed_at: None,
+        region: None,
+    })));
+    let app = app.clone();
+    if let Err(e) = std::thread::Builder::new()
+        .name("spark-ilha".into())
+        .spawn(move || sys::watch(Box::new(move |notice| on_notice(&app, notice))))
+    {
+        log::warn!("ilha: vigia não iniciou: {e}");
+    }
+}
+
+fn on_main(app: &AppHandle, f: impl FnOnce(&AppHandle) + Send + 'static) {
+    let a = app.clone();
+    if let Err(e) = app.run_on_main_thread(move || f(&a)) {
+        log::warn!("ilha: thread principal indisponível: {e}");
+    }
+}
+
+/// Leva a janela ao estado atual (posição, recorte, visibilidade). Só na thread principal.
+fn reconcile(app: &AppHandle) {
+    let Some(st) = island(app) else { return };
+    let pending = crate::confirm::has_pending(app);
+    let monitors = sys::monitors();
+    // Nada de Win32 com o lock travado: mexer na janela pode reentrar nos eventos dela.
+    let (hwnd, target, show, dragging, region_changed) = {
+        let mut s = st.lock();
+        let Some(m) = pick_monitor(&monitors, s.look.rest_mode, s.mascot) else {
+            return;
+        };
+        let p = plan(&m, s.look.rest_mode, s.mascot, s.rest_box, s.layout, s.size);
+        let show = should_show(s.ui_ready, pending, s.shape, s.look, s.fullscreen);
+        let region_changed = s.region != Some(p.region);
+        s.region = Some(p.region);
+        (s.hwnd, p, show, s.dragging, region_changed)
+    };
+    if hwnd == 0 {
+        return;
+    }
+    if !dragging {
+        sys::place(hwnd, target.window);
+    }
+    if region_changed && !sys::set_region(hwnd, target.region) {
+        st.lock().region = None; // tenta de novo na próxima
+    }
+    sys::set_visible(hwnd, show);
+}
+
+/// Devolve o foco ao app anterior, se é a ilha que o tem.
+fn release_focus(app: &AppHandle) {
+    let Some(st) = island(app) else { return };
+    let (hwnd, previous) = {
+        let s = st.lock();
+        (s.hwnd, s.previous)
+    };
+    if hwnd != 0 {
+        sys::release_focus(hwnd, previous);
+    }
+}
+
+fn take_focus(app: &AppHandle) {
+    let Some(st) = island(app) else { return };
+    let hwnd = st.lock().hwnd;
+    if hwnd == 0 {
+        return;
+    }
+    if let Some(fg) = sys::foreground().filter(Foreground::is_app) {
+        st.lock().previous = fg.hwnd;
+    }
+    sys::take_focus(hwnd);
+}
+
+// ───────────────────────── API do núcleo ─────────────────────────
+
+/// Painel aberto ou confirmação na tela.
+pub fn is_engaged(app: &AppHandle) -> bool {
+    let pending = crate::confirm::has_pending(app);
+    let open = island(app).is_some_and(|st| st.lock().panel_open);
+    engaged(open, pending)
+}
+
+/// Mostra a ilha (`spark://overlay-shown`). Só `text` e `confirm` tomam o foco.
+pub fn show(app: &AppHandle, reason: Reason) {
+    let Some(st) = island(app) else { return };
+    let pending = crate::confirm::has_pending(app);
+    {
+        let mut s = st.lock();
+        if reason == Reason::Text {
+            s.panel_open = true;
+        }
+        if !s.ui_ready && reason != Reason::Confirm {
+            s.queued = Some(reason);
+        }
+        // Forma provisória até a interface chamar `island_layout`; não desfaz o que ela já informou.
+        match reason {
+            Reason::Text if s.shape != Shape::Panel => {
+                s.shape = Shape::Panel;
+                s.size = None;
+            }
+            Reason::Confirm if pending && s.shape != Shape::Confirm => {
+                s.shape = Shape::Confirm;
+                s.size = None;
+            }
+            Reason::Voice if s.shape == Shape::Rest => s.shape = Shape::Active,
+            _ => {}
+        }
+    }
+    on_main(app, move |app| {
+        reconcile(app);
+        let ready = island(app).is_some_and(|st| st.lock().ui_ready);
+        if reason.takes_focus() && (ready || reason == Reason::Confirm) {
+            take_focus(app);
+        }
+    });
+    #[derive(Clone, Serialize)]
+    struct Shown {
+        reason: Reason,
+    }
+    let _ = app.emit("spark://overlay-shown", Shown { reason });
+}
+
+/// Fecha o painel e devolve o foco. `notify`: avisa a interface (`spark://island-rest`); não é preciso
+/// quando o pedido veio dela. A forma não muda aqui: a interface anima e chama `island_layout`.
+fn collapse(app: &AppHandle, notify: bool) {
+    let Some(st) = island(app) else { return };
+    {
+        let mut s = st.lock();
+        s.panel_open = false;
+        s.queued = None;
+    }
+    if notify {
+        emit_rest(app);
+    }
+    on_main(app, release_focus);
+}
+
+fn emit_rest(app: &AppHandle) {
+    let _ = app.emit("spark://island-rest", ());
+}
+
+/// Recolher a pedido do usuário: nega a confirmação pendente.
+pub fn dismiss(app: &AppHandle, notify: bool) {
+    crate::confirm::on_overlay_hidden(app);
+    collapse(app, notify);
+}
+
+/// Toque curto em Ctrl+Espaço.
+pub fn tap(app: &AppHandle) {
+    let open = island(app).is_some_and(|st| st.lock().panel_open);
+    match tap_action(
+        crate::voice::interaction_active(app),
+        open,
+        crate::confirm::has_pending(app),
+    ) {
+        Tap::CancelVoice => crate::voice::cancel(app),
+        Tap::Collapse => dismiss(app, true),
+        Tap::OpenPanel => show(app, Reason::Text),
+    }
+}
+
+/// Clique no ícone da bandeja: abre ou recolhe o painel.
+pub fn tray_click(app: &AppHandle) {
+    let (open, just_blurred) = island(app).map_or((false, false), |st| {
+        let mut s = st.lock();
+        let recent = s
+            .blur_closed_at
+            .take()
+            .is_some_and(|t| t.elapsed() < TRAY_AFTER_BLUR);
+        (s.panel_open, recent)
+    });
+    if engaged(open, crate::confirm::has_pending(app)) {
+        dismiss(app, true);
+    } else if !just_blurred {
+        show(app, Reason::Text);
+    }
+}
+
+/// A ilha perdeu o foco.
+pub fn on_blur(app: &AppHandle) {
+    let Some(st) = island(app) else { return };
+    let pending = crate::confirm::has_pending(app);
+    {
+        let mut s = st.lock();
+        if !blur_collapses(s.panel_open, pending, s.shape) {
+            return;
+        }
+        if s.panel_open {
+            s.blur_closed_at = Some(Instant::now());
+        }
+        s.panel_open = false;
+    }
+    emit_rest(app);
+}
+
+/// Escala mudou: reposiciona depois que o Windows terminar de aplicar a mudança.
+pub fn on_scale_changed(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        on_main(&app, |app| {
+            if let Some(st) = island(app) {
+                st.lock().region = None;
+            }
+            reconcile(app);
+        });
+    });
+}
+
+// ───────────────────────── comandos ─────────────────────────
+
+/// Área visível e clicável. Comando síncrono (thread principal): quando responde, o recorte já vale.
+#[tauri::command]
+pub fn island_layout(
+    app: AppHandle,
+    st: State<'_, Island>,
+    shape: Shape,
+    width: f64,
+    height: f64,
+) -> Layout {
+    let pending = crate::confirm::has_pending(&app);
+    let monitors = sys::monitors();
+    let finite = |v: f64, max: f64| {
+        if v.is_finite() {
+            v.clamp(0.0, max)
+        } else {
+            0.0
+        }
+    };
+    let (width, height) = (finite(width, WINDOW_W), finite(height, WINDOW_H));
+    let (release, queued, layout) = {
+        let mut s = st.lock();
+        s.ui_ready = true;
+        let allowed = layout_allowed(shape, pending);
+        if allowed {
+            s.shape = shape;
+            s.size = Some((width, height));
+            match shape {
+                Shape::Panel => s.panel_open = true,
+                Shape::Confirm => {}
+                _ => s.panel_open = false,
+            }
+            if shape == Shape::Rest && width > 0.0 && height > 0.0 {
+                s.rest_box = (width, height);
+            }
+        }
+        if let Some(m) = pick_monitor(&monitors, s.look.rest_mode, s.mascot) {
+            let center = mascot_center(&m, s.mascot, s.rest_box);
+            s.layout = origin_for(s.look.rest_mode, center, m.work);
+        }
+        let release = allowed && matches!(shape, Shape::Rest | Shape::Active) && !pending;
+        (release, s.queued.take(), s.layout)
+    };
+    if release {
+        release_focus(&app);
+    }
+    reconcile(&app);
+    if let Some(reason) = queued {
+        // Depois de a resposta chegar à interface.
+        tauri::async_runtime::spawn(async move { show(&app, reason) });
+    }
+    layout
+}
+
+/// O usuário abriu o painel: marca "em uso" e dá o foco.
+#[tauri::command]
+pub fn island_open(app: AppHandle, st: State<'_, Island>) {
+    {
+        let mut s = st.lock();
+        s.panel_open = true;
+        if s.shape != Shape::Panel && s.shape != Shape::Confirm {
+            s.shape = Shape::Panel;
+            s.size = None;
+        }
+    }
+    reconcile(&app);
+    take_focus(&app);
+    crate::voice::preload(&app);
+    crate::display::touch(true);
+}
+
+/// Arrasta a janela enquanto o botão do mouse estiver apertado (só no modo `mascot`). Responde ao soltar.
+///
+/// Não usa o arrasto do sistema (`start_dragging`): ele ativa a janela e não deixa o topo dela, que é
+/// transparente, passar da borda da tela.
+#[tauri::command]
+pub async fn island_drag(app: AppHandle, st: State<'_, Island>) -> Result<(), String> {
+    let hwnd = {
+        let mut s = st.lock();
+        if s.look.rest_mode != RestMode::Mascot || s.dragging || s.hwnd == 0 {
+            return Ok(());
+        }
+        s.dragging = true;
+        s.hwnd
+    };
+    let dropped = tauri::async_runtime::spawn_blocking(move || sys::drag(hwnd, DRAG_LIMIT)).await;
+    let monitors = sys::monitors();
+    let moved = {
+        let mut s = st.lock();
+        s.dragging = false;
+        match dropped {
+            Ok(Some(window)) => {
+                let at = Point {
+                    x: window.x + window.w / 2,
+                    y: window.y + window.h / 2,
+                };
+                // O monitor sai da posição do mascote, não do meio da janela.
+                let layout = s.layout;
+                let rest_box = s.rest_box;
+                pick_monitor(&monitors, RestMode::Mascot, Some(at)).and_then(|guess| {
+                    let c = center_from_window(window, layout, rest_box_px(&guess, rest_box));
+                    let m = pick_monitor(&monitors, RestMode::Mascot, Some(c))?;
+                    let c = clamp_center(c, rest_box_px(&m, rest_box), m.work);
+                    s.mascot = Some(c);
+                    Some((c, origin_for(RestMode::Mascot, c, m.work) != layout))
+                })
+            }
+            _ => None,
+        }
+    };
+    on_main(&app, reconcile);
+    if let Some((center, origin_changed)) = moved {
+        if origin_changed {
+            // A interface reaplica o modo, chama `island_layout` e recebe a nova origem.
+            emit_appearance(&app);
+        }
+        crate::voice::save_mascot_position(&app, center)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_appearance(app: AppHandle) -> Appearance {
+    island(&app).map_or_else(
+        || crate::voice::island_settings(&app).0,
+        |st| st.lock().look,
+    )
+}
+
+#[tauri::command]
+pub fn set_appearance(app: AppHandle, appearance: Appearance) -> Result<(), String> {
+    let look = appearance.validated();
+    crate::voice::save_appearance(&app, look)?;
+    if let Some(st) = island(&app) {
+        st.lock().look = look;
+    }
+    sys::poke(); // liga/desliga o acompanhamento de tela cheia
+    on_main(&app, reconcile);
+    emit_appearance(&app);
+    Ok(())
+}
+
+fn emit_appearance(app: &AppHandle) {
+    let _ = app.emit("spark://appearance", get_appearance(app.clone()));
+}
+
+// ───────────────────────── vigia ─────────────────────────
+
+/// Reage aos avisos do Windows (nada periódico): app em tela cheia e mudança de monitor/resolução/barra de
+/// tarefas. Devolve se os movimentos da janela da frente interessam.
+fn on_notice(app: &AppHandle, notice: Notice) -> bool {
+    let Some(st) = island(app) else { return false };
+    let monitors = sys::monitors();
+    let fg = sys::foreground();
+    let screen = notice == Notice::Screen;
+    let (changed, reorigin, follow) = {
+        let mut s = st.lock();
+        let m = pick_monitor(&monitors, s.look.rest_mode, s.mascot);
+        let fullscreen = match (&fg, m) {
+            (Some(f), Some(m)) if !f.own => f.is_fullscreen_on(m.bounds),
+            // Com o foco na própria ilha, nada muda.
+            (Some(_), _) => s.fullscreen,
+            _ => false,
+        };
+        if let Some(f) = fg.as_ref().filter(|f| f.is_app()) {
+            s.previous = f.hwnd;
+        }
+        let changed = fullscreen != s.fullscreen;
+        s.fullscreen = fullscreen;
+        if screen {
+            s.region = None;
+        }
+        let reorigin = screen
+            && s.ui_ready
+            && m.is_some_and(|m| {
+                let c = mascot_center(&m, s.mascot, s.rest_box);
+                origin_for(s.look.rest_mode, c, m.work) != s.layout
+            });
+        (changed, reorigin, follows_fullscreen(s.look))
+    };
+    if changed || screen {
+        on_main(app, reconcile);
+    }
+    if reorigin {
+        emit_appearance(app);
+    }
+    follow
+}
+
+// ───────────────────────── Win32 ─────────────────────────
+
+#[cfg(windows)]
+mod sys {
+    use super::{Foreground, Monitor, Notice, Rect};
+    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
+        MONITORINFO, SetWindowRgn,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VK_LBUTTON, VK_LMENU, VK_RBUTTON,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE,
+        EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos,
+        GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW,
+        GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, IsWindowVisible, IsZoomed,
+        MSG, OBJID_WINDOW, PostMessageW, RegisterClassW, SM_SWAPBUTTON, SPI_SETWORKAREA, SW_HIDE,
+        SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE,
+        WM_SETTINGCHANGE, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    use windows::core::{BOOL, w};
+
+    fn h(hwnd: isize) -> HWND {
+        HWND(hwnd as *mut core::ffi::c_void)
+    }
+
+    fn rect(r: RECT) -> Rect {
+        Rect {
+            x: r.left,
+            y: r.top,
+            w: r.right - r.left,
+            h: r.bottom - r.top,
+        }
+    }
+
+    fn window_rect(hwnd: HWND) -> Option<Rect> {
+        let mut r = RECT::default();
+        // SAFETY: ponteiro válido durante a chamada.
+        unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+        Some(rect(r))
+    }
+
+    unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
+        // SAFETY: `out` é o `&mut Vec<Monitor>` de `monitors`, vivo durante a enumeração.
+        let out = unsafe { &mut *(out.0 as *mut Vec<Monitor>) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: monitor recebido da enumeração; ponteiros válidos.
+        if unsafe { GetMonitorInfoW(m, &mut info) }.as_bool() {
+            let (mut dx, mut dy) = (96u32, 96u32);
+            // SAFETY: idem.
+            let _ = unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
+            out.push(Monitor {
+                bounds: rect(info.rcMonitor),
+                work: rect(info.rcWork),
+                scale: f64::from(dx.max(1)) / 96.0,
+                primary: info.dwFlags & 1 != 0, // MONITORINFOF_PRIMARY
+            });
+        }
+        true.into()
+    }
+
+    pub fn monitors() -> Vec<Monitor> {
+        let mut out: Vec<Monitor> = Vec::new();
+        // SAFETY: a função só usa o ponteiro durante esta chamada.
+        let _ = unsafe {
+            EnumDisplayMonitors(
+                None,
+                None,
+                Some(collect),
+                LPARAM(&mut out as *mut Vec<Monitor> as isize),
+            )
+        };
+        out
+    }
+
+    /// Um único `SetWindowPos` (posição e tamanho), sem ativar; nada se já está lá.
+    pub fn place(hwnd: isize, to: Rect) {
+        if window_rect(h(hwnd)) == Some(to) {
+            return;
+        }
+        // SAFETY: HWND da própria janela.
+        if let Err(e) = unsafe {
+            SetWindowPos(
+                h(hwnd),
+                Some(HWND_TOPMOST),
+                to.x,
+                to.y,
+                to.w,
+                to.h,
+                SWP_NOACTIVATE,
+            )
+        } {
+            log::warn!("ilha: não foi possível posicionar a janela: {e}");
+        }
+    }
+
+    pub fn set_region(hwnd: isize, r: Rect) -> bool {
+        // SAFETY: a região passa a ser do sistema se `SetWindowRgn` aceitar; senão é apagada aqui.
+        unsafe {
+            let region = CreateRectRgn(r.x, r.y, r.x + r.w, r.y + r.h);
+            if region.is_invalid() {
+                return false;
+            }
+            if SetWindowRgn(h(hwnd), Some(region), true) == 0 {
+                let _ = DeleteObject(region.into());
+                log::warn!("ilha: não foi possível recortar a janela");
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn is_visible(hwnd: isize) -> bool {
+        // SAFETY: só consulta.
+        unsafe { IsWindowVisible(h(hwnd)) }.as_bool()
+    }
+
+    /// Janela de ferramenta: a ilha fica sempre visível e não pode aparecer no Alt+Tab nem na barra de
+    /// tarefas (o `skipTaskbar` do tao vale só para a criação). Chamado com a janela ainda escondida.
+    fn tool_window(hwnd: HWND) {
+        // SAFETY: só o estilo estendido da própria janela.
+        unsafe {
+            let now = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let wanted = (now | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize);
+            if now != wanted {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
+            }
+        }
+    }
+
+    pub fn set_visible(hwnd: isize, show: bool) {
+        if is_visible(hwnd) == show {
+            return;
+        }
+        // SAFETY: HWND da própria janela.
+        unsafe {
+            if show {
+                tool_window(h(hwnd));
+                let _ = ShowWindow(h(hwnd), SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    h(hwnd),
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            } else {
+                let _ = ShowWindow(h(hwnd), SW_HIDE);
+            }
+        }
+    }
+
+    pub fn take_focus(hwnd: isize) {
+        // SAFETY: chamadas sem ponteiros além do vetor de `SendInput`, válido durante a chamada.
+        unsafe {
+            if GetForegroundWindow() == h(hwnd) || SetForegroundWindow(h(hwnd)).as_bool() {
+                return;
+            }
+            // O Windows recusa o foco a quem não recebeu a última entrada: um toque em Alt libera
+            // (o mesmo recurso que o tao usa no `set_focus`).
+            let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_LMENU,
+                        wScan: 0,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            SendInput(
+                &[
+                    key(KEYEVENTF_EXTENDEDKEY),
+                    key(KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+                ],
+                std::mem::size_of::<INPUT>() as i32,
+            );
+            let _ = SetForegroundWindow(h(hwnd));
+        }
+    }
+
+    pub fn release_focus(hwnd: isize, previous: isize) {
+        // SAFETY: `previous` é só um identificador, validado antes do uso.
+        unsafe {
+            if GetForegroundWindow() != h(hwnd) {
+                return;
+            }
+            let p = h(previous);
+            if previous != 0
+                && previous != hwnd
+                && IsWindow(Some(p)).as_bool()
+                && IsWindowVisible(p).as_bool()
+                && SetForegroundWindow(p).as_bool()
+            {
+                return;
+            }
+            // Sem para onde voltar: esconder faz o Windows ativar outra janela (quem chamou a mostra
+            // de novo, sem ativar).
+            let _ = ShowWindow(h(hwnd), SW_HIDE);
+        }
+    }
+
+    type Handler = Box<dyn FnMut(Notice) -> bool>;
+
+    /// Janela oculta da vigia, para `poke` (0 = ainda não existe).
+    static WATCHER: AtomicIsize = AtomicIsize::new(0);
+
+    thread_local! {
+        static HANDLER: RefCell<Option<Handler>> = const { RefCell::new(None) };
+        /// Gancho de movimento, preso à thread da janela da frente.
+        static MOVES: Cell<Option<(isize, u32)>> = const { Cell::new(None) };
+    }
+
+    fn deliver(notice: Notice) {
+        let follow = HANDLER.with(|h| {
+            h.try_borrow_mut()
+                .ok()
+                .and_then(|mut h| h.as_mut().map(|f| f(notice)))
+        });
+        if let Some(follow) = follow
+            && notice != Notice::Moved
+        {
+            follow_moves(follow);
+        }
+    }
+
+    fn hook(event: u32, process: u32, thread: u32) -> HWINEVENTHOOK {
+        // SAFETY: gancho fora de contexto; o callback é uma função estática e roda nesta thread.
+        unsafe {
+            SetWinEventHook(
+                event,
+                event,
+                None,
+                Some(on_event),
+                process,
+                thread,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        }
+    }
+
+    /// `EVENT_OBJECT_LOCATIONCHANGE` de todo o sistema seria uma enxurrada (cursor, cursor de texto…):
+    /// o gancho vale só para a thread da janela da frente, e é refeito quando ela muda.
+    fn follow_moves(wanted: bool) {
+        let (mut process, mut thread) = (0u32, 0u32);
+        if wanted {
+            // SAFETY: só consultas.
+            thread = unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process)) };
+        }
+        // SAFETY: consulta sem ponteiros.
+        if process == unsafe { GetCurrentProcessId() } {
+            thread = 0;
+        }
+        MOVES.with(|m| {
+            if m.get().is_some_and(|(_, t)| t == thread) {
+                return;
+            }
+            if let Some((old, _)) = m.take() {
+                // SAFETY: gancho criado por esta thread.
+                let _ = unsafe { UnhookWinEvent(HWINEVENTHOOK(old as *mut core::ffi::c_void)) };
+            }
+            if thread != 0 {
+                let new = hook(EVENT_OBJECT_LOCATIONCHANGE, process, thread);
+                if !new.is_invalid() {
+                    m.set(Some((new.0 as isize, thread)));
+                }
+            }
+        });
+    }
+
+    unsafe extern "system" fn on_event(
+        _: HWINEVENTHOOK,
+        event: u32,
+        hwnd: HWND,
+        object: i32,
+        child: i32,
+        _: u32,
+        _: u32,
+    ) {
+        if event == EVENT_SYSTEM_FOREGROUND {
+            deliver(Notice::Foreground);
+        } else if object == OBJID_WINDOW.0
+            && child == 0
+            // SAFETY: consulta sem ponteiros.
+            && hwnd == unsafe { GetForegroundWindow() }
+        {
+            deliver(Notice::Moved);
+        }
+    }
+
+    unsafe extern "system" fn watcher_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_DISPLAYCHANGE => deliver(Notice::Screen),
+            WM_SETTINGCHANGE if wparam.0 == SPI_SETWORKAREA.0 as usize => deliver(Notice::Screen),
+            WM_APP => deliver(Notice::Settings),
+            _ => {}
+        }
+        // SAFETY: repassa a mensagem recebida.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    /// Pede à vigia que releia a aparência.
+    pub fn poke() {
+        let w = WATCHER.load(Ordering::Relaxed);
+        if w != 0 {
+            // SAFETY: mensagem sem ponteiros para a janela da vigia.
+            let _ = unsafe { PostMessageW(Some(h(w)), WM_APP, WPARAM(0), LPARAM(0)) };
+        }
+    }
+
+    /// Laço de mensagens da vigia (não volta): ganchos de eventos e uma janela oculta de topo, que é
+    /// quem recebe os avisos de tela (uma janela só de mensagens não os recebe).
+    pub fn watch(handler: Box<dyn FnMut(Notice) -> bool>) {
+        HANDLER.with(|h| *h.borrow_mut() = Some(handler));
+        // SAFETY: classe e janela próprias desta thread; strings estáticas; `msg` válido no laço.
+        unsafe {
+            let class = w!("SparkIslandWatcher");
+            let instance = GetModuleHandleW(None).unwrap_or_default();
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(watcher_proc),
+                hInstance: instance.into(),
+                lpszClassName: class,
+                ..Default::default()
+            });
+            match CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                class,
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            ) {
+                Ok(w) => WATCHER.store(w.0 as isize, Ordering::Relaxed),
+                Err(e) => log::warn!("ilha: sem avisos de mudança de tela: {e}"),
+            }
+            if hook(EVENT_SYSTEM_FOREGROUND, 0, 0).is_invalid() {
+                log::warn!("ilha: sem aviso de troca de janela (tela cheia não será detectada)");
+            }
+            deliver(Notice::Foreground);
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    pub fn foreground() -> Option<Foreground> {
+        // SAFETY: consultas sobre a janela em primeiro plano; buffers válidos durante as chamadas.
+        unsafe {
+            let w = GetForegroundWindow();
+            if w.is_invalid() || !IsWindowVisible(w).as_bool() {
+                return None;
+            }
+            let mut class = [0u16; 128];
+            let len = GetClassNameW(w, &mut class).max(0) as usize;
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(w, Some(&mut pid));
+            let style = GetWindowLongW(w, GWL_STYLE) as u32;
+            Some(Foreground {
+                hwnd: w.0 as isize,
+                rect: window_rect(w)?,
+                class: String::from_utf16_lossy(&class[..len.min(class.len())]),
+                maximized_captioned: IsZoomed(w).as_bool() && style & WS_CAPTION.0 == WS_CAPTION.0,
+                own: pid == GetCurrentProcessId(),
+            })
+        }
+    }
+
+    /// Segue o mouse até o botão principal soltar. Devolve onde a janela ficou (`None` = não andou).
+    pub fn drag(hwnd: isize, limit: Duration) -> Option<Rect> {
+        // SAFETY: consultas de mouse e `SetWindowPos` assíncrono na própria janela.
+        unsafe {
+            let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+                VK_RBUTTON
+            } else {
+                VK_LBUTTON
+            };
+            let start = window_rect(h(hwnd))?;
+            let mut from = POINT::default();
+            GetCursorPos(&mut from).ok()?;
+            let mut at = start;
+            let began = Instant::now();
+            while GetAsyncKeyState(i32::from(button.0)) < 0 && began.elapsed() < limit {
+                let mut now = POINT::default();
+                if GetCursorPos(&mut now).is_ok() {
+                    let (x, y) = (start.x + now.x - from.x, start.y + now.y - from.y);
+                    if (x, y) != (at.x, at.y) {
+                        at.x = x;
+                        at.y = y;
+                        let _ = SetWindowPos(
+                            h(hwnd),
+                            None,
+                            x,
+                            y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                        );
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            (at != start).then_some(at)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod sys {
+    use super::{Foreground, Monitor, Notice, Rect};
+    use std::time::Duration;
+
+    pub fn poke() {}
+    pub fn watch(_: Box<dyn FnMut(Notice) -> bool>) {}
+
+    pub fn monitors() -> Vec<Monitor> {
+        Vec::new()
+    }
+    pub fn place(_: isize, _: Rect) {}
+    pub fn set_region(_: isize, _: Rect) -> bool {
+        true
+    }
+    pub fn is_visible(_: isize) -> bool {
+        false
+    }
+    pub fn set_visible(_: isize, _: bool) {}
+    pub fn take_focus(_: isize) {}
+    pub fn release_focus(_: isize, _: isize) {}
+    pub fn foreground() -> Option<Foreground> {
+        None
+    }
+    pub fn drag(_: isize, _: Duration) -> Option<Rect> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn monitor(x: i32, y: i32, w: i32, h: i32, scale: f64, primary: bool) -> Monitor {
+        Monitor {
+            bounds: Rect { x, y, w, h },
+            work: Rect {
+                x,
+                y,
+                w,
+                h: h - physical(48.0, scale),
+            },
+            scale,
+            primary,
+        }
+    }
+
+    fn full_hd(scale: f64) -> Monitor {
+        monitor(0, 0, 1920, 1080, scale, true)
+    }
+
+    /// A ilha em coordenadas de tela.
+    fn on_screen(p: Plan) -> Rect {
+        Rect {
+            x: p.window.x + p.region.x,
+            y: p.window.y + p.region.y,
+            ..p.region
+        }
+    }
+
+    fn layout(x: OriginX, y: OriginY) -> Layout {
+        Layout {
+            origin_x: x,
+            origin_y: y,
+        }
+    }
+
+    #[test]
+    fn capsule_sits_at_the_top_center_at_every_scale() {
+        for scale in [1.0, 1.25, 1.5] {
+            let m = full_hd(scale);
+            let p = plan(
+                &m,
+                RestMode::Capsule,
+                None,
+                DEFAULT_REST_BOX,
+                TOP_CENTER,
+                Some((200.0, 40.0)),
+            );
+            assert_eq!(p.window.w, physical(WINDOW_W, scale));
+            assert_eq!(p.window.y, 0);
+            assert_eq!(p.window.x, (1920 - p.window.w) / 2);
+            let island = on_screen(p);
+            assert_eq!(island.y, 0);
+            assert!(island.w >= physical(200.0, scale) && island.w <= physical(200.0, scale) + 2);
+            assert_eq!(island.h, (40.0 * scale).ceil() as i32);
+            assert!((island.x + island.w / 2 - 960).abs() <= 1, "{island:?}");
+        }
+    }
+
+    #[test]
+    fn window_size_is_fixed_across_shapes() {
+        let m = full_hd(1.25);
+        let at = |size| {
+            plan(
+                &m,
+                RestMode::Capsule,
+                None,
+                DEFAULT_REST_BOX,
+                TOP_CENTER,
+                size,
+            )
+        };
+        let small = at(Some((120.0, 32.0)));
+        let big = at(Some((640.0, 480.0)));
+        let provisional = at(None);
+        assert_eq!(small.window, big.window, "só o recorte muda");
+        assert_eq!(small.window, provisional.window);
+        assert_eq!(provisional.region.w, provisional.window.w);
+        assert_eq!(provisional.region.h, provisional.window.h);
+    }
+
+    #[test]
+    fn region_never_leaves_the_window() {
+        let win = (760, 680);
+        for l in [
+            TOP_CENTER,
+            layout(OriginX::Left, OriginY::Bottom),
+            layout(OriginX::Right, OriginY::Top),
+        ] {
+            let r = island_rect(win, l, Some((5000.0, 5000.0)), 1.5);
+            assert_eq!(
+                r,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 760,
+                    h: 680
+                }
+            );
+            let empty = island_rect(win, l, Some((0.0, -3.0)), 1.0);
+            assert!(empty.w <= 1 && empty.h == 0, "{empty:?}");
+        }
+    }
+
+    #[test]
+    fn small_screen_shrinks_the_window_to_the_work_area() {
+        // 1366x768 a 150%: a área útil não comporta a janela máxima.
+        let m = monitor(0, 0, 1366, 768, 1.5, true);
+        let p = plan(
+            &m,
+            RestMode::Capsule,
+            None,
+            DEFAULT_REST_BOX,
+            TOP_CENTER,
+            None,
+        );
+        assert_eq!(
+            (p.window.w, p.window.h),
+            (physical(WINDOW_W, 1.5), m.work.h)
+        );
+        assert!(m.work.covers(p.window));
+    }
+
+    #[test]
+    fn origin_follows_the_mascot_quadrant() {
+        let work = full_hd(1.0).work;
+        let at = |x, y| origin_for(RestMode::Mascot, Point { x, y }, work);
+        assert_eq!(at(100, 100), layout(OriginX::Left, OriginY::Top));
+        assert_eq!(at(1800, 100), layout(OriginX::Right, OriginY::Top));
+        assert_eq!(at(100, 900), layout(OriginX::Left, OriginY::Bottom));
+        assert_eq!(at(1800, 900), layout(OriginX::Right, OriginY::Bottom));
+        for mode in [RestMode::Capsule, RestMode::Line, RestMode::Hidden] {
+            assert_eq!(origin_for(mode, Point { x: 100, y: 900 }, work), TOP_CENTER);
+        }
+    }
+
+    #[test]
+    fn mascot_grows_from_its_corner_toward_the_middle() {
+        let m = full_hd(1.0);
+        let bx = (96.0, 96.0);
+        for (c, l) in [
+            (
+                Point { x: 200, y: 200 },
+                layout(OriginX::Left, OriginY::Top),
+            ),
+            (
+                Point { x: 1700, y: 200 },
+                layout(OriginX::Right, OriginY::Top),
+            ),
+            (
+                Point { x: 200, y: 850 },
+                layout(OriginX::Left, OriginY::Bottom),
+            ),
+            (
+                Point { x: 1700, y: 850 },
+                layout(OriginX::Right, OriginY::Bottom),
+            ),
+        ] {
+            let rest = on_screen(plan(&m, RestMode::Mascot, Some(c), bx, l, Some(bx)));
+            assert_eq!(
+                rest,
+                Rect {
+                    x: c.x - 48,
+                    y: c.y - 48,
+                    w: 96,
+                    h: 96
+                },
+                "{l:?}"
+            );
+            let card = on_screen(plan(
+                &m,
+                RestMode::Mascot,
+                Some(c),
+                bx,
+                l,
+                Some((400.0, 300.0)),
+            ));
+            assert!(card.covers(rest), "cresce a partir do mascote: {l:?}");
+            assert!(m.work.covers(card));
+        }
+    }
+
+    #[test]
+    fn panel_that_does_not_fit_is_pushed_back_on_screen() {
+        let m = full_hd(1.0);
+        // Logo acima do meio: cresce para baixo, mas 680 px não cabem.
+        let c = Point { x: 900, y: 500 };
+        let l = origin_for(RestMode::Mascot, c, m.work);
+        let p = plan(
+            &m,
+            RestMode::Mascot,
+            Some(c),
+            (96.0, 96.0),
+            l,
+            Some((600.0, 680.0)),
+        );
+        assert!(m.work.covers(on_screen(p)), "{p:?}");
+    }
+
+    #[test]
+    fn saved_position_outside_the_screen_comes_back() {
+        let monitors = [full_hd(1.0)];
+        let saved = Some(Point { x: 5000, y: -900 });
+        let m = pick_monitor(&monitors, RestMode::Mascot, saved).unwrap();
+        let c = mascot_center(&m, saved, (96.0, 96.0));
+        assert_eq!(c, Point { x: 1872, y: 48 });
+        let l = origin_for(RestMode::Mascot, c, m.work);
+        let p = plan(
+            &m,
+            RestMode::Mascot,
+            saved,
+            (96.0, 96.0),
+            l,
+            Some((96.0, 96.0)),
+        );
+        assert!(m.work.covers(on_screen(p)));
+    }
+
+    #[test]
+    fn mascot_monitor_is_the_one_holding_it_or_the_nearest() {
+        let primary = full_hd(1.0);
+        let left = monitor(-2560, 0, 2560, 1440, 1.5, false);
+        let all = [primary, left];
+        let pick = |p| pick_monitor(&all, RestMode::Mascot, p).unwrap();
+        assert_eq!(pick(Some(Point { x: -100, y: 100 })), left);
+        assert_eq!(pick(Some(Point { x: 100, y: 100 })), primary);
+        assert_eq!(pick(Some(Point { x: -9000, y: 100 })), left);
+        assert_eq!(pick(None), primary);
+        // Fora do modo mascote, sempre o principal.
+        assert_eq!(
+            pick_monitor(&all, RestMode::Capsule, Some(Point { x: -100, y: 100 })),
+            Some(primary)
+        );
+        // Monitor desplugado: a posição salva volta para o que sobrou.
+        let gone = mascot_center(&primary, Some(Point { x: -1000, y: 500 }), (96.0, 96.0));
+        assert_eq!(gone, Point { x: 48, y: 500 });
+    }
+
+    #[test]
+    fn default_mascot_is_the_bottom_right_corner_scaled() {
+        let m = full_hd(1.5);
+        let c = mascot_center(&m, None, (96.0, 96.0));
+        assert_eq!(
+            c,
+            Point {
+                x: 1920 - 36 - 72,
+                y: m.work.h - 36 - 72
+            }
+        );
+    }
+
+    #[test]
+    fn dropped_window_gives_back_the_mascot_center() {
+        let m = full_hd(1.25);
+        let bx = (96.0, 96.0);
+        let c = Point { x: 1500, y: 800 };
+        for l in [
+            layout(OriginX::Left, OriginY::Top),
+            layout(OriginX::Right, OriginY::Bottom),
+        ] {
+            let p = plan(&m, RestMode::Mascot, Some(c), bx, l, Some(bx));
+            assert_eq!(center_from_window(p.window, l, rest_box_px(&m, bx)), c);
+        }
+    }
+
+    #[test]
+    fn appearance_is_validated() {
+        let with = |o| {
+            Appearance {
+                mascot_opacity: o,
+                ..Appearance::default()
+            }
+            .validated()
+            .mascot_opacity
+        };
+        assert_eq!(with(0.0), OPACITY_MIN);
+        assert_eq!(with(7.0), OPACITY_MAX);
+        assert_eq!(with(0.7), 0.7);
+        assert_eq!(with(f64::NAN), OPACITY_DEFAULT);
+        assert!(serde_json::from_str::<Shape>(r#""panel""#).is_ok());
+        assert!(serde_json::from_str::<Shape>(r#""grande""#).is_err());
+    }
+
+    #[test]
+    fn contract_names_are_lowercase() {
+        assert_eq!(
+            serde_json::to_value(Appearance::default()).unwrap(),
+            serde_json::json!({
+                "rest_mode": "capsule",
+                "mascot_opacity": 0.45,
+                "hide_in_fullscreen": true
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(TOP_CENTER).unwrap(),
+            serde_json::json!({"origin_x": "center", "origin_y": "top"})
+        );
+        assert_eq!(serde_json::to_value(Reason::Voice).unwrap(), "voice");
+    }
+
+    #[test]
+    fn visible_is_not_engaged() {
+        assert!(!engaged(false, false), "cápsula em repouso não está em uso");
+        assert!(engaged(true, false));
+        assert!(engaged(false, true));
+    }
+
+    #[test]
+    fn tap_rules() {
+        assert_eq!(tap_action(true, true, true), Tap::CancelVoice);
+        assert_eq!(tap_action(true, false, false), Tap::CancelVoice);
+        assert_eq!(tap_action(false, true, false), Tap::Collapse);
+        assert_eq!(tap_action(false, false, true), Tap::Collapse);
+        assert_eq!(tap_action(false, false, false), Tap::OpenPanel);
+    }
+
+    #[test]
+    fn blur_never_collapses_a_pending_confirmation() {
+        for shape in [Shape::Panel, Shape::Confirm, Shape::Peek, Shape::Rest] {
+            assert!(!blur_collapses(true, true, shape));
+        }
+        assert!(blur_collapses(true, false, Shape::Panel));
+        assert!(blur_collapses(false, false, Shape::Peek));
+        // Devolver o foco ao encolher para `active` não recolhe a voz.
+        assert!(!blur_collapses(false, false, Shape::Active));
+        assert!(!blur_collapses(false, false, Shape::Rest));
+    }
+
+    #[test]
+    fn pending_confirmation_is_never_hidden_or_shrunk() {
+        let hidden = Appearance {
+            rest_mode: RestMode::Hidden,
+            ..Appearance::default()
+        };
+        assert!(should_show(false, true, Shape::Rest, hidden, true));
+        for shape in [Shape::Rest, Shape::Active, Shape::Peek] {
+            assert!(!layout_allowed(shape, true));
+            assert!(layout_allowed(shape, false));
+        }
+        assert!(layout_allowed(Shape::Confirm, true));
+        assert!(layout_allowed(Shape::Panel, true));
+    }
+
+    #[test]
+    fn rest_visibility_follows_mode_and_fullscreen() {
+        let look = Appearance::default();
+        assert!(!should_show(false, false, Shape::Rest, look, false));
+        assert!(should_show(true, false, Shape::Rest, look, false));
+        assert!(!should_show(true, false, Shape::Rest, look, true));
+        assert!(should_show(true, false, Shape::Active, look, true));
+        let stay = Appearance {
+            hide_in_fullscreen: false,
+            ..look
+        };
+        assert!(should_show(true, false, Shape::Rest, stay, true));
+        let hidden = Appearance {
+            rest_mode: RestMode::Hidden,
+            ..look
+        };
+        assert!(!should_show(true, false, Shape::Rest, hidden, false));
+        assert!(should_show(true, false, Shape::Active, hidden, false));
+    }
+
+    #[test]
+    fn movements_are_followed_only_when_they_can_hide_the_island() {
+        let look = Appearance::default();
+        assert!(follows_fullscreen(look));
+        assert!(!follows_fullscreen(Appearance {
+            hide_in_fullscreen: false,
+            ..look
+        }));
+        assert!(!follows_fullscreen(Appearance {
+            rest_mode: RestMode::Hidden,
+            ..look
+        }));
+    }
+
+    #[test]
+    fn only_third_party_apps_count_as_fullscreen() {
+        let screen = full_hd(1.0).bounds;
+        let app = Foreground {
+            hwnd: 1,
+            rect: screen,
+            class: "Chrome_WidgetWin_1".into(),
+            maximized_captioned: false,
+            own: false,
+        };
+        assert!(app.is_fullscreen_on(screen));
+        for class in ["Progman", "WorkerW", "Shell_TrayWnd"] {
+            let shell = Foreground {
+                class: class.into(),
+                ..app.clone()
+            };
+            assert!(!shell.is_fullscreen_on(screen), "{class}");
+        }
+        let own = Foreground {
+            own: true,
+            ..app.clone()
+        };
+        assert!(!own.is_fullscreen_on(screen));
+        // Maximizada com a barra de tarefas escondida: cobre o monitor, mas não é tela cheia.
+        let maximized = Foreground {
+            rect: Rect {
+                x: -8,
+                y: -8,
+                w: 1936,
+                h: 1096,
+            },
+            maximized_captioned: true,
+            ..app.clone()
+        };
+        assert!(!maximized.is_fullscreen_on(screen));
+        let window = Foreground {
+            rect: Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1032,
+            },
+            ..app.clone()
+        };
+        assert!(!window.is_fullscreen_on(screen));
+        // Tela cheia em outro monitor não esconde a ilha.
+        assert!(!app.is_fullscreen_on(Rect {
+            x: 1920,
+            y: 0,
+            w: 1920,
+            h: 1080
+        }));
+    }
+}

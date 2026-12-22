@@ -1,12 +1,13 @@
 //! Configurações do usuário em `%APPDATA%\com.spark.assistant\settings.json` (separado do
 //! `config.json` do motor). Escrita atômica; arquivo ausente ou corrompido = valores padrão.
 
+use crate::island::{Appearance, Point};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::Path;
 
 /// `null` = acompanhar o dispositivo padrão do Windows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub output_device: Option<String>,
@@ -19,8 +20,14 @@ pub struct Settings {
     pub screen_vision: bool,
     /// Verificar atualizações sozinho (ao iniciar e a cada 24 h). Padrão: ligado.
     pub auto_update_check: bool,
-    /// Instalar sem perguntar, só com o Spark ocioso e o overlay oculto. Padrão: desligado.
+    /// Instalar sem perguntar, só com o Spark ocioso e fora de uso. Padrão: desligado.
     pub auto_update_install: bool,
+    /// Aparência da ilha. Valores inválidos viram o padrão sem descartar o resto do arquivo.
+    #[serde(deserialize_with = "Appearance::lenient")]
+    pub appearance: Appearance,
+    /// Centro do mascote (px físicos), depois de arrastado.
+    #[serde(deserialize_with = "Point::lenient")]
+    pub mascot_position: Option<Point>,
 }
 
 impl Default for Settings {
@@ -32,6 +39,8 @@ impl Default for Settings {
             screen_vision: false,
             auto_update_check: true,
             auto_update_install: false,
+            appearance: Appearance::default(),
+            mascot_position: None,
         }
     }
 }
@@ -52,6 +61,13 @@ impl Settings {
     pub fn keep_update_options(mut self, other: &Settings) -> Self {
         self.auto_update_check = other.auto_update_check;
         self.auto_update_install = other.auto_update_install;
+        self
+    }
+
+    /// Idem para a aparência e a posição do mascote (`set_appearance` e o arrasto são os donos).
+    pub fn keep_island(mut self, other: &Settings) -> Self {
+        self.appearance = other.appearance;
+        self.mascot_position = other.mascot_position;
         self
     }
 }
@@ -96,6 +112,7 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::island::RestMode;
 
     fn tmp(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("spark-settings-{name}-{}", std::process::id()));
@@ -160,6 +177,59 @@ mod tests {
         let merged = from_audio.keep_update_options(&a);
         assert_eq!(merged.output_device.as_deref(), Some("o"));
         assert!(!merged.auto_update_check && merged.auto_update_install);
+    }
+
+    #[test]
+    fn old_file_gets_the_default_look() {
+        let p = tmp("old-look");
+        std::fs::write(&p, r#"{"output_device":"o","wake_display":false}"#).unwrap();
+        let s = load(&p);
+        assert_eq!(s.appearance, Appearance::default());
+        assert_eq!(s.mascot_position, None);
+        assert_eq!(s.output_device.as_deref(), Some("o"));
+    }
+
+    #[test]
+    fn invalid_look_does_not_discard_the_rest_of_the_file() {
+        let p = tmp("bad-look");
+        std::fs::write(
+            &p,
+            r#"{"output_device":"o","mascot_position":{"x":"a"},
+                "appearance":{"rest_mode":"balão","mascot_opacity":9,"hide_in_fullscreen":false}}"#,
+        )
+        .unwrap();
+        let s = load(&p);
+        assert_eq!(s.output_device.as_deref(), Some("o"));
+        assert_eq!(s.mascot_position, None);
+        assert_eq!(s.appearance.rest_mode, RestMode::Capsule);
+        assert_eq!(s.appearance.mascot_opacity, 1.0);
+        assert!(!s.appearance.hide_in_fullscreen, "o campo bom vale");
+        std::fs::write(&p, r#"{"appearance":7,"wake_display":false}"#).unwrap();
+        let s = load(&p);
+        assert_eq!(s.appearance, Appearance::default());
+        assert!(!s.wake_display);
+    }
+
+    #[test]
+    fn look_roundtrips_and_is_kept_by_audio_saves() {
+        let p = tmp("look");
+        let a = Settings {
+            appearance: Appearance {
+                rest_mode: RestMode::Mascot,
+                mascot_opacity: 0.8,
+                hide_in_fullscreen: false,
+            },
+            mascot_position: Some(Point { x: -40, y: 900 }),
+            ..Settings::default()
+        };
+        save(&p, &a).unwrap();
+        assert_eq!(load(&p), a);
+        // O painel de áudio envia o objeto inteiro, com a aparência antiga ou sem ela.
+        let from_audio: Settings = serde_json::from_str(r#"{"output_device":"o"}"#).unwrap();
+        let merged = from_audio.keep_island(&a);
+        assert_eq!(merged.output_device.as_deref(), Some("o"));
+        assert_eq!(merged.appearance, a.appearance);
+        assert_eq!(merged.mascot_position, a.mascot_position);
     }
 
     #[test]

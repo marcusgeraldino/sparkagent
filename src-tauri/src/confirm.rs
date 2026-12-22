@@ -1109,7 +1109,7 @@ impl Ui for TauriUi {
     }
 
     fn show_overlay(&self) {
-        crate::show_overlay(&self.0);
+        crate::show_overlay(&self.0, crate::island::Reason::Confirm);
     }
 
     fn voice_begin(&self, id: u64, turn_id: u64, titulo: &str) {

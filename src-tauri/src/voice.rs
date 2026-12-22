@@ -4,6 +4,7 @@
 //! Fluxo: "Spark" / segurar Ctrl+Espaço / botão → transcrição local → `engine::ask_text` →
 //! os deltas desse turno são falados frase a frase.
 
+use crate::island::{Appearance, Point};
 use crate::settings::{self, Settings};
 use serde::{Deserialize, Serialize};
 use spark_voice::{DeviceInUse, Voice, VoiceConfig, VoiceEvent};
@@ -509,7 +510,7 @@ fn on_voice_event(app: &AppHandle, ev: VoiceEvent) {
                     v.stop_speaking();
                 }
             }
-            crate::show_overlay(app);
+            crate::show_overlay(app, crate::island::Reason::Voice);
             h.set_status(app, VoiceState::Listening, None);
         }
         VoiceEvent::Listening => h.set_status(app, VoiceState::Listening, None),
@@ -871,7 +872,7 @@ pub fn listen_now(app: &AppHandle) -> Option<u64> {
     Some(session)
 }
 
-/// Começa a carregar o modelo de transcrição em segundo plano (overlay abriu / atalho pressionado).
+/// Começa a carregar o modelo de transcrição em segundo plano (ilha chamada / atalho pressionado).
 pub fn preload(app: &AppHandle) {
     if let Some(v) = hub(app).and_then(|h| h.voice()) {
         v.preload();
@@ -903,17 +904,40 @@ pub fn update_options(app: &AppHandle) -> (bool, bool) {
     })
 }
 
-/// Grava as opções de atualização (atômico), sem mexer nos dispositivos de áudio.
-pub fn save_update_options(app: &AppHandle, check: bool, install: bool) -> Result<(), String> {
+/// Muda um pedaço do `settings.json` (atômico), sob o lock: o resto fica como está.
+fn change_settings(app: &AppHandle, f: impl FnOnce(&mut Settings)) -> Result<(), String> {
     let h = hub(app).ok_or("O Spark ainda está iniciando.")?;
     let path = settings_path(app).ok_or("Sem pasta de dados para salvar as configurações.")?;
     let mut s = lock(&h.settings);
     let mut new = s.clone();
-    new.auto_update_check = check;
-    new.auto_update_install = install;
+    f(&mut new);
     settings::save(&path, &new)?;
     *s = new;
     Ok(())
+}
+
+/// Grava as opções de atualização, sem mexer no resto.
+pub fn save_update_options(app: &AppHandle, check: bool, install: bool) -> Result<(), String> {
+    change_settings(app, |s| {
+        s.auto_update_check = check;
+        s.auto_update_install = install;
+    })
+}
+
+/// Aparência da ilha e posição do mascote.
+pub fn island_settings(app: &AppHandle) -> (Appearance, Option<Point>) {
+    hub(app).map_or_else(Default::default, |h| {
+        let s = lock(&h.settings);
+        (s.appearance, s.mascot_position)
+    })
+}
+
+pub fn save_appearance(app: &AppHandle, appearance: Appearance) -> Result<(), String> {
+    change_settings(app, |s| s.appearance = appearance)
+}
+
+pub fn save_mascot_position(app: &AppHandle, position: Point) -> Result<(), String> {
+    change_settings(app, |s| s.mascot_position = Some(position))
 }
 
 /// Há uma interação por voz em curso (ouvindo, transcrevendo, falando ou conversa contínua)?
@@ -1042,11 +1066,8 @@ pub async fn set_settings(
     state: State<'_, VoiceHub>,
     settings: Settings,
 ) -> Result<(), String> {
-    // As opções de atualização têm comandos próprios (`set_update_options`).
-    let new = settings
-        .normalized()
-        .keep_update_options(&lock(&state.settings));
-    let check = new.clone();
+    let sent = settings.normalized();
+    let check = sent.clone();
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(id) = &check.output_device
             && !spark_voice::device_exists(false, id)
@@ -1068,8 +1089,14 @@ pub async fn set_settings(
     .map_err(|e| format!("falha ao validar os dispositivos: {e}"))??;
 
     let path = settings_path(&app).ok_or("Sem pasta de dados para salvar as configurações.")?;
-    settings::save(&path, &new)?;
-    let old = std::mem::replace(&mut *lock(&state.settings), new.clone());
+    // Atualizações e aparência têm comandos próprios. A mescla é feita aqui, sob o lock e depois da
+    // espera acima, para não desfazer o que mudou enquanto os dispositivos eram validados.
+    let (old, new) = {
+        let mut current = lock(&state.settings);
+        let new = sent.keep_update_options(&current).keep_island(&current);
+        settings::save(&path, &new)?;
+        (std::mem::replace(&mut *current, new.clone()), new)
+    };
     log::info!(
         "áudio: configurações salvas (saída={}, entrada={})",
         new.output_device.as_deref().unwrap_or("padrão do Windows"),
