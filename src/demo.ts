@@ -2,7 +2,7 @@
 // Exemplos: /?demo=listening   /?demo=panel&bg=light   /?demo=settings-audio   /?demo=rest&rest=line
 // Sequências com verificação (resultado em window.__seq): /?demo=seq-download, seq-settings, seq-confirm,
 // seq-transition, seq-error, seq-duplicates, seq-idle-error, seq-privacy, seq-persistent, seq-appearance,
-// seq-clip. `maxh=400` simula uma área útil baixa.
+// seq-clip, seq-card, seq-source. `maxh=400` simula uma área útil baixa.
 // Este módulo só é importado dentro de `if (import.meta.env.DEV)` em main.ts e não entra no build.
 import type { Appearance, RestMode } from "./island.js";
 import * as island from "./island-view.js";
@@ -85,7 +85,7 @@ function emit(event: string, payload: unknown): void {
 
 const commands: Record<string, Handler> = {
   engine_status: () => ({ state: "ready", model: "claude-sonnet", detail: null }),
-  voice_status: () => ({ state: "idle", detail: null }),
+  voice_status: () => ({ state: "idle", detail: null, conversation: false, error_source: null }),
   get_appearance: () => appearance,
   set_appearance: (a) => {
     appearance = a.appearance as Appearance;
@@ -531,6 +531,28 @@ async function seqPrivacy(): Promise<void> {
   await sleep(200);
   check("desligar de novo limpa a falha", !box.checked && status.hidden === true && !header.textContent?.includes("continua"), header.textContent);
 
+  // "Salvo" de outra origem com a Visão pendente
+  $<HTMLInputElement>("audio-output").value = "o2";
+  $("audio-output").dispatchEvent(new Event("change")); // limpa a falha do dispositivo, de lá de cima
+  await sleep(200);
+  const appear = (mode: string): void =>
+    document.querySelector<HTMLInputElement>(`input[name="rest-page"][value="${mode}"]`)?.click();
+  box.click(); // liga
+  await sleep(2200);
+  delays.set("set_appearance", 300);
+  appear("line"); // Aparência começa antes
+  hold("set_settings");
+  box.click(); // desliga a Visão
+  await sleep(700); // a Aparência termina primeiro
+  check("Aparência salva não diz Salvo com a Visão pendente", header.textContent !== "Salvo" && status.textContent === "Desligando…", header.textContent);
+  delays.delete("set_appearance");
+  appear("capsule"); // e outra, começada depois
+  await sleep(300);
+  check("nem uma Aparência começada depois", header.textContent !== "Salvo", header.textContent);
+  release("set_settings");
+  await sleep(200);
+  check("com tudo confirmado, Salvo", header.textContent === "Salvo" && status.hidden === true && !box.checked, header.textContent);
+
   // N2: gravação feita enquanto a leitura espera a fila
   closeSettings();
   await sleep(200);
@@ -589,6 +611,13 @@ async function seqPersistent(): Promise<void> {
   voice("error", false, "O microfone foi desconectado.", "input");
   await sleep(700);
   check("erro antigo de turno não esconde o aviso do microfone", $("sig-error").textContent === "O microfone foi desconectado.", $("sig-error").textContent);
+  const both = (): string => $("peek-error").textContent ?? "";
+  check("o erro do turno continua escrito junto do de voz", both().includes("Falha antiga do turno.") && both().includes("microfone") && $("error").textContent === both(), both());
+  await sleep(6000);
+  check("o erro do turno não volta à cápsula depois do aviso", shapeNow() === "rest", `${shapeNow()} ${$("sig-error").textContent}`);
+  voice("idle");
+  await sleep(200);
+  check("recuperado o microfone, a explicação do turno fica", both() === "Falha antiga do turno.", both());
 
   voice("idle");
   await sleep(2500);
@@ -672,6 +701,116 @@ async function seqClip(): Promise<void> {
   check("duplicata de pedido antigo é descartada", Boolean($("confirm-card").hidden));
 }
 
+// Invariante: cartão na tela e recorte aplicado => a trava começa e os botões destravam, venha de onde
+// vier e seja qual for o atraso do núcleo. Rodar também com movimento reduzido.
+async function seqCard(): Promise<void> {
+  const no = $<HTMLButtonElement>("confirm-no");
+  const tall = `${ANSWER}\n\n`.repeat(6);
+  let turn = 0;
+  let id = 60;
+  const conversationOf = async (text: string): Promise<void> => {
+    emit("spark://voice-turn", { turn_id: ++turn, text: QUESTION });
+    emit("spark://delta", { turn_id: turn, text });
+    emit("spark://done", { turn_id: turn, text, duration_ms: 10 });
+    emit("spark://overlay-shown", { reason: "text" });
+  };
+  const origins: [string, () => Promise<void> | void][] = [
+    ["painel alto", () => conversationOf(tall)],
+    ["painel baixo", () => conversationOf("Sim.")],
+    ["repouso", () => undefined],
+    ["cápsula ativa", () => voice("speaking")],
+    ["espiada", () => island.setHover(true)],
+    [
+      "outro cartão",
+      async () => {
+        emit("spark://confirm", confirmRequest(++id, { detalhe: "linha\n".repeat(8) }));
+        await sleep(400);
+      },
+    ],
+  ];
+  for (const latency of [0, 60, 450]) {
+    for (const [name, prepare] of origins) {
+      voice("idle");
+      island.collapse();
+      await sleep(500);
+      await prepare();
+      await sleep(700);
+      const before = Math.round($("island").getBoundingClientRect().height);
+      if (latency > 0) delays.set("island_layout", latency);
+      emit("spark://confirm", confirmRequest(++id));
+      // Pior caso: os dois tetos de 500 ms da entrada do cartão (quadros parados) mais os 700 ms da trava.
+      await sleep(latency * 2 + 2200);
+      const after = Math.round($("island").getBoundingClientRect().height);
+      check(`${name} → cartão, núcleo em ${latency} ms: destrava`, !no.disabled && document.activeElement === no, `${before} → ${after} px`);
+      delays.delete("island_layout");
+      emit("spark://confirm-end", { id, aprovado: false, motivo: "cancelado" });
+      await sleep(400);
+    }
+  }
+  // Outras ordens, sempre a partir do painel alto.
+  const orders: [string, () => Promise<void>][] = [
+    ["recorte recusado duas vezes", async () => {
+      refusals = 2;
+      emit("spark://confirm", confirmRequest(++id));
+    }],
+    ["troca de cartão com o anterior em voo", async () => {
+      delays.set("island_layout", 300);
+      emit("spark://confirm", confirmRequest(++id, { detalhe: "linha\n".repeat(8) }));
+      await sleep(100);
+      emit("spark://confirm", confirmRequest(++id));
+    }],
+    ["aparência reaplicada no meio", async () => {
+      delays.set("island_layout", 200);
+      emit("spark://confirm", confirmRequest(++id));
+      await sleep(50);
+      emit("spark://appearance", appearance);
+      await sleep(250);
+      emit("spark://appearance", appearance);
+    }],
+  ];
+  for (const [name, run] of orders) {
+    voice("idle");
+    island.collapse();
+    await sleep(500);
+    await conversationOf(tall);
+    await sleep(700);
+    await run();
+    await sleep(2400);
+    check(`${name}: destrava`, !no.disabled && document.activeElement === no);
+    delays.delete("island_layout");
+    emit("spark://confirm-end", { id, aprovado: false, motivo: "cancelado" });
+    await sleep(400);
+  }
+}
+
+// error_source: a saída perdida em repouso não encerra nem substitui um aviso de microfone. Sem
+// overlay-shown aqui, para nada contar como ação recente.
+async function seqSource(): Promise<void> {
+  const mic = "O microfone foi desconectado.";
+  const lost = "Saída de áudio desconectada";
+  voice("idle");
+  await sleep(200);
+  voice("error", false, mic, "input");
+  await sleep(1000);
+  voice("error", false, lost, "output");
+  await sleep(700);
+  check("saída silenciada não encerra o aviso do microfone", shapeNow() === "active" && $("signal").dataset.signal === "error", shapeNow());
+  check("nem o substitui", $("sig-error").textContent === mic && $("peek-error").textContent === mic, $("sig-error").textContent);
+  await sleep(5000);
+  check("o aviso dura os mesmos 6 s", shapeNow() === "rest", shapeNow());
+  voice("error", false, `${lost} (de novo)`, "output");
+  await sleep(500);
+  check("depois do aviso o problema do microfone segue escrito", $("peek-error").textContent === mic && shapeNow() === "rest", $("peek-error").textContent);
+  voice("idle"); // o microfone voltou
+  await sleep(300);
+  voice("error", false, lost, "output");
+  await sleep(700);
+  check("sem problema de microfone, a saída fica só escrita", shapeNow() === "rest" && $("peek-error").textContent === lost, `${shapeNow()} ${$("peek-error").textContent}`);
+  voice("error", false, mic, "input");
+  await sleep(700);
+  check("microfone depois da saída avisa", shapeNow() === "active" && $("sig-error").textContent === mic, $("sig-error").textContent);
+}
+
 const SEQUENCES: Record<string, () => Promise<void>> = {
   "seq-download": seqDownload,
   "seq-settings": seqSettings,
@@ -684,6 +823,8 @@ const SEQUENCES: Record<string, () => Promise<void>> = {
   "seq-persistent": seqPersistent,
   "seq-appearance": seqAppearance,
   "seq-clip": seqClip,
+  "seq-card": seqCard,
+  "seq-source": seqSource,
 };
 
 export async function start(): Promise<void> {

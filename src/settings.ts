@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { hideFeedback, holdError, releaseError, showFeedback } from "./feedback.js";
+import { hideFeedback, saveFinished, saveStarted, showFeedback } from "./feedback.js";
 import { isFreshRead, queueWrite, withPending, type Write } from "./state.js";
 import { checkNow, describe, onUpdate, type UpdateStatus } from "./updates.js";
 
@@ -211,21 +211,17 @@ function write(field: keyof AudioSettings, patch: Partial<AudioSettings>, send: 
   writeGen++;
   queue = queueWrite<AudioSettings, SettingsWrite>(queue, { field, patch, send }, first);
   if (field === "screen_vision") visionError = "";
-  releaseError(field);
-  hideFeedback();
+  saveStarted(field);
   renderControls();
   void drain();
 }
 
-function saveFailed(w: SettingsWrite, err: unknown): void {
-  if (queue.some((next) => next.field === w.field)) return; // há um valor mais novo para este campo
-  let message = errorText(err);
-  if (w.field === "screen_vision") {
-    const still = `A captura de tela continua ${settings.screen_vision ? "ligada" : "desligada"}`;
-    visionError = `Não foi possível ${w.patch.screen_vision === true ? "ligar" : "desligar"}. ${still}. (${message})`;
-    message = still; // no cabeçalho cabe pouco: o motivo fica no cartão da Visão
-  }
-  holdError(w.field, message);
+// Texto da falha no cabeçalho. O da Visão diz o estado real; lá cabe pouco, e o motivo fica no cartão.
+function failureText(w: SettingsWrite, err: unknown): string {
+  if (w.field !== "screen_vision") return errorText(err);
+  const still = `A captura de tela continua ${settings.screen_vision ? "ligada" : "desligada"}`;
+  visionError = `Não foi possível ${w.patch.screen_vision === true ? "ligar" : "desligar"}. ${still}. (${errorText(err)})`;
+  return still;
 }
 
 async function drain(): Promise<void> {
@@ -234,21 +230,19 @@ async function drain(): Promise<void> {
     const w = queue[0];
     queue = queue.slice(1);
     sending = w;
-    let ok = false;
+    let failure: unknown = null;
     try {
       await w.send();
       settings = { ...settings, ...w.patch };
-      ok = true;
     } catch (err) {
-      saveFailed(w, err);
+      failure = err;
     }
     sending = null;
-    renderControls(); // o que falhou volta ao estado real
-    if (ok) {
-      releaseError(w.field);
-      // Só com a fila vazia: antes disso "Salvo" poderia parecer da alteração que ainda não foi.
-      if (queue.length === 0) showFeedback("Salvo", "ok");
+    // Com um valor mais novo do mesmo campo na fila, o desfecho que vale é o dele.
+    if (!queue.some((next) => next.field === w.field)) {
+      saveFinished(w.field, failure === null ? null : failureText(w, failure));
     }
+    renderControls(); // o que falhou volta ao estado real
   }
   for (const resolve of idleWaiters.splice(0)) resolve();
 }

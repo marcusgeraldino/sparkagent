@@ -9,8 +9,11 @@ function node(): HTMLElement {
   return el;
 }
 
-// Falhas de gravação ficam até o mesmo campo ser mudado de novo: o sucesso de outro não as cobre.
-const held = new Map<string, string>();
+// Cada origem de gravação (um campo das configurações ou a aparência) avisa quando começa e quando
+// termina. "Salvo" só sai sem nada a caminho nem falha em aberto, venham de onde vierem; uma falha fica
+// escrita até a mesma origem gravar de novo.
+const pending = new Set<string>();
+const failed = new Map<string, string>();
 
 function paint(text: string, kind: "ok" | "error"): void {
   if (timer !== undefined) clearTimeout(timer);
@@ -27,25 +30,31 @@ function paint(text: string, kind: "ok" | "error"): void {
   }
 }
 
+// Retorno de ações que não gravam (teste de som, lista, atualização).
 export function showFeedback(text: string, kind: "ok" | "error"): void {
-  if (kind === "ok" && held.size > 0) return;
+  if (kind === "ok" && failed.size > 0) return;
   paint(text, kind);
 }
 
-export function holdError(key: string, text: string): void {
-  held.delete(key);
-  held.set(key, text);
-  paint(text, "error");
+export function saveStarted(origin: string): void {
+  pending.add(origin);
+  failed.delete(origin);
+  hideFeedback();
 }
 
-export function releaseError(key: string): void {
-  if (held.delete(key)) hideFeedback();
+export function saveFinished(origin: string, error: string | null): void {
+  pending.delete(origin);
+  if (error !== null) {
+    failed.delete(origin);
+    failed.set(origin, error);
+    paint(error, "error");
+  } else if (pending.size === 0 && failed.size === 0) paint("Salvo", "ok");
 }
 
 export function hideFeedback(): void {
   if (timer !== undefined) clearTimeout(timer);
   timer = undefined;
   node().textContent = "";
-  const last = Array.from(held.values()).pop();
+  const last = Array.from(failed.values()).pop();
   if (last !== undefined) paint(last, "error");
 }

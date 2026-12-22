@@ -175,6 +175,28 @@ eq("pedido novo passa", isStaleConfirm(8, 7), false);
 // Erro repetido (achado 6)
 eq("mesma mensagem, nova ocorrência", errorKey(1, "x") !== errorKey(2, "x"), true);
 
+// "Salvo" só sem nada a caminho nem falha em aberto, venha de onde vier (feedback.ts, com um DOM mínimo).
+const line = { textContent: "", className: "" };
+Object.assign(globalThis, {
+  document: { getElementById: () => line },
+  window: { setTimeout: () => 1 },
+});
+const { saveStarted, saveFinished, showFeedback, hideFeedback } = await import("./feedback.ts");
+saveStarted("screen_vision");
+saveStarted("appearance");
+saveFinished("appearance", null);
+eq("outra origem não diz Salvo com a Visão pendente", line.textContent, "");
+saveFinished("screen_vision", "a captura continua ligada");
+eq("falha escrita", line.textContent, "a captura continua ligada");
+saveStarted("wake_display");
+saveFinished("wake_display", null);
+showFeedback("Lista atualizada", "ok");
+hideFeedback();
+eq("sucesso de outra origem não cobre a falha", line.textContent, "a captura continua ligada");
+saveStarted("screen_vision");
+saveFinished("screen_vision", null);
+eq("a mesma origem limpa e confirma", line.textContent, "Salvo");
+
 if (failures > 0) {
   console.error(`${failures} falha(s)`);
   throw new Error("testes falharam");

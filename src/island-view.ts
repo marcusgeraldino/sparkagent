@@ -26,8 +26,6 @@ import {
 } from "./island.js";
 
 const SIZE_MS = 300; // igual a --t-size no CSS
-// Recorte do cartão recusado ou com falha: novas tentativas, com este intervalo entre elas.
-const CARD_RETRY_MS = [150, 400, 900];
 const PRESENT_MS = 500; // teto para a entrada do cartão (atraso + esmaecimento do CSS)
 const FADE_MS = 160; // tempo até esconder a camada que saiu
 
@@ -83,10 +81,6 @@ let restMode: RestMode = DEFAULT_APPEARANCE.rest_mode;
 let panelOpen = false;
 let confirmOn = false;
 let confirmId: number | null = null; // pedido pendente no cartão (null na linha de resultado)
-let presentingId: number | null = null;
-let cardApplied: number | null = null; // pedido cujo cartão o núcleo já recortou
-let cardTries = 0; // pedidos de recorte do cartão atual
-let cardTimer: number | undefined;
 let requestNo = 0; // número do último island_layout pedido
 let savedFocus: HTMLElement | null = null; // foco do painel antes do cartão
 let restoreFocus = false;
@@ -169,9 +163,7 @@ export function setConfirm(on: boolean, id: number | null = null): void {
     hoverOn = false;
   }
   if (id !== confirmId) {
-    cardTries = 0;
-    clearTimeout(cardTimer);
-    cardTimer = undefined;
+    resetCardTries();
     forceLayout = true;
     targetKey = "";
   }
@@ -179,7 +171,6 @@ export function setConfirm(on: boolean, id: number | null = null): void {
   confirmOn = on;
   confirmId = id;
   if (ended) {
-    presentingId = null;
     // Em segundo plano o painel não volta: o núcleo manda spark://island-rest logo após o confirm-end.
     restoreFocus = panelOpen;
   }
@@ -226,7 +217,7 @@ export function collapse(): void {
 export function setRestMode(a: Appearance): void {
   restMode = a.rest_mode;
   rootEl.style.setProperty("--mascot-opacity", String(a.mascot_opacity));
-  cardTries = 0; // origem ou área novas: o cartão ganha outras tentativas
+  resetCardTries(); // origem ou área novas: o cartão ganha outras tentativas
   forceLayout = true;
   targetKey = "";
   recompute();
@@ -260,7 +251,8 @@ export interface IslandContent {
   answer: string;
   canStop: boolean;
   downloadPct: number | null; // null = indeterminado
-  errorText: string;
+  errorText: string; // peek
+  noticeText: string; // aviso curto da cápsula
 }
 
 let lastLabel = "";
@@ -277,7 +269,7 @@ export function setContent(c: IslandContent): void {
   peekA.hidden = c.answer === "";
   peekHint.hidden = hasTurn || c.errorText !== "";
   peekStop.hidden = !c.canStop;
-  sigError.textContent = c.errorText;
+  sigError.textContent = c.noticeText;
   if (c.downloadPct === null) {
     sigPct.textContent = "";
     sigFill.style.transform = "scaleX(0.35)";
@@ -413,44 +405,42 @@ function forgetRequest(no: number): void {
   targetKey = "";
 }
 
-// Pede o tamanho ao núcleo. As chamadas saem em fila, então a última a ser pedida é a última a chegar.
-function callLayout(s: Shape, size: Size): Promise<void> {
-  lastWindow = size;
-  sentShape = s;
-  const id = s === "confirm" ? confirmId : null;
-  if (id !== null) cardTries++;
-  const no = ++requestNo;
-  zoneEl.style.width = `${size.w}px`;
-  zoneEl.style.height = `${size.h}px`;
-  const p = layoutChain
-    .then(() => invoke<Layout>("island_layout", { shape: s, width: size.w, height: size.h, confirmId: id }))
-    .then(
-      (l) => {
-        const n = normalizeLayout(l);
-        if (n === null) {
-          forgetRequest(no);
-          return;
-        }
-        applyOrigin(n);
-        applyArea(n);
-        if (n.applied === false) {
-          forgetRequest(no);
-          return;
-        }
-        appliedWindow = size;
-        if (id !== null) cardApplied = id;
-      },
-      (err: unknown) => {
-        console.error("island_layout falhou:", err);
-        forgetRequest(no);
-      },
-    );
-  layoutChain = p;
-  return p;
+// ---- cartão de confirmação: recorte e apresentação ----
+// Tudo o que decide quando a trava de segurança começa está aqui. O cartão está apresentado quando está
+// desenhado E recortado. As duas coisas acontecem em qualquer ordem (crescer recorta antes de desenhar,
+// encolher desenha antes), então `presentCard` é chamada nas duas: ao desenhar a forma e a cada recorte
+// aplicado. Repetir é inofensivo: a trava só começa uma vez.
+
+// Recorte recusado ou com falha: novas tentativas, com este intervalo entre elas.
+const CARD_RETRY_MS = [150, 400, 900];
+let cardApplied: number | null = null; // pedido cujo cartão o núcleo já recortou
+let cardTries = 0; // pedidos de recorte do cartão atual
+let cardTimer: number | undefined;
+
+function resetCardTries(): void {
+  cardTries = 0;
+  clearTimeout(cardTimer);
+  cardTimer = undefined;
 }
 
-// O cartão pendente ainda não foi recortado: tenta de novo um número limitado de vezes. Enquanto isso os
-// botões seguem travados; Esc continua recusando.
+function cardOnScreen(id: number): boolean {
+  return id === confirmId && shape === "confirm" && cardApplied === id;
+}
+
+// Espera o fim da entrada do cartão e confere de novo antes de avisar.
+async function presentCard(): Promise<void> {
+  const id = confirmId;
+  if (id === null || !cardOnScreen(id)) return;
+  await settled(layers.confirm, ["opacity"], PRESENT_MS);
+  await settled(islandEl, SIZE_PROPS, PRESENT_MS);
+  if (cardOnScreen(id)) hooks.onConfirmShown?.(id);
+}
+
+// Tentativas esgotadas: os botões seguem travados (Esc continua recusando) e não se insiste a cada atualização.
+function cardGaveUp(): boolean {
+  return cardApplied !== confirmId && cardTries > CARD_RETRY_MS.length;
+}
+
 function retryCard(): void {
   if (cardTimer !== undefined || cardTries > CARD_RETRY_MS.length) return;
   cardTimer = window.setTimeout(() => {
@@ -460,6 +450,47 @@ function retryCard(): void {
     targetKey = "";
     recompute();
   }, CARD_RETRY_MS[Math.max(0, cardTries - 1)]);
+}
+
+// ---- recorte ----
+
+// Pede o tamanho ao núcleo. As chamadas saem em fila, então a última a ser pedida é a última a chegar.
+function callLayout(s: Shape, size: Size): Promise<unknown> {
+  const id = s === "confirm" ? confirmId : null;
+  if (id !== null) {
+    if (cardGaveUp()) return layoutChain;
+    cardTries++;
+  }
+  lastWindow = size;
+  sentShape = s;
+  const no = ++requestNo;
+  zoneEl.style.width = `${size.w}px`;
+  zoneEl.style.height = `${size.h}px`;
+  const failed = (): void => {
+    forgetRequest(no);
+    if (id !== null) retryCard();
+  };
+  layoutChain = layoutChain
+    .then(() => invoke<Layout>("island_layout", { shape: s, width: size.w, height: size.h, confirmId: id }))
+    .then(
+      (l) => {
+        const n = normalizeLayout(l);
+        if (n === null) return failed();
+        applyOrigin(n);
+        applyArea(n);
+        if (n.applied === false) return failed();
+        appliedWindow = size;
+        if (id !== null) {
+          cardApplied = id;
+          void presentCard();
+        }
+      },
+      (err: unknown) => {
+        console.error("island_layout falhou:", err);
+        failed();
+      },
+    );
+  return layoutChain;
 }
 
 function applyVisual(s: Shape, g: Geometry, signal: Signal | null): void {
@@ -495,13 +526,7 @@ function applyVisual(s: Shape, g: Geometry, signal: Signal | null): void {
     }
   }
   if (prev !== s) hooks.onShape?.(s);
-}
-
-// Avisa quando o cartão do pedido atual terminou de entrar.
-async function present(id: number): Promise<void> {
-  await settled(layers.confirm, ["opacity"], PRESENT_MS);
-  await settled(islandEl, SIZE_PROPS, PRESENT_MS);
-  if (confirmId === id && shape === "confirm" && cardApplied === id) hooks.onConfirmShown?.(id);
+  if (s === "confirm") void presentCard();
 }
 
 function focusPanel(): void {
@@ -570,24 +595,15 @@ async function transition(): Promise<void> {
   // Mesmo tamanho, mas forma ou pedido novo: o núcleo precisa saber.
   if (plan.grow === null && plan.shrink === null && (forceLayout || s !== sentShape)) plan.grow = win;
   forceLayout = false;
-  // Cartão recusado até o fim das tentativas: não insiste a cada atualização.
-  const gaveUp = s === "confirm" && confirmId !== null && cardApplied !== confirmId && cardTries > CARD_RETRY_MS.length;
-  if (plan.grow !== null && !gaveUp) void callLayout(s, plan.grow);
+  if (plan.grow !== null) void callLayout(s, plan.grow);
   // Espera também um crescimento pedido por uma sequência anterior e ainda em voo.
   await layoutChain;
   if (mine !== seq) return;
   applyVisual(s, g, signal);
   if (s === "panel") focusPanel();
-  if (s === "confirm" && confirmId !== null) {
-    if (cardApplied !== confirmId) retryCard();
-    else if (presentingId !== confirmId) {
-      presentingId = confirmId;
-      void present(confirmId);
-    }
-  }
   await settled(islandEl, SIZE_PROPS, SIZE_MS + 80);
   if (mine !== seq) return;
-  if (plan.shrink !== null && !gaveUp) {
+  if (plan.shrink !== null) {
     await callLayout(s, plan.shrink);
     if (mine !== seq) return;
   }

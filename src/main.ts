@@ -144,6 +144,7 @@ interface Session {
   answer: string;
   errorMsg: string | null;
   errorSeq: number; // muda a cada ocorrência, para a ilha mostrar de novo um erro repetido
+  errorInCapsule: boolean; // o erro do turno ainda é o aviso da cápsula (um de voz mais novo o tira de lá)
   confirm: PendingConfirm | null; // cartão de confirmação aberto (só um por vez)
 }
 
@@ -172,12 +173,14 @@ const session: Session = {
   answer: "",
   errorMsg: null,
   errorSeq: 0,
+  errorInCapsule: false,
   confirm: null,
 };
 
 function setError(message: string): void {
   session.errorMsg = message;
   session.errorSeq++;
+  session.errorInCapsule = true;
 }
 
 // Houve download de voz nesta execução: se a voz cair depois, o motivo aparece.
@@ -237,13 +240,17 @@ function endVoiceNotice(): void {
 function startVoiceNotice(): void {
   endVoiceNotice();
   session.errorSeq++; // nova ocorrência, mesmo com o mesmo texto
-  session.errorMsg = null; // um erro de turno antigo não toma o lugar do aviso
+  // O aviso mais novo ocupa a cápsula; a mensagem do turno continua no painel e no peek.
+  session.errorInCapsule = false;
   voiceNoticeUntil = Date.now() + ERROR_MS;
   voiceNoticeTimer = window.setTimeout(render, ERROR_MS + 20);
 }
 
 // Todo status de voz passa por aqui (evento ou leitura inicial).
-function takeVoiceStatus(next: VoiceStatus): void {
+function takeVoiceStatus(status: VoiceStatus): void {
+  // Voz que caiu depois de um download é um erro de voz como os outros (não toma o lugar do erro do turno).
+  const lost = status.state === "off" && downloadSeen && status.detail !== null;
+  const next: VoiceStatus = lost ? { ...status, state: "error" } : status;
   const previous = session.voice;
   const before = previous?.state;
   if (next.state !== "error") {
@@ -257,25 +264,33 @@ function takeVoiceStatus(next: VoiceStatus): void {
       session.confirm !== null ||
       island.isPanelOpen() ||
       performance.now() - lastActionAt < RECENT_ACTION_MS;
-    if (isIdleOutputError(next.error_source, before, inUse)) endVoiceNotice();
-    else startVoiceNotice();
+    if (!isIdleOutputError(next.error_source, before, inUse)) startVoiceNotice();
+    else if (previous !== null && previous.state === "error" && previous.error_source === "input") {
+      // A saída silenciada não encerra nem substitui o problema do microfone, que continua valendo.
+      session.voice = { ...previous, conversation: next.conversation };
+      session.voiceRejected = null;
+      return;
+    } else endVoiceNotice();
   }
   session.voice = next;
   session.voiceRejected = null;
 }
 
-function currentIndicator(skipVoiceError = false): Indicator {
+// O que o painel e o peek mostram (`capsule` falso) ou o que a cápsula mostraria: sem aviso novo, ela
+// segue como se o erro de voz não existisse, e sem o erro de turno que um aviso mais novo substituiu.
+function currentIndicator(capsule = false): Indicator {
+  const notice = Date.now() < voiceNoticeUntil;
   return indicator(
     {
-      errorMsg: session.errorMsg,
+      errorMsg: capsule && !session.errorInCapsule ? null : session.errorMsg,
       confirm: session.confirm !== null,
       engine: session.engine,
       voice: voiceView(),
       turnActive: session.turnActive,
       tool: session.tool,
-      voiceNotice: Date.now() < voiceNoticeUntil,
+      voiceNotice: notice,
     },
-    skipVoiceError,
+    capsule && !notice,
   );
 }
 
@@ -289,8 +304,7 @@ function render(): void {
   const nearBottom = answerEl.scrollHeight - answerEl.scrollTop - answerEl.clientHeight < 48;
 
   const i = currentIndicator();
-  // Sem aviso novo, a cápsula e o mascote em repouso seguem como se o erro de voz não existisse.
-  const calm = Date.now() < voiceNoticeUntil ? i : currentIndicator(true);
+  const calm = currentIndicator(true); // cápsula e mascote em repouso
   renderNodal(i.kind, calm.kind, session.tool);
   statusEl.className = `status kind-${i.kind}`;
   statusEl.title = i.title;
@@ -333,7 +347,7 @@ function render(): void {
   const settingsOpen = isSettingsOpen();
   // Erro sem turno (motor ou voz) também aparece escrito, não só no rótulo de estado.
   const failed = i.kind === "error" || session.engine?.state === "unavailable";
-  const problem = session.errorMsg ?? (failed ? i.title : "");
+  const problem = turnProblem() || (failed ? i.title : "");
   emptyEl.hidden = hasTurn || problem !== "" || settingsOpen;
   turnEl.hidden = (!hasTurn && problem === "") || settingsOpen;
   questionEl.hidden = !hasTurn;
@@ -351,10 +365,17 @@ function render(): void {
   syncIsland(i, calm, first);
 }
 
+// Erro de turno e voz indisponível aparecem juntos: um não apaga nem substitui o outro.
+function turnProblem(): string {
+  if (session.errorMsg === null) return "";
+  const v = voiceView();
+  return [session.errorMsg, v.state === "error" ? v.detail : null].filter(Boolean).join("\n");
+}
+
 // Entrega à ilha o que ela mostra em `active` e `peek` e o que decide a forma.
 function syncIsland(i: Indicator, calm: Indicator, download: ModelEvent | undefined): void {
   const signal = signalFromKind(calm.kind, download !== undefined);
-  const errorText = indicatorReason(i);
+  const noticeText = indicatorReason(calm);
   let downloadPct: number | null = null;
   if (download !== undefined && download.total !== null && download.total > 0) {
     downloadPct = Math.min(100, Math.floor((download.downloaded / download.total) * 100));
@@ -366,10 +387,11 @@ function syncIsland(i: Indicator, calm: Indicator, download: ModelEvent | undefi
     answer: session.answer,
     canStop: isVoiceBusy(voiceView().state) || canStopVoice(),
     downloadPct,
-    errorText,
+    errorText: turnProblem() || indicatorReason(i),
+    noticeText,
   });
   island.setConfirm(session.confirm !== null || !confirmResultEl.hidden, session.confirm?.req.id ?? null);
-  island.setSignal(signal, errorKey(session.errorSeq, errorText));
+  island.setSignal(signal, errorKey(session.errorSeq, noticeText));
 }
 
 // Roteia um evento de turno. `apply` só muta o estado da sessão.
@@ -494,7 +516,8 @@ async function cancelVoice(): Promise<void> {
   try {
     await invoke("voice_cancel");
   } catch (err) {
-    setError(errorText(err));
+    console.error("voice_cancel falhou:", err);
+    if (session.errorMsg === null) setError(errorText(err)); // não substitui o erro do turno
   }
   render();
 }
@@ -805,7 +828,6 @@ async function subscribe(): Promise<void> {
       // evento que só muda `conversation` não mexe em nada.
       if (state !== before && (state === "listening" || state === "transcribing")) closeSettings();
       if (state === "listening" && before !== "listening") session.errorMsg = null; // erro antigo não esconde a escuta
-      if (state === "off" && before !== "off" && downloadSeen && e.payload.detail !== null) setError(e.payload.detail);
       if (e.payload.state !== "listening") {
         smoothLevel = 0;
         paintLevel();

@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { type Appearance, DEFAULT_APPEARANCE, type RestMode, clampOpacity, normalizeAppearance } from "./island.js";
-import { holdError, releaseError, showFeedback } from "./feedback.js";
+import { saveFinished, saveStarted } from "./feedback.js";
 import { initialRead } from "./state.js";
 
 // Aparência em repouso: seletor rápido do painel, página Aparência das configurações e sincronia com o núcleo
@@ -97,20 +97,19 @@ export function getAppearance(): Appearance {
   return appearance;
 }
 
-// Erro aparece onde o usuário está: no seletor rápido e no cabeçalho das configurações.
-function showSaveError(text: string): void {
+// Erro aparece onde o usuário está: no seletor rápido (e no cabeçalho das configurações, por feedback.ts).
+function showQuickError(text: string): void {
   const quick = byId<HTMLElement>("aq-error");
   quick.textContent = text;
   quick.hidden = text === "";
-  if (text !== "") holdError("appearance", text);
-  else releaseError("appearance");
 }
 
 // Aplica na hora e grava em seguida; ajustes feitos durante a gravação são agrupados e o último sempre vai.
 function change(next: Appearance): void {
   edited = true;
   apply(next);
-  showSaveError("");
+  showQuickError("");
+  saveStarted("appearance");
   queued = appearance;
   void flush();
 }
@@ -118,22 +117,25 @@ function change(next: Appearance): void {
 async function flush(): Promise<void> {
   if (saving) return;
   saving = true;
+  let failure: string | null = null;
   while (queued !== null) {
     const target: Appearance = queued;
     queued = null;
+    failure = null;
     try {
       await invoke("set_appearance", { appearance: target });
       confirmed = target;
       saved = true;
-      if (queued === null) showFeedback("Salvo", "ok");
     } catch (err) {
       if (queued !== null) continue; // há um valor mais novo para tentar
       apply(confirmed);
       rootEl.style.setProperty("--mascot-opacity", String(confirmed.mascot_opacity));
-      showSaveError(`Não foi possível salvar: ${errorText(err)}`);
+      failure = `Não foi possível salvar: ${errorText(err)}`;
     }
   }
   saving = false;
+  showQuickError(failure ?? "");
+  saveFinished("appearance", failure);
 }
 
 export async function initAppearance(cb: (a: Appearance) => void): Promise<void> {

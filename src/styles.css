@@ -679,6 +679,7 @@ html[data-oy="bottom"] .layer {
   animation: blink 1s steps(2, start) infinite;
 }
 .error-box {
+  white-space: pre-line;
   margin-top: 10px;
   padding: 10px 12px;
   border-radius: 8px;
