@@ -49,6 +49,7 @@ fn lista_as_ferramentas() {
         nomes,
         [
             "abrir_app",
+            "buscar_conversas",
             "definir_volume",
             "encerrar_conversa",
             "esquecer",

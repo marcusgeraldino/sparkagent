@@ -45,6 +45,20 @@ pub struct EsquecerArgs {
     pub numero: u64,
 }
 
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct BuscarConversasArgs {
+    /// Palavras-chave do assunto, sem frases inteiras (ex.: "filme ficção científica"). Omita para ver tudo
+    /// de um período.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub termos: Option<String>,
+    /// Primeiro dia, AAAA-MM-DD.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub de: Option<String>,
+    /// Último dia (incluído), AAAA-MM-DD.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ate: Option<String>,
+}
+
 /// Tamanho máximo de um fato (o núcleo confere de novo).
 const MAX_FATO: usize = 200;
 
@@ -197,6 +211,21 @@ impl Spark {
         mudar_memoria(confirm::Acao::Esquecer, entrada).await
     }
 
+    #[tool(
+        description = "Procura nas conversas antigas do usuário com você (até 90 dias) e devolve trechos com data. \
+            Use quando ele se referir a algo conversado antes que não está nesta conversa (\"o que falamos \
+            ontem?\", \"aquela receita que você passou\"). A busca é por palavras, não por significado: se não \
+            achar, tente uma vez com sinônimos. Não use para perguntas que não dependem do passado."
+    )]
+    async fn buscar_conversas(
+        &self,
+        Parameters(args): Parameters<BuscarConversasArgs>,
+    ) -> Result<String, String> {
+        let entrada = serde_json::to_value(&args).unwrap_or_default();
+        let r = confirm::pedir(&Confirmacao::de_busca(entrada)).await?;
+        r.texto.ok_or("A busca não devolveu nada.".into())
+    }
+
     // O efeito acontece no núcleo do Spark: ele observa a chamada desta ferramenta no stream do
     // Claude e, ao fim da resposta, para de ouvir. Aqui só confirmamos.
     #[tool(
@@ -216,7 +245,7 @@ impl ServerHandler for Spark {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("spark", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Ferramentas do PC do usuário: abrir programas, controlar o volume, ver a tela, guardar fatos na memória e encerrar a conversa por voz.",
+                "Ferramentas do PC do usuário: abrir programas, controlar o volume, ver a tela, guardar fatos na memória, procurar em conversas antigas e encerrar a conversa por voz.",
             )
     }
 }

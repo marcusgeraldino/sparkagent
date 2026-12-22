@@ -2,9 +2,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { saveFinished, saveStarted, showFeedback } from "./feedback.js";
 
 // Página "Memória": os fatos que o Spark guardou, com um botão para apagar cada um. Ligar e desligar entra na
-// fila das outras configurações (settings.ts).
+// fila das outras configurações (settings.ts). Embaixo, o histórico das conversas: quanto há e apagar.
 
 type Fact = { id: number; text: string; created: string };
+type HistoryInfo = { count: number; since: string | null };
 
 function byId<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -95,7 +96,51 @@ function setConfirming(on: boolean): void {
   render();
 }
 
+// ---- histórico das conversas ----
+
+const historyInfoEl = byId<HTMLElement>("history-info");
+const historyBtn = byId<HTMLButtonElement>("history-clear");
+let historySeq = 0;
+
+function setHistoryConfirming(on: boolean): void {
+  historyBtn.dataset.confirming = String(on);
+  historyBtn.textContent = on ? "Apagar mesmo?" : "Apagar histórico";
+}
+
+export async function loadHistory(): Promise<void> {
+  const mine = ++historySeq;
+  try {
+    const { count, since } = await invoke<HistoryInfo>("history_info");
+    if (mine !== historySeq) return;
+    historyInfoEl.textContent =
+      count === 0 ? "Nenhuma conversa guardada." : `${count} ${count === 1 ? "pergunta guardada" : "perguntas guardadas"} desde ${since}.`;
+    historyBtn.disabled = count === 0;
+  } catch (err) {
+    if (mine !== historySeq) return;
+    historyInfoEl.textContent = errorText(err);
+    historyBtn.disabled = false; // ilegível também pode ser apagado
+  }
+}
+
+async function clearHistory(): Promise<void> {
+  setHistoryConfirming(false);
+  saveStarted("history-files");
+  let failure: string | null = null;
+  try {
+    await invoke("history_clear");
+  } catch (err) {
+    failure = errorText(err);
+  }
+  saveFinished("history-files", failure);
+  await loadHistory();
+}
+
 export function initMemory(): void {
+  historyBtn.addEventListener("click", () => {
+    if (historyBtn.dataset.confirming === "true") void clearHistory();
+    else setHistoryConfirming(true);
+  });
+  historyBtn.addEventListener("blur", () => setHistoryConfirming(false));
   clearBtn.addEventListener("click", () => {
     if (confirming) void remove("memory_clear");
     else setConfirming(true);

@@ -24,6 +24,8 @@ pub struct Settings {
     pub screen_vision: bool,
     /// Memória entre conversas (`memory.rs`). Padrão: ligada; desligar não apaga os fatos.
     pub memory: bool,
+    /// Histórico das conversas (`history.rs`). Padrão: desligado; desligar não apaga o que já foi guardado.
+    pub history: bool,
     /// Verificar atualizações sozinho (ao iniciar e a cada 24 h). Padrão: ligado.
     pub auto_update_check: bool,
     /// Instalar sem perguntar, só com o Spark ocioso e fora de uso. Padrão: desligado.
@@ -46,6 +48,7 @@ impl Default for Settings {
             wake_display: true,
             screen_vision: false,
             memory: true,
+            history: false,
             auto_update_check: true,
             auto_update_install: false,
             appearance: Appearance::default(),
@@ -92,6 +95,7 @@ pub struct SettingsPatch {
     pub wake_display: Option<bool>,
     pub screen_vision: Option<bool>,
     pub memory: Option<bool>,
+    pub history: Option<bool>,
 }
 
 impl SettingsPatch {
@@ -119,6 +123,7 @@ impl SettingsPatch {
         new.wake_display = self.wake_display.unwrap_or(new.wake_display);
         new.screen_vision = self.screen_vision.unwrap_or(new.screen_vision);
         new.memory = self.memory.unwrap_or(new.memory);
+        new.history = self.history.unwrap_or(new.history);
         new
     }
 }
@@ -324,6 +329,8 @@ mod tests {
         std::fs::write(&p, "{}").unwrap();
         let s = load(&p);
         assert!(s.memory, "arquivo antigo: ligada");
+        assert!(!s.history, "histórico: só se o usuário ligar");
+        assert!(patch(r#"{"history":true}"#).apply(&s).history);
         let s = patch(r#"{"memory":false}"#).apply(&s);
         assert!(!s.memory && !patch("{}").apply(&s).memory);
     }

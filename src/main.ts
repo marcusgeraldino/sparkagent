@@ -45,7 +45,7 @@ type VoiceLevelEvent = { level: number };
 type VoiceTurnEvent = { turn_id: number; text: string };
 
 // Confirmação de ação sensível (contrato com o núcleo, ver docs/ARCHITECTURE.md).
-type ConfirmAction = "abrir_url" | "abrir_app" | "abrir_pasta" | "abrir_configuracoes" | "definir_volume" | "ver_tela" | "lembrar" | "esquecer";
+type ConfirmAction = "abrir_url" | "abrir_app" | "abrir_pasta" | "abrir_configuracoes" | "definir_volume" | "ver_tela" | "lembrar" | "esquecer" | "buscar_conversas";
 type ConfirmRequest = {
   id: number;
   turn_id: number;

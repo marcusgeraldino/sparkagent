@@ -2,7 +2,7 @@
 //! executa um turno por vez e emite os eventos `spark://*` do contrato.
 
 mod claude_path;
-mod clock;
+pub(crate) mod clock;
 pub(crate) mod config;
 mod job;
 pub(crate) mod parser;
@@ -659,15 +659,17 @@ impl Inner {
             self.kick_warm();
         }
         let (turn_id, io, signals, token, first) = started?;
-        let mut text = clock::with_clock(&text);
+        let question = text;
+        let mut text = clock::with_clock(&question);
         if first {
             // Começo de conversa: o processo ainda não conhece a memória.
             text.insert_str(0, &crate::memory::block(&self.app));
         }
         let me = self.clone();
-        tauri::async_runtime::spawn(
-            async move { me.run_turn(turn_id, io, signals, token, text).await },
-        );
+        tauri::async_runtime::spawn(async move {
+            me.run_turn(turn_id, io, signals, token, question, text)
+                .await
+        });
         Ok(turn_id)
     }
 
@@ -677,6 +679,7 @@ impl Inner {
         mut io: Io,
         signals: TurnSignals,
         token: Option<String>,
+        question: String,
         text: String,
     ) {
         let started = Instant::now();
@@ -686,6 +689,10 @@ impl Inner {
         // O turno acabou (qualquer desfecho): confirmação pendente = negada; ações novas = sem turno.
         self.confirm.end_turn(turn_id);
         crate::vision::unfreeze(turn_id);
+        // Antes de um `promote` esquecer o worker. Sem token as ferramentas não são observadas: assume que sim.
+        let external = token
+            .as_deref()
+            .is_none_or(|t| self.confirm.saw_external(t));
 
         let mut need_warm = false;
         {
@@ -699,6 +706,7 @@ impl Inner {
                 // Turno interrompido pela voz: um único `done` terminal com o parcial.
                 // Sai ANTES de `busy` voltar a falso, logo antes de qualquer turno novo.
                 self.emit_turn_end(&end);
+                crate::history::record(&self.app, question, end.partial, external);
                 match outcome {
                     Outcome::Fatal(msg) => {
                         log::warn!("turno {turn_id} interrompido e o claude falhou: {msg}");
@@ -724,6 +732,7 @@ impl Inner {
                         "spark://done",
                         json!({"turn_id": turn_id, "text": text, "duration_ms": ms}),
                     );
+                    crate::history::record(&self.app, question, text, external);
                     self.finish_ok(&mut c, io);
                 }
                 Outcome::SoftError(msg) => {

@@ -37,6 +37,7 @@ pub enum Acao {
     VerTela,
     Lembrar,
     Esquecer,
+    BuscarConversas,
 }
 
 /// O que será confirmado: já sanitizado e limitado.
@@ -104,6 +105,16 @@ impl Confirmacao {
     /// Pedido de `lembrar` ou `esquecer`. O núcleo tira da `entrada` o que mostra ao usuário.
     pub fn de_memoria(acao: Acao, entrada: serde_json::Value) -> Self {
         Self::nova(acao, "memória", "Mudar a memória?", entrada)
+    }
+
+    /// Pedido de `buscar_conversas`: idem.
+    pub fn de_busca(entrada: serde_json::Value) -> Self {
+        Self::nova(
+            Acao::BuscarConversas,
+            "histórico",
+            "Procurar nas conversas antigas?",
+            entrada,
+        )
     }
 
     /// Confirmação de `definir_volume` (nível já limitado a 0–100).
@@ -181,7 +192,7 @@ struct Resposta {
 pub struct Aprovado {
     /// Só no `ver_tela`.
     pub imagens: Vec<Quadro>,
-    /// Só na memória: o resultado, para o modelo.
+    /// Só na memória e no histórico: o resultado, para o modelo.
     pub texto: Option<String>,
 }
 
