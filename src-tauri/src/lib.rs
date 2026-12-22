@@ -264,6 +264,17 @@ fn on_hotkey(app: &AppHandle, state: ShortcutState) {
 /// Mostra a ilha. O motivo decide a forma e se toma o foco (só texto e confirmação).
 pub(crate) fn show_overlay(app: &AppHandle, reason: island::Reason) {
     island::show(app, reason);
+    renew_activity(app);
+}
+
+/// Mostra o cartão do pedido `id`, se ele ainda estiver pendente.
+pub(crate) fn show_confirm(app: &AppHandle, id: u64) {
+    island::show_confirm(app, id);
+    renew_activity(app);
+}
+
+/// Toda abertura adianta os modelos de voz e renova a atividade do monitor.
+fn renew_activity(app: &AppHandle) {
     voice::preload(app);
     display::touch(true);
 }

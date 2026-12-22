@@ -11,7 +11,8 @@
 //! O arquivo tem três partes: geometria e regras (puras, testadas), o estado com os comandos, e a Win32.
 
 use serde::{Deserialize, Serialize};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -26,6 +27,13 @@ const DEFAULT_REST_BOX: (f64, f64) = (60.0, 60.0);
 const TRAY_AFTER_BLUR: Duration = Duration::from_millis(500);
 /// Teto de um arrasto (rede de segurança se o botão "prender").
 const DRAG_LIMIT: Duration = Duration::from_secs(60);
+/// Menor recorte com confirmação pendente (px lógicos): o menor cartão da interface (título e detalhe de
+/// uma linha, sem aviso), com as margens. Quem mede o cartão de verdade é a interface.
+const CONFIRM_MIN: (f64, f64) = (472.0, 234.0);
+/// Segunda tentativa de foco (o Windows o recusa enquanto um menu está aberto).
+const FOCUS_RETRY: Duration = Duration::from_millis(150);
+/// Grava e aplica a aparência na mesma ordem (fila justa: quem chegou primeiro).
+static APPEARANCE_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // ───────────────────────── tipos do contrato ─────────────────────────
 
@@ -184,10 +192,14 @@ impl Rect {
         self.x <= o.x && self.y <= o.y && self.right() >= o.right() && self.bottom() >= o.bottom()
     }
 
-    /// Distância ao quadrado de um ponto até o retângulo (0 = dentro).
-    fn distance2(self, p: Point) -> i64 {
-        let dx = i64::from((self.x - p.x).max(p.x - (self.right() - 1)).max(0));
-        let dy = i64::from((self.y - p.y).max(p.y - (self.bottom() - 1)).max(0));
+    /// Distância ao quadrado de um ponto até o retângulo (0 = dentro). O ponto vem do `settings.json`:
+    /// qualquer `i32` precisa caber na conta.
+    fn distance2(self, p: Point) -> i128 {
+        let axis = |start: i32, len: i32, v: i32| {
+            let (start, len, v) = (i128::from(start), i128::from(len), i128::from(v));
+            (start - v).max(v - (start + len - 1)).max(0)
+        };
+        let (dx, dy) = (axis(self.x, self.w, p.x), axis(self.y, self.h, p.y));
         dx * dx + dy * dy
     }
 }
@@ -332,19 +344,9 @@ fn plan(
     let win = window_size(m);
     let region = island_rect(win, layout, size, m.scale);
     let (mut x, mut y) = if mode == RestMode::Mascot {
-        // O canto (ou meio) da janela apontado pela origem coincide com o da caixa do mascote.
         let c = mascot_center(m, saved, rest_box);
-        let bx = rest_box_px(m, rest_box);
-        let x = match layout.origin_x {
-            OriginX::Left => c.x - bx.0 / 2,
-            OriginX::Center => c.x - win.0 / 2,
-            OriginX::Right => c.x - bx.0 / 2 + bx.0 - win.0,
-        };
-        let y = match layout.origin_y {
-            OriginY::Top => c.y - bx.1 / 2,
-            OriginY::Bottom => c.y - bx.1 / 2 + bx.1 - win.1,
-        };
-        (x, y)
+        let w = window_for_center(c, layout, win, rest_box_px(m, rest_box));
+        (w.x, w.y)
     } else {
         (m.work.x + (m.work.w - win.0) / 2, m.work.y)
     };
@@ -367,7 +369,43 @@ fn plan(
     }
 }
 
-/// Centro do mascote a partir de onde a janela foi solta.
+/// Janela que põe o centro do mascote em `c`: o canto (ou meio) apontado pela origem coincide com o da
+/// caixa do mascote. Sem trazer para dentro de nada.
+fn window_for_center(c: Point, layout: Layout, win: (i32, i32), bx: (i32, i32)) -> Rect {
+    let x = match layout.origin_x {
+        OriginX::Left => c.x.saturating_sub(bx.0 / 2),
+        OriginX::Center => c.x.saturating_sub(win.0 / 2),
+        OriginX::Right => c.x.saturating_sub(bx.0 / 2).saturating_add(bx.0 - win.0),
+    };
+    let y = match layout.origin_y {
+        OriginY::Top => c.y.saturating_sub(bx.1 / 2),
+        OriginY::Bottom => c.y.saturating_sub(bx.1 / 2).saturating_add(bx.1 - win.1),
+    };
+    Rect {
+        x,
+        y,
+        w: win.0,
+        h: win.1,
+    }
+}
+
+/// Plano durante um arrasto: segue o centro pedido, mesmo além da borda, com o tamanho e a escala do
+/// monitor onde o centro está (posição, tamanho e recorte mudam juntos ao trocar de escala).
+fn drag_plan(
+    m: &Monitor,
+    center: Point,
+    rest_box: (f64, f64),
+    layout: Layout,
+    size: Option<(f64, f64)>,
+) -> Plan {
+    let win = window_size(m);
+    Plan {
+        window: window_for_center(center, layout, win, rest_box_px(m, rest_box)),
+        region: island_rect(win, layout, size, m.scale),
+    }
+}
+
+/// Centro do mascote a partir da posição da janela (inverso de [`window_for_center`]).
 fn center_from_window(window: Rect, layout: Layout, bx: (i32, i32)) -> Point {
     Point {
         x: match layout.origin_x {
@@ -409,9 +447,23 @@ fn tap_action(voice_active: bool, panel_open: bool, confirm_pending: bool) -> Ta
 }
 
 /// Perder o foco recolhe? Nunca com confirmação pendente; e só há o que recolher num painel ou espiada
-/// (a própria devolução do foco, ao encolher, também chega aqui).
-fn blur_collapses(panel_open: bool, confirm_pending: bool, shape: Shape) -> bool {
-    !confirm_pending && (panel_open || matches!(shape, Shape::Panel | Shape::Peek))
+/// (a própria devolução do foco, ao encolher, também chega aqui). O aviso chega atrasado: se a ilha já
+/// voltou à frente (`still_foreground`), ele é de antes e não fecha o painel recém-aberto.
+fn blur_collapses(
+    panel_open: bool,
+    confirm_pending: bool,
+    shape: Shape,
+    still_foreground: bool,
+) -> bool {
+    !still_foreground
+        && !confirm_pending
+        && (panel_open || matches!(shape, Shape::Panel | Shape::Peek))
+}
+
+/// Formas passivas: clicar ou arrastar nelas não ativa a janela.
+fn passive(shape: Shape, panel_open: bool, confirm_pending: bool) -> bool {
+    !engaged(panel_open, confirm_pending)
+        && matches!(shape, Shape::Rest | Shape::Active | Shape::Peek)
 }
 
 fn should_show(
@@ -431,9 +483,10 @@ fn should_show(
         || (look.rest_mode != RestMode::Hidden && !(look.hide_in_fullscreen && fullscreen))
 }
 
-/// Com confirmação pendente a interface não pode encolher o recorte para uma forma menor que o cartão.
+/// Com confirmação pendente só o `confirm` muda o recorte: qualquer outro pedido (até um `panel` que
+/// estava a caminho) cortaria o cartão.
 fn layout_allowed(shape: Shape, confirm_pending: bool) -> bool {
-    !confirm_pending || matches!(shape, Shape::Panel | Shape::Confirm)
+    !confirm_pending || shape == Shape::Confirm
 }
 
 /// Janelas do shell: cobrem o monitor sem ser um "app em tela cheia".
@@ -475,6 +528,21 @@ impl Foreground {
     }
 }
 
+/// Há um app em tela cheia no monitor `monitor`, onde a ilha está? Com o foco na própria ilha o estado
+/// se mantém, desde que ela continue no monitor a que ele se refere (`current_on`).
+fn next_fullscreen(
+    current: bool,
+    current_on: Rect,
+    monitor: Rect,
+    foreground: Option<&Foreground>,
+) -> bool {
+    match foreground {
+        Some(f) if !f.own => f.is_fullscreen_on(monitor),
+        Some(_) => current && current_on == monitor,
+        None => false,
+    }
+}
+
 /// Só vale acompanhar os movimentos da janela da frente se a tela cheia pode esconder a ilha.
 fn follows_fullscreen(look: Appearance) -> bool {
     look.hide_in_fullscreen && look.rest_mode != RestMode::Hidden
@@ -511,12 +579,227 @@ struct Inner {
     /// Chamado antes de a interface carregar: repetido quando ela aparecer.
     queued: Option<Reason>,
     panel_open: bool,
+    /// Pedido de confirmação a que a forma `confirm` se refere.
+    card_id: Option<u64>,
     fullscreen: bool,
-    dragging: bool,
+    /// Monitor a que `fullscreen` se refere.
+    fullscreen_on: Rect,
+    /// Geometria das telas, relida nos avisos do Windows (não a cada movimento de janela).
+    monitors: Vec<Monitor>,
+    drag: Option<Drag>,
     /// Para onde devolver o foco.
     previous: isize,
     blur_closed_at: Option<Instant>,
     region: Option<Rect>,
+}
+
+impl Inner {
+    fn new(hwnd: isize, look: Appearance, mascot: Option<Point>) -> Self {
+        Self {
+            hwnd,
+            look,
+            mascot,
+            shape: Shape::Rest,
+            size: Some((0.0, 0.0)),
+            rest_box: DEFAULT_REST_BOX,
+            layout: TOP_CENTER,
+            ui_ready: false,
+            queued: None,
+            panel_open: false,
+            card_id: None,
+            fullscreen: false,
+            fullscreen_on: Rect::default(),
+            monitors: Vec::new(),
+            drag: None,
+            previous: 0,
+            blur_closed_at: None,
+            region: None,
+        }
+    }
+}
+
+/// Um arrasto em andamento.
+struct Drag {
+    /// Centro do mascote quando começou.
+    from: Point,
+    /// Onde ele deve estar agora.
+    to: Point,
+    /// Encerra o laço que lê o mouse e anula os movimentos ainda na fila.
+    stop: Arc<AtomicBool>,
+}
+
+impl Drag {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+}
+
+fn offset(from: Point, (dx, dy): (i32, i32)) -> Point {
+    Point {
+        x: from.x.saturating_add(dx),
+        y: from.y.saturating_add(dy),
+    }
+}
+
+/// Onde o mascote fica ao ser largado em `at`: inteiro na área útil do monitor dali.
+fn settle(monitors: &[Monitor], at: Point, rest_box: (f64, f64)) -> Option<(Point, Monitor)> {
+    let m = pick_monitor(monitors, RestMode::Mascot, Some(at))?;
+    Some((clamp_center(at, rest_box_px(&m, rest_box), m.work), m))
+}
+
+/// Começa um arrasto (só no modo `mascot`, e nunca com confirmação pendente). `window`: onde a janela
+/// está, de onde sai o centro que o usuário vê.
+fn start_drag(s: &mut Inner, pending: bool, window: Option<Rect>) -> Option<Arc<AtomicBool>> {
+    if pending || s.look.rest_mode != RestMode::Mascot || s.drag.is_some() {
+        return None;
+    }
+    let m = pick_monitor(&s.monitors, RestMode::Mascot, s.mascot)?;
+    let from = window.map_or_else(
+        || mascot_center(&m, s.mascot, s.rest_box),
+        |w| center_from_window(w, s.layout, rest_box_px(&m, s.rest_box)),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    s.drag = Some(Drag {
+        from,
+        to: from,
+        stop: stop.clone(),
+    });
+    Some(stop)
+}
+
+/// Uma confirmação encerra o arrasto: o mascote fica onde chegou e a janela volta a ser posicionada
+/// para caber na tela.
+fn interrupt_drag(s: &mut Inner) {
+    let Some(d) = &s.drag else { return };
+    if d.stop.swap(true, Ordering::Relaxed) || d.to == d.from {
+        return;
+    }
+    if let Some((c, _)) = settle(&s.monitors, d.to, s.rest_box) {
+        s.mascot = Some(c);
+    }
+}
+
+/// Fim do arrasto. `delta`: quanto o mouse andou (`None` = nada). Devolve a posição a gravar e se a
+/// origem mudou.
+fn finish_drag(s: &mut Inner, delta: Option<(i32, i32)>) -> Option<(Point, bool)> {
+    let d = s.drag.take()?;
+    // Interrompido: vale onde estava na interrupção, não onde o mouse soltou.
+    let interrupted = d.stop.swap(true, Ordering::Relaxed);
+    let to = match delta {
+        Some(delta) if !interrupted => offset(d.from, delta),
+        _ => d.to,
+    };
+    if to == d.from && (interrupted || delta.is_none()) {
+        return None;
+    }
+    let (c, m) = settle(&s.monitors, to, s.rest_box)?;
+    s.mascot = Some(c);
+    Some((c, origin_for(RestMode::Mascot, c, m.work) != s.layout))
+}
+
+/// Forma provisória até a interface chamar `island_layout`; não desfaz o que ela já informou.
+fn provisional(s: &mut Inner, reason: Reason, confirm_pending: bool) {
+    if reason == Reason::Text {
+        s.panel_open = true;
+    }
+    if !s.ui_ready {
+        s.queued = Some(reason);
+    }
+    match reason {
+        Reason::Text if s.shape != Shape::Panel && !confirm_pending => {
+            s.shape = Shape::Panel;
+            s.size = None;
+        }
+        Reason::Voice if s.shape == Shape::Rest => s.shape = Shape::Active,
+        _ => {}
+    }
+}
+
+/// Antes de a interface informar o tamanho do cartão `id`, vale a janela inteira.
+fn provisional_confirm(s: &mut Inner, id: u64) {
+    if s.card_id != Some(id) {
+        s.card_id = Some(id);
+        s.shape = Shape::Confirm;
+        s.size = None;
+    }
+}
+
+/// `island_layout`. Devolve se o foco deve ser devolvido e a origem em vigor.
+fn apply_layout(
+    s: &mut Inner,
+    shape: Shape,
+    width: f64,
+    height: f64,
+    pending: Option<u64>,
+) -> (bool, Layout) {
+    let finite = |v: f64, max: f64| {
+        if v.is_finite() {
+            v.clamp(0.0, max)
+        } else {
+            0.0
+        }
+    };
+    let (mut width, mut height) = (finite(width, WINDOW_W), finite(height, WINDOW_H));
+    s.ui_ready = true;
+    let allowed = layout_allowed(shape, pending.is_some());
+    if allowed {
+        if pending.is_some() {
+            (width, height) = (width.max(CONFIRM_MIN.0), height.max(CONFIRM_MIN.1));
+            s.card_id = pending;
+        }
+        s.shape = shape;
+        s.size = Some((width, height));
+        match shape {
+            Shape::Panel => s.panel_open = true,
+            Shape::Confirm => {}
+            _ => s.panel_open = false,
+        }
+        if shape == Shape::Rest && width > 0.0 && height > 0.0 {
+            s.rest_box = (width, height);
+        }
+    }
+    // Durante um arrasto a origem não muda: a interface e o recorte seguem ancorados no mesmo canto.
+    if s.drag.is_none()
+        && let Some(m) = pick_monitor(&s.monitors, s.look.rest_mode, s.mascot)
+    {
+        let center = mascot_center(&m, s.mascot, s.rest_box);
+        s.layout = origin_for(s.look.rest_mode, center, m.work);
+    }
+    let release = allowed && matches!(shape, Shape::Rest | Shape::Active) && pending.is_none();
+    (release, s.layout)
+}
+
+/// Como a janela deve estar agora.
+struct Frame {
+    plan: Plan,
+    region_changed: bool,
+    show: bool,
+    passive: bool,
+}
+
+fn frame(s: &mut Inner, confirm_pending: bool) -> Option<Frame> {
+    if confirm_pending {
+        interrupt_drag(s);
+    }
+    let dragged = s.drag.as_ref().filter(|d| !d.stopped()).map(|d| d.to);
+    let plan = match dragged {
+        Some(c) => {
+            let m = pick_monitor(&s.monitors, RestMode::Mascot, Some(c))?;
+            drag_plan(&m, c, s.rest_box, s.layout, s.size)
+        }
+        None => {
+            let m = pick_monitor(&s.monitors, s.look.rest_mode, s.mascot)?;
+            plan(&m, s.look.rest_mode, s.mascot, s.rest_box, s.layout, s.size)
+        }
+    };
+    let region_changed = s.region != Some(plan.region);
+    s.region = Some(plan.region);
+    Some(Frame {
+        plan,
+        region_changed,
+        show: should_show(s.ui_ready, confirm_pending, s.shape, s.look, s.fullscreen),
+        passive: passive(s.shape, s.panel_open, confirm_pending),
+    })
 }
 
 pub struct Island(Mutex<Inner>);
@@ -542,23 +825,8 @@ pub fn setup(app: &AppHandle) {
     if hwnd == 0 {
         log::warn!("ilha: janela indisponível");
     }
-    app.manage(Island(Mutex::new(Inner {
-        hwnd,
-        look,
-        mascot,
-        shape: Shape::Rest,
-        size: Some((0.0, 0.0)),
-        rest_box: DEFAULT_REST_BOX,
-        layout: TOP_CENTER,
-        ui_ready: false,
-        queued: None,
-        panel_open: false,
-        fullscreen: false,
-        dragging: false,
-        previous: 0,
-        blur_closed_at: None,
-        region: None,
-    })));
+    app.manage(Island(Mutex::new(Inner::new(hwnd, look, mascot))));
+    refresh_monitors(app);
     let app = app.clone();
     if let Err(e) = std::thread::Builder::new()
         .name("spark-ilha".into())
@@ -575,33 +843,37 @@ fn on_main(app: &AppHandle, f: impl FnOnce(&AppHandle) + Send + 'static) {
     }
 }
 
+fn refresh_monitors(app: &AppHandle) {
+    let monitors = sys::monitors();
+    if let Some(st) = island(app) {
+        st.lock().monitors = monitors;
+    }
+}
+
 /// Leva a janela ao estado atual (posição, recorte, visibilidade). Só na thread principal.
 fn reconcile(app: &AppHandle) {
     let Some(st) = island(app) else { return };
     let pending = crate::confirm::has_pending(app);
-    let monitors = sys::monitors();
+    if st.lock().monitors.is_empty() {
+        refresh_monitors(app);
+    }
     // Nada de Win32 com o lock travado: mexer na janela pode reentrar nos eventos dela.
-    let (hwnd, target, show, dragging, region_changed) = {
+    let (hwnd, f) = {
         let mut s = st.lock();
-        let Some(m) = pick_monitor(&monitors, s.look.rest_mode, s.mascot) else {
+        let Some(f) = frame(&mut s, pending) else {
             return;
         };
-        let p = plan(&m, s.look.rest_mode, s.mascot, s.rest_box, s.layout, s.size);
-        let show = should_show(s.ui_ready, pending, s.shape, s.look, s.fullscreen);
-        let region_changed = s.region != Some(p.region);
-        s.region = Some(p.region);
-        (s.hwnd, p, show, s.dragging, region_changed)
+        (s.hwnd, f)
     };
     if hwnd == 0 {
         return;
     }
-    if !dragging {
-        sys::place(hwnd, target.window);
-    }
-    if region_changed && !sys::set_region(hwnd, target.region) {
+    sys::set_no_activate(hwnd, f.passive);
+    sys::place(hwnd, f.plan.window);
+    if f.region_changed && !sys::set_region(hwnd, f.plan.region) {
         st.lock().region = None; // tenta de novo na próxima
     }
-    sys::set_visible(hwnd, show);
+    sys::set_visible(hwnd, f.show);
 }
 
 /// Devolve o foco ao app anterior, se é a ilha que o tem.
@@ -616,16 +888,33 @@ fn release_focus(app: &AppHandle) {
     }
 }
 
-fn take_focus(app: &AppHandle) {
-    let Some(st) = island(app) else { return };
+/// `false`: o Windows recusou.
+fn take_focus(app: &AppHandle) -> bool {
+    let Some(st) = island(app) else { return true };
     let hwnd = st.lock().hwnd;
     if hwnd == 0 {
-        return;
+        return true;
     }
     if let Some(fg) = sys::foreground().filter(Foreground::is_app) {
         st.lock().previous = fg.hwnd;
     }
-    sys::take_focus(hwnd);
+    sys::take_focus(hwnd)
+}
+
+/// Dá o foco; se o Windows recusar (menu aberto), tenta mais uma vez, se `wanted` ainda valer.
+fn focus_while(app: &AppHandle, wanted: impl Fn(&AppHandle) -> bool + Send + 'static) {
+    if take_focus(app) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(FOCUS_RETRY).await;
+        on_main(&app, move |app| {
+            if wanted(app) && !take_focus(app) {
+                log::warn!("ilha: o Windows recusou o foco");
+            }
+        });
+    });
 }
 
 // ───────────────────────── API do núcleo ─────────────────────────
@@ -637,39 +926,40 @@ pub fn is_engaged(app: &AppHandle) -> bool {
     engaged(open, pending)
 }
 
-/// Mostra a ilha (`spark://overlay-shown`). Só `text` e `confirm` tomam o foco.
+/// Mostra a ilha por texto ou voz (`spark://overlay-shown`). Só `text` toma o foco.
 pub fn show(app: &AppHandle, reason: Reason) {
     let Some(st) = island(app) else { return };
     let pending = crate::confirm::has_pending(app);
-    {
-        let mut s = st.lock();
-        if reason == Reason::Text {
-            s.panel_open = true;
-        }
-        if !s.ui_ready && reason != Reason::Confirm {
-            s.queued = Some(reason);
-        }
-        // Forma provisória até a interface chamar `island_layout`; não desfaz o que ela já informou.
-        match reason {
-            Reason::Text if s.shape != Shape::Panel => {
-                s.shape = Shape::Panel;
-                s.size = None;
-            }
-            Reason::Confirm if pending && s.shape != Shape::Confirm => {
-                s.shape = Shape::Confirm;
-                s.size = None;
-            }
-            Reason::Voice if s.shape == Shape::Rest => s.shape = Shape::Active,
-            _ => {}
-        }
-    }
+    provisional(&mut st.lock(), reason, pending);
     on_main(app, move |app| {
         reconcile(app);
         let ready = island(app).is_some_and(|st| st.lock().ui_ready);
-        if reason.takes_focus() && (ready || reason == Reason::Confirm) {
-            take_focus(app);
+        if reason.takes_focus() && ready {
+            focus_while(app, |app| {
+                island(app).is_some_and(|st| st.lock().panel_open)
+            });
         }
     });
+    emit_shown(app, reason);
+}
+
+/// Mostra o cartão do pedido `id` e toma o foco. Tudo é revalidado na thread principal: se o pedido já
+/// foi resolvido no caminho, nada aparece nem é ativado.
+pub fn show_confirm(app: &AppHandle, id: u64) {
+    on_main(app, move |app| {
+        let current = move |app: &AppHandle| crate::confirm::pending_id(app) == Some(id);
+        let Some(st) = island(app) else { return };
+        if !current(app) {
+            return;
+        }
+        provisional_confirm(&mut st.lock(), id);
+        reconcile(app);
+        focus_while(app, current);
+        emit_shown(app, Reason::Confirm);
+    });
+}
+
+fn emit_shown(app: &AppHandle, reason: Reason) {
     #[derive(Clone, Serialize)]
     struct Shown {
         reason: Reason,
@@ -712,7 +1002,7 @@ pub fn tap(app: &AppHandle) {
     ) {
         Tap::CancelVoice => crate::voice::cancel(app),
         Tap::Collapse => dismiss(app, true),
-        Tap::OpenPanel => show(app, Reason::Text),
+        Tap::OpenPanel => crate::show_overlay(app, Reason::Text),
     }
 }
 
@@ -729,7 +1019,7 @@ pub fn tray_click(app: &AppHandle) {
     if engaged(open, crate::confirm::has_pending(app)) {
         dismiss(app, true);
     } else if !just_blurred {
-        show(app, Reason::Text);
+        crate::show_overlay(app, Reason::Text);
     }
 }
 
@@ -737,9 +1027,11 @@ pub fn tray_click(app: &AppHandle) {
 pub fn on_blur(app: &AppHandle) {
     let Some(st) = island(app) else { return };
     let pending = crate::confirm::has_pending(app);
+    let hwnd = st.lock().hwnd;
+    let still_foreground = hwnd != 0 && sys::is_foreground(hwnd);
     {
         let mut s = st.lock();
-        if !blur_collapses(s.panel_open, pending, s.shape) {
+        if !blur_collapses(s.panel_open, pending, s.shape, still_foreground) {
             return;
         }
         if s.panel_open {
@@ -755,6 +1047,7 @@ pub fn on_scale_changed(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         on_main(&app, |app| {
+            refresh_monitors(app);
             if let Some(st) = island(app) {
                 st.lock().region = None;
             }
@@ -774,38 +1067,14 @@ pub fn island_layout(
     width: f64,
     height: f64,
 ) -> Layout {
-    let pending = crate::confirm::has_pending(&app);
-    let monitors = sys::monitors();
-    let finite = |v: f64, max: f64| {
-        if v.is_finite() {
-            v.clamp(0.0, max)
-        } else {
-            0.0
-        }
-    };
-    let (width, height) = (finite(width, WINDOW_W), finite(height, WINDOW_H));
+    let pending = crate::confirm::pending_id(&app);
+    if st.lock().monitors.is_empty() {
+        refresh_monitors(&app);
+    }
     let (release, queued, layout) = {
         let mut s = st.lock();
-        s.ui_ready = true;
-        let allowed = layout_allowed(shape, pending);
-        if allowed {
-            s.shape = shape;
-            s.size = Some((width, height));
-            match shape {
-                Shape::Panel => s.panel_open = true,
-                Shape::Confirm => {}
-                _ => s.panel_open = false,
-            }
-            if shape == Shape::Rest && width > 0.0 && height > 0.0 {
-                s.rest_box = (width, height);
-            }
-        }
-        if let Some(m) = pick_monitor(&monitors, s.look.rest_mode, s.mascot) {
-            let center = mascot_center(&m, s.mascot, s.rest_box);
-            s.layout = origin_for(s.look.rest_mode, center, m.work);
-        }
-        let release = allowed && matches!(shape, Shape::Rest | Shape::Active) && !pending;
-        (release, s.queued.take(), s.layout)
+        let (release, layout) = apply_layout(&mut s, shape, width, height, pending);
+        (release, s.queued.take(), layout)
     };
     if release {
         release_focus(&app);
@@ -835,54 +1104,66 @@ pub fn island_open(app: AppHandle, st: State<'_, Island>) {
     crate::display::touch(true);
 }
 
-/// Arrasta a janela enquanto o botão do mouse estiver apertado (só no modo `mascot`). Responde ao soltar.
+/// Arrasta o mascote enquanto o botão do mouse estiver apertado (só no modo `mascot`). Responde ao
+/// soltar, ou antes, se uma confirmação abrir.
 ///
 /// Não usa o arrasto do sistema (`start_dragging`): ele ativa a janela e não deixa o topo dela, que é
 /// transparente, passar da borda da tela.
 #[tauri::command]
 pub async fn island_drag(app: AppHandle, st: State<'_, Island>) -> Result<(), String> {
-    let hwnd = {
-        let mut s = st.lock();
-        if s.look.rest_mode != RestMode::Mascot || s.dragging || s.hwnd == 0 {
-            return Ok(());
-        }
-        s.dragging = true;
-        s.hwnd
+    let pending = crate::confirm::has_pending(&app);
+    refresh_monitors(&app);
+    let hwnd = st.lock().hwnd;
+    if hwnd == 0 {
+        return Ok(());
+    }
+    let window = sys::window_rect(hwnd);
+    let Some(stop) = start_drag(&mut st.lock(), pending, window) else {
+        return Ok(());
     };
-    let dropped = tauri::async_runtime::spawn_blocking(move || sys::drag(hwnd, DRAG_LIMIT)).await;
-    let monitors = sys::monitors();
-    let moved = {
-        let mut s = st.lock();
-        s.dragging = false;
-        match dropped {
-            Ok(Some(window)) => {
-                let at = Point {
-                    x: window.x + window.w / 2,
-                    y: window.y + window.h / 2,
-                };
-                // O monitor sai da posição do mascote, não do meio da janela.
-                let layout = s.layout;
-                let rest_box = s.rest_box;
-                pick_monitor(&monitors, RestMode::Mascot, Some(at)).and_then(|guess| {
-                    let c = center_from_window(window, layout, rest_box_px(&guess, rest_box));
-                    let m = pick_monitor(&monitors, RestMode::Mascot, Some(c))?;
-                    let c = clamp_center(c, rest_box_px(&m, rest_box), m.work);
-                    s.mascot = Some(c);
-                    Some((c, origin_for(RestMode::Mascot, c, m.work) != layout))
-                })
-            }
-            _ => None,
-        }
-    };
+    // Cada movimento é aplicado na thread principal, pelo mesmo caminho das outras mudanças: o que
+    // encerrar o arrasto também anula os movimentos ainda na fila.
+    let (mover, flag) = (app.clone(), stop.clone());
+    let delta = tauri::async_runtime::spawn_blocking(move || {
+        sys::drag(DRAG_LIMIT, &flag, |delta| {
+            let flag = flag.clone();
+            on_main(&mover, move |app| drag_move(app, &flag, delta));
+        })
+    })
+    .await
+    .unwrap_or_default();
+    let moved = finish_drag(&mut st.lock(), delta);
     on_main(&app, reconcile);
+    sys::poke(); // o mascote pode ter mudado de monitor: rever a tela cheia
     if let Some((center, origin_changed)) = moved {
         if origin_changed {
             // A interface reaplica o modo, chama `island_layout` e recebe a nova origem.
             emit_appearance(&app);
         }
-        crate::voice::save_mascot_position(&app, center)?;
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::voice::save_mascot_position(&app, center)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
     }
     Ok(())
+}
+
+fn drag_move(app: &AppHandle, stop: &Arc<AtomicBool>, delta: (i32, i32)) {
+    let Some(st) = island(app) else { return };
+    {
+        let mut s = st.lock();
+        let Some(d) = s
+            .drag
+            .as_mut()
+            .filter(|d| Arc::ptr_eq(&d.stop, stop) && !d.stopped())
+        else {
+            return;
+        };
+        d.to = offset(d.from, delta);
+    }
+    reconcile(app);
 }
 
 #[tauri::command]
@@ -893,10 +1174,15 @@ pub fn get_appearance(app: AppHandle) -> Appearance {
     )
 }
 
+/// Fora da thread principal: grava no disco.
 #[tauri::command]
-pub fn set_appearance(app: AppHandle, appearance: Appearance) -> Result<(), String> {
+pub async fn set_appearance(app: AppHandle, appearance: Appearance) -> Result<(), String> {
     let look = appearance.validated();
-    crate::voice::save_appearance(&app, look)?;
+    let _turn = APPEARANCE_WRITES.lock().await;
+    let saver = app.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::voice::save_appearance(&saver, look))
+        .await
+        .map_err(|e| e.to_string())??;
     if let Some(st) = island(&app) {
         st.lock().look = look;
     }
@@ -916,18 +1202,20 @@ fn emit_appearance(app: &AppHandle) {
 /// tarefas. Devolve se os movimentos da janela da frente interessam.
 fn on_notice(app: &AppHandle, notice: Notice) -> bool {
     let Some(st) = island(app) else { return false };
-    let monitors = sys::monitors();
+    // Movimentos de janela não mudam as telas: só os outros avisos as releem.
+    if notice != Notice::Moved || st.lock().monitors.is_empty() {
+        refresh_monitors(app);
+    }
     let fg = sys::foreground();
     let screen = notice == Notice::Screen;
     let (changed, reorigin, follow) = {
         let mut s = st.lock();
-        let m = pick_monitor(&monitors, s.look.rest_mode, s.mascot);
-        let fullscreen = match (&fg, m) {
-            (Some(f), Some(m)) if !f.own => f.is_fullscreen_on(m.bounds),
-            // Com o foco na própria ilha, nada muda.
-            (Some(_), _) => s.fullscreen,
-            _ => false,
-        };
+        let m = pick_monitor(&s.monitors, s.look.rest_mode, s.mascot);
+        let fullscreen = m
+            .is_some_and(|m| next_fullscreen(s.fullscreen, s.fullscreen_on, m.bounds, fg.as_ref()));
+        if let Some(m) = m {
+            s.fullscreen_on = m.bounds;
+        }
         if let Some(f) = fg.as_ref().filter(|f| f.is_app()) {
             s.previous = f.hwnd;
         }
@@ -959,7 +1247,7 @@ fn on_notice(app: &AppHandle, notice: Notice) -> bool {
 mod sys {
     use super::{Foreground, Monitor, Notice, Rect};
     use std::cell::{Cell, RefCell};
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
@@ -979,11 +1267,12 @@ mod sys {
         EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos,
         GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW,
         GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, IsWindowVisible, IsZoomed,
-        MSG, OBJID_WINDOW, PostMessageW, RegisterClassW, SM_SWAPBUTTON, SPI_SETWORKAREA, SW_HIDE,
-        SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE,
-        WM_SETTINGCHANGE, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP,
+        KillTimer, MSG, OBJID_WINDOW, PostMessageW, RegisterClassW, SM_SWAPBUTTON, SPI_SETWORKAREA,
+        SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+        SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
+        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
+        WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::{BOOL, w};
 
@@ -1000,11 +1289,33 @@ mod sys {
         }
     }
 
-    fn window_rect(hwnd: HWND) -> Option<Rect> {
+    fn rect_of(hwnd: HWND) -> Option<Rect> {
         let mut r = RECT::default();
         // SAFETY: ponteiro válido durante a chamada.
         unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
         Some(rect(r))
+    }
+
+    pub fn window_rect(hwnd: isize) -> Option<Rect> {
+        rect_of(h(hwnd))
+    }
+
+    pub fn is_foreground(hwnd: isize) -> bool {
+        // SAFETY: consulta sem ponteiros.
+        unsafe { GetForegroundWindow() == h(hwnd) }
+    }
+
+    /// Clicar na janela (ou nos filhos do WebView2) deixa de ativá-la.
+    pub fn set_no_activate(hwnd: isize, on: bool) {
+        // SAFETY: só o estilo estendido da própria janela.
+        unsafe {
+            let now = GetWindowLongPtrW(h(hwnd), GWL_EXSTYLE);
+            let flag = WS_EX_NOACTIVATE.0 as isize;
+            let wanted = if on { now | flag } else { now & !flag };
+            if now != wanted {
+                SetWindowLongPtrW(h(hwnd), GWL_EXSTYLE, wanted);
+            }
+        }
     }
 
     unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
@@ -1045,7 +1356,7 @@ mod sys {
 
     /// Um único `SetWindowPos` (posição e tamanho), sem ativar; nada se já está lá.
     pub fn place(hwnd: isize, to: Rect) {
-        if window_rect(h(hwnd)) == Some(to) {
+        if window_rect(hwnd) == Some(to) {
             return;
         }
         // SAFETY: HWND da própria janela.
@@ -1122,11 +1433,11 @@ mod sys {
         }
     }
 
-    pub fn take_focus(hwnd: isize) {
+    pub fn take_focus(hwnd: isize) -> bool {
         // SAFETY: chamadas sem ponteiros além do vetor de `SendInput`, válido durante a chamada.
         unsafe {
             if GetForegroundWindow() == h(hwnd) || SetForegroundWindow(h(hwnd)).as_bool() {
-                return;
+                return true;
             }
             // O Windows recusa o foco a quem não recebeu a última entrada: um toque em Alt libera
             // (o mesmo recurso que o tao usa no `set_focus`).
@@ -1149,7 +1460,7 @@ mod sys {
                 ],
                 std::mem::size_of::<INPUT>() as i32,
             );
-            let _ = SetForegroundWindow(h(hwnd));
+            SetForegroundWindow(h(hwnd)).as_bool() || GetForegroundWindow() == h(hwnd)
         }
     }
 
@@ -1183,6 +1494,26 @@ mod sys {
         static HANDLER: RefCell<Option<Handler>> = const { RefCell::new(None) };
         /// Gancho de movimento, preso à thread da janela da frente.
         static MOVES: Cell<Option<(isize, u32)>> = const { Cell::new(None) };
+        /// Há um aviso de movimento esperando o temporizador.
+        static MOVED_ARMED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    const MOVED_TIMER: usize = 1;
+    /// Os movimentos chegam em rajada: viram um aviso só a cada tanto.
+    const MOVED_EVERY_MS: u32 = 100;
+
+    /// Agrupa os avisos de movimento num temporizador de disparo único (nada periódico).
+    fn moved() {
+        if MOVED_ARMED.get() {
+            return;
+        }
+        let w = WATCHER.load(Ordering::Relaxed);
+        // SAFETY: temporizador da janela da vigia, desta thread.
+        if w != 0 && unsafe { SetTimer(Some(h(w)), MOVED_TIMER, MOVED_EVERY_MS, None) } != 0 {
+            MOVED_ARMED.set(true);
+        } else {
+            deliver(Notice::Moved);
+        }
     }
 
     fn deliver(notice: Notice) {
@@ -1258,7 +1589,7 @@ mod sys {
             // SAFETY: consulta sem ponteiros.
             && hwnd == unsafe { GetForegroundWindow() }
         {
-            deliver(Notice::Moved);
+            moved();
         }
     }
 
@@ -1269,7 +1600,13 @@ mod sys {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
-            WM_DISPLAYCHANGE => deliver(Notice::Screen),
+            WM_DISPLAYCHANGE | WM_DPICHANGED => deliver(Notice::Screen),
+            WM_TIMER if wparam.0 == MOVED_TIMER => {
+                // SAFETY: temporizador criado nesta janela.
+                let _ = unsafe { KillTimer(Some(hwnd), MOVED_TIMER) };
+                MOVED_ARMED.set(false);
+                deliver(Notice::Moved);
+            }
             WM_SETTINGCHANGE if wparam.0 == SPI_SETWORKAREA.0 as usize => deliver(Notice::Screen),
             WM_APP => deliver(Notice::Settings),
             _ => {}
@@ -1343,7 +1680,7 @@ mod sys {
             let style = GetWindowLongW(w, GWL_STYLE) as u32;
             Some(Foreground {
                 hwnd: w.0 as isize,
-                rect: window_rect(w)?,
+                rect: rect_of(w)?,
                 class: String::from_utf16_lossy(&class[..len.min(class.len())]),
                 maximized_captioned: IsZoomed(w).as_bool() && style & WS_CAPTION.0 == WS_CAPTION.0,
                 own: pid == GetCurrentProcessId(),
@@ -1351,41 +1688,39 @@ mod sys {
         }
     }
 
-    /// Segue o mouse até o botão principal soltar. Devolve onde a janela ficou (`None` = não andou).
-    pub fn drag(hwnd: isize, limit: Duration) -> Option<Rect> {
-        // SAFETY: consultas de mouse e `SetWindowPos` assíncrono na própria janela.
+    /// Segue o mouse até o botão principal soltar, `stop` ou `limit`, avisando quanto andou desde o
+    /// começo. Devolve o último valor (`None` = não andou).
+    pub fn drag(
+        limit: Duration,
+        stop: &AtomicBool,
+        mut moved: impl FnMut((i32, i32)),
+    ) -> Option<(i32, i32)> {
+        // SAFETY: só consultas de mouse, com ponteiros válidos.
         unsafe {
             let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
                 VK_RBUTTON
             } else {
                 VK_LBUTTON
             };
-            let start = window_rect(h(hwnd))?;
             let mut from = POINT::default();
             GetCursorPos(&mut from).ok()?;
-            let mut at = start;
+            let mut last = None;
             let began = Instant::now();
-            while GetAsyncKeyState(i32::from(button.0)) < 0 && began.elapsed() < limit {
+            while !stop.load(Ordering::Relaxed)
+                && GetAsyncKeyState(i32::from(button.0)) < 0
+                && began.elapsed() < limit
+            {
                 let mut now = POINT::default();
                 if GetCursorPos(&mut now).is_ok() {
-                    let (x, y) = (start.x + now.x - from.x, start.y + now.y - from.y);
-                    if (x, y) != (at.x, at.y) {
-                        at.x = x;
-                        at.y = y;
-                        let _ = SetWindowPos(
-                            h(hwnd),
-                            None,
-                            x,
-                            y,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                        );
+                    let delta = (now.x - from.x, now.y - from.y);
+                    if delta != last.unwrap_or((0, 0)) {
+                        last = Some(delta);
+                        moved(delta);
                     }
                 }
                 std::thread::sleep(Duration::from_millis(8));
             }
-            (at != start).then_some(at)
+            last
         }
     }
 }
@@ -1393,6 +1728,7 @@ mod sys {
 #[cfg(not(windows))]
 mod sys {
     use super::{Foreground, Monitor, Notice, Rect};
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
     pub fn poke() {}
@@ -1409,12 +1745,21 @@ mod sys {
         false
     }
     pub fn set_visible(_: isize, _: bool) {}
-    pub fn take_focus(_: isize) {}
+    pub fn take_focus(_: isize) -> bool {
+        true
+    }
+    pub fn window_rect(_: isize) -> Option<Rect> {
+        None
+    }
+    pub fn is_foreground(_: isize) -> bool {
+        false
+    }
+    pub fn set_no_activate(_: isize, _: bool) {}
     pub fn release_focus(_: isize, _: isize) {}
     pub fn foreground() -> Option<Foreground> {
         None
     }
-    pub fn drag(_: isize, _: Duration) -> Option<Rect> {
+    pub fn drag(_: Duration, _: &AtomicBool, _: impl FnMut((i32, i32))) -> Option<(i32, i32)> {
         None
     }
 }
@@ -1761,13 +2106,19 @@ mod tests {
     #[test]
     fn blur_never_collapses_a_pending_confirmation() {
         for shape in [Shape::Panel, Shape::Confirm, Shape::Peek, Shape::Rest] {
-            assert!(!blur_collapses(true, true, shape));
+            assert!(!blur_collapses(true, true, shape, false));
         }
-        assert!(blur_collapses(true, false, Shape::Panel));
-        assert!(blur_collapses(false, false, Shape::Peek));
+        assert!(blur_collapses(true, false, Shape::Panel, false));
+        assert!(blur_collapses(false, false, Shape::Peek, false));
         // Devolver o foco ao encolher para `active` não recolhe a voz.
-        assert!(!blur_collapses(false, false, Shape::Active));
-        assert!(!blur_collapses(false, false, Shape::Rest));
+        assert!(!blur_collapses(false, false, Shape::Active, false));
+        assert!(!blur_collapses(false, false, Shape::Rest, false));
+    }
+
+    #[test]
+    fn a_late_blur_does_not_close_a_panel_that_is_in_front_again() {
+        assert!(!blur_collapses(true, false, Shape::Panel, true));
+        assert!(!blur_collapses(false, false, Shape::Peek, true));
     }
 
     #[test]
@@ -1777,12 +2128,228 @@ mod tests {
             ..Appearance::default()
         };
         assert!(should_show(false, true, Shape::Rest, hidden, true));
-        for shape in [Shape::Rest, Shape::Active, Shape::Peek] {
+        for shape in [Shape::Rest, Shape::Active, Shape::Peek, Shape::Panel] {
             assert!(!layout_allowed(shape, true));
             assert!(layout_allowed(shape, false));
         }
         assert!(layout_allowed(Shape::Confirm, true));
-        assert!(layout_allowed(Shape::Panel, true));
+    }
+
+    const ID: Option<u64> = Some(7);
+
+    /// Estado com a interface já carregada, numa tela 1920x1080.
+    fn state(mode: RestMode, mascot: Option<Point>) -> Inner {
+        let look = Appearance {
+            rest_mode: mode,
+            ..Appearance::default()
+        };
+        let mut s = Inner::new(1, look, mascot);
+        s.monitors = vec![full_hd(1.0)];
+        apply_layout(&mut s, Shape::Rest, 60.0, 60.0, None);
+        s
+    }
+
+    fn region_on_screen(f: &Frame) -> Rect {
+        on_screen(f.plan)
+    }
+
+    #[test]
+    fn a_late_panel_layout_does_not_cut_the_pending_card() {
+        let mut s = state(RestMode::Capsule, None);
+        provisional_confirm(&mut s, 7);
+        apply_layout(&mut s, Shape::Confirm, 472.0, 300.0, ID);
+        let card = frame(&mut s, true).unwrap().plan.region;
+        for shape in [Shape::Panel, Shape::Peek, Shape::Rest, Shape::Active] {
+            apply_layout(&mut s, shape, 380.0, 200.0, ID);
+            assert_eq!(frame(&mut s, true).unwrap().plan.region, card, "{shape:?}");
+            assert_eq!(s.shape, Shape::Confirm);
+        }
+    }
+
+    #[test]
+    fn the_confirm_clip_is_never_smaller_than_the_card() {
+        let mut s = state(RestMode::Capsule, None);
+        apply_layout(&mut s, Shape::Confirm, 120.0, 40.0, ID);
+        let r = frame(&mut s, true).unwrap().plan.region;
+        assert_eq!((r.w, r.h), (CONFIRM_MIN.0 as i32, CONFIRM_MIN.1 as i32));
+        apply_layout(&mut s, Shape::Confirm, f64::NAN, f64::INFINITY, ID);
+        let r = frame(&mut s, true).unwrap().plan.region;
+        assert_eq!((r.w, r.h), (CONFIRM_MIN.0 as i32, CONFIRM_MIN.1 as i32));
+        // Sem pendência (a linha com o resultado) vale o pedido.
+        apply_layout(&mut s, Shape::Confirm, 120.0, 40.0, None);
+        let r = frame(&mut s, false).unwrap().plan.region;
+        assert_eq!((r.w, r.h), (120, 40));
+    }
+
+    #[test]
+    fn a_new_request_starts_with_the_whole_window_unless_already_measured() {
+        let mut s = state(RestMode::Capsule, None);
+        apply_layout(&mut s, Shape::Confirm, 472.0, 300.0, ID);
+        provisional_confirm(&mut s, 7);
+        assert_eq!(s.size, Some((472.0, 300.0)), "a interface chegou antes");
+        provisional_confirm(&mut s, 8);
+        assert_eq!(s.size, None, "o recorte do cartão anterior não vale");
+    }
+
+    #[test]
+    fn opening_the_panel_keeps_the_pending_card() {
+        let mut s = state(RestMode::Capsule, None);
+        apply_layout(&mut s, Shape::Confirm, 472.0, 300.0, ID);
+        provisional(&mut s, Reason::Text, true);
+        assert_eq!(s.shape, Shape::Confirm);
+        assert!(s.panel_open);
+    }
+
+    #[test]
+    fn a_confirmation_ends_the_drag_and_brings_the_card_on_screen() {
+        let mut s = state(RestMode::Mascot, Some(Point { x: 200, y: 200 }));
+        let window = frame(&mut s, false).unwrap().plan.window;
+        let stop = start_drag(&mut s, false, Some(window)).expect("começou");
+        // Arrastado para fora da tela.
+        s.drag.as_mut().unwrap().to = Point { x: -500, y: 2000 };
+        assert!(
+            !full_hd(1.0)
+                .work
+                .covers(region_on_screen(&frame(&mut s, false).unwrap()))
+        );
+
+        provisional_confirm(&mut s, 7);
+        let f = frame(&mut s, true).unwrap();
+        assert!(stop.load(Ordering::Relaxed), "o laço do mouse para");
+        assert!(
+            full_hd(1.0).work.covers(region_on_screen(&f)),
+            "{:?}",
+            f.plan
+        );
+        assert!(f.show);
+        assert!(
+            start_drag(&mut s, true, Some(window)).is_none(),
+            "sem arrasto novo"
+        );
+        // O mouse solto depois não leva a janela junto.
+        let (c, _) = finish_drag(&mut s, Some((-3000, 3000))).expect("grava onde parou");
+        assert!(
+            full_hd(1.0).work.covers(Rect {
+                x: c.x,
+                y: c.y,
+                w: 1,
+                h: 1
+            }),
+            "{c:?}"
+        );
+        assert_eq!(s.mascot, Some(c));
+        assert!(s.drag.is_none());
+    }
+
+    #[test]
+    fn a_click_without_movement_saves_nothing() {
+        let mut s = state(RestMode::Mascot, Some(Point { x: 200, y: 200 }));
+        let window = frame(&mut s, false).unwrap().plan.window;
+        start_drag(&mut s, false, Some(window)).unwrap();
+        assert!(
+            start_drag(&mut s, false, Some(window)).is_none(),
+            "um por vez"
+        );
+        assert_eq!(finish_drag(&mut s, None), None);
+        assert_eq!(s.mascot, Some(Point { x: 200, y: 200 }));
+        assert!(start_drag(&mut state(RestMode::Capsule, None), false, None).is_none());
+    }
+
+    #[test]
+    fn dragging_across_scales_saves_where_the_mouse_left_it_with_every_origin() {
+        let monitors = vec![
+            monitor(0, 0, 1920, 1080, 1.0, true),
+            monitor(1920, 0, 2560, 1440, 1.5, false),
+        ];
+        for start in [(200, 200), (1800, 200), (200, 900), (1800, 900), (960, 40)] {
+            let start = Point {
+                x: start.0,
+                y: start.1,
+            };
+            let mut s = state(RestMode::Mascot, Some(start));
+            s.monitors = monitors.clone();
+            apply_layout(&mut s, Shape::Rest, 60.0, 60.0, None);
+            let window = frame(&mut s, false).unwrap().plan.window;
+            start_drag(&mut s, false, Some(window)).unwrap();
+            let delta = (3000 - start.x, 700 - start.y);
+            s.drag.as_mut().unwrap().to = offset(start, delta);
+            let f = frame(&mut s, false).unwrap();
+            // Na outra escala, a janela já tem o tamanho de lá e o mascote segue sob o mouse.
+            assert_eq!(f.plan.window.w, physical(WINDOW_W, 1.5), "{:?}", s.layout);
+            let bx = rest_box_px(&monitors[1], s.rest_box);
+            assert_eq!(
+                center_from_window(f.plan.window, s.layout, bx),
+                Point { x: 3000, y: 700 },
+                "{:?}",
+                s.layout
+            );
+            let (c, _) = finish_drag(&mut s, Some(delta)).unwrap();
+            assert_eq!(c, Point { x: 3000, y: 700 }, "{:?}", s.layout);
+        }
+    }
+
+    #[test]
+    fn passive_shapes_do_not_take_activation() {
+        for shape in [Shape::Rest, Shape::Active, Shape::Peek] {
+            assert!(passive(shape, false, false), "{shape:?}");
+            assert!(!passive(shape, true, false), "painel abrindo");
+            assert!(!passive(shape, false, true), "confirmação");
+        }
+        assert!(!passive(Shape::Panel, false, false));
+        assert!(!passive(Shape::Confirm, false, false));
+    }
+
+    #[test]
+    fn extreme_saved_positions_do_not_overflow() {
+        let left = monitor(0, 0, 1920, 1080, 1.0, true);
+        let right = monitor(1920, 0, 1920, 1080, 1.0, false);
+        let both = [left, right];
+        let at = |x, y| pick_monitor(&both, RestMode::Mascot, Some(Point { x, y })).unwrap();
+        assert_eq!(at(i32::MIN, i32::MIN), left);
+        assert_eq!(at(i32::MAX, i32::MAX), right);
+        let mut s = state(
+            RestMode::Mascot,
+            Some(Point {
+                x: i32::MIN,
+                y: i32::MAX,
+            }),
+        );
+        assert!(
+            full_hd(1.0)
+                .work
+                .covers(region_on_screen(&frame(&mut s, false).unwrap()))
+        );
+    }
+
+    #[test]
+    fn fullscreen_is_recomputed_when_the_island_changes_monitor() {
+        let a = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let b = Rect { x: 1920, ..a };
+        let own = Foreground {
+            hwnd: 1,
+            rect: a,
+            class: "Tauri Window".into(),
+            maximized_captioned: false,
+            own: true,
+        };
+        assert!(
+            next_fullscreen(true, a, a, Some(&own)),
+            "foco na ilha: mantém"
+        );
+        assert!(!next_fullscreen(true, a, b, Some(&own)), "outro monitor");
+        let game = Foreground {
+            own: false,
+            rect: b,
+            ..own
+        };
+        assert!(next_fullscreen(false, a, b, Some(&game)));
+        assert!(!next_fullscreen(true, a, a, Some(&game)));
+        assert!(!next_fullscreen(true, a, a, None));
     }
 
     #[test]

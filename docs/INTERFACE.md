@@ -51,7 +51,7 @@ type Layout = {                   // onde a ilha se prende dentro da janela
 | `set_appearance` | `appearance` | valida, grava em `settings.json`, aplica na hora e emite `spark://appearance` |
 | `island_layout` | `{ shape, width, height }` | px lógicos da área visível **e clicável**, já com a margem da sombra; devolve `Promise<Layout>` |
 | `island_open` | — | o usuário abriu o painel: marca "em uso" e dá foco à janela |
-| `island_drag` | — | começa a arrastar a janela (só no modo `mascot`); o núcleo grava a posição ao soltar |
+| `island_drag` | — | arrasta o mascote (só no modo `mascot`, sem confirmação pendente); o núcleo grava a posição ao soltar |
 | `hide_overlay` | — | recolhe para `rest` (nome mantido); nega confirmação pendente, como antes |
 
 | Evento | Payload | Interface faz |
@@ -64,10 +64,13 @@ Ao **crescer**, a interface chama `island_layout` com o tamanho novo, espera e s
 então chama. Assim nada é cortado e fora da ilha os cliques passam para o app de trás.
 
 - **Tamanho máximo:** 480 x 640 px lógicos (menor se a área útil não comportar). Um pedido maior é cortado sem erro.
-- **Confirmação pendente:** `island_layout` com `rest`, `active` ou `peek` é ignorado (o recorte não encolhe).
+- **Confirmação pendente:** só `island_layout` com `confirm` muda o recorte (`rest`, `active`, `peek` e `panel` são
+  ignorados), e o núcleo nunca recorta menos que 472 x 234 (o menor cartão).
+- **Pedido perdido:** o núcleo reenvia o `spark://confirm` pendente (mesmo `id`, `expira_ms` = prazo restante) quando a
+  interface chama `engine_status`. Por isso ela só chama `engine_status` depois de registrar os ouvintes.
 - **Origem nova:** depois de um arrasto do mascote, ou de uma mudança de monitor, se a origem mudar o núcleo emite
   `spark://appearance` e a interface chama `island_layout` de novo para recebê-la, mesmo sem mudar de tamanho.
-  `island_drag` só responde ao soltar.
+  `island_drag` só responde ao soltar, ou antes, se uma confirmação abrir (o arrasto é encerrado ali).
 - **Eventos idempotentes:** a interface pode receber o mesmo evento mais de uma vez. `spark://overlay-shown` repete quando
   o Spark é chamado antes de a interface carregar; `spark://island-rest` chega também quando `hide_overlay` devolve o foco.
 
@@ -75,10 +78,13 @@ então chama. Assim nada é cortado e fora da ilha os cliques passam para o app 
 
 - **"Em uso" não é "visível".** `island::is_engaged` = `panel` aberto ou confirmação na tela. Ele substitui `is_visible()` em
   `display.rs` (senão o monitor nunca dormiria) e `updater.rs` (senão "Instalar sem perguntar" nunca instalaria).
-- Só `panel` e `confirm` tomam o foco. `rest`, `active` e `peek` aparecem sem ativar a janela nem tirar o foco do app atual.
+- Só `panel` e `confirm` tomam o foco. `rest`, `active` e `peek` aparecem sem ativar a janela nem tirar o foco do app
+  atual; clicar ou arrastar neles também não ativa (`WS_EX_NOACTIVATE`). Para abrir o painel a partir deles, chame
+  `island_open`.
 - Atalho Ctrl+Espaço, toque: com voz ativa, cancela a voz; com painel aberto, recolhe; senão abre o painel. Segurar
   continua sendo falar. (Sem foco, o Esc não chega à ilha; o atalho e o botão parar fazem esse papel.)
-- Perder o foco recolhe para `rest`, exceto com confirmação pendente.
+- Perder o foco recolhe para `rest`, exceto com confirmação pendente. Um aviso atrasado, que chega com a ilha já de volta
+  à frente, é ignorado.
 - Posição pela área útil do monitor principal; refeita quando a resolução, a escala ou os monitores mudam. Uma posição
   salva do mascote fora da tela volta para dentro.
 - O mascote fica no monitor onde foi solto. Sem posição salva, começa no topo central da área útil, com origem

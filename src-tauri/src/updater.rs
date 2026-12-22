@@ -666,13 +666,19 @@ pub fn update_dismiss(app: AppHandle) -> UpdateStatus {
     status(&app)
 }
 
+/// `async` para gravar no disco fora da thread principal.
 #[tauri::command]
-pub fn set_update_options(
+pub async fn set_update_options(
     app: AppHandle,
     auto_check: bool,
     auto_install: bool,
 ) -> Result<(), String> {
-    crate::voice::save_update_options(&app, auto_check, auto_install)?;
+    let saver = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::voice::save_update_options(&saver, auto_check, auto_install)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     if let Some(u) = updater(&app) {
         u.wake.notify_one();
     }
