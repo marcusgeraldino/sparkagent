@@ -652,6 +652,18 @@ function startConfirmLock(id: number): void {
   }, CONFIRM_LOCK_MS);
 }
 
+// O cartão pode ter ficado fora do recorte: cancela a contagem e trava de novo até ele ser reapresentado.
+function relockConfirm(id: number): void {
+  const pending = session.confirm;
+  if (pending === null || pending.req.id !== id) return;
+  if (confirmUnlockTimer !== undefined) clearTimeout(confirmUnlockTimer);
+  confirmUnlockTimer = undefined;
+  if (!pending.unlocked) return;
+  pending.unlocked = false;
+  pending.approveArmed &&= !enterHeld;
+  renderConfirm();
+}
+
 // Confirm-end com o mesmo id esconde o cartão; id diferente é ignorado.
 function closeConfirm(id: number, aprovado: boolean, motivo: ConfirmEndEvent["motivo"]): void {
   maxEndedConfirmId = Math.max(maxEndedConfirmId, id);
@@ -907,6 +919,7 @@ async function init(): Promise<void> {
     onStop: () => void cancelVoice(),
     onClickOutside: () => void hideOverlay(),
     onConfirmShown: startConfirmLock,
+    onConfirmHidden: relockConfirm,
   });
   void initUpdates();
   void initAppearance((a) => island.setRestMode(a));

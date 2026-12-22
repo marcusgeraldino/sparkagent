@@ -67,8 +67,10 @@ const delays = new Map<string, number>(); // atraso, em ms, da resposta de um co
 const failures = new Set<string>(); // comandos que falham
 let refusals = 0; // próximos recortes de cartão recusados (applied=false)
 let areaH: number | null = null; // área útil informada no lugar de `maxh`
-let tallLimit = Infinity; // recorte de cartão mais alto que isto é recusado...
-let tallRefusals = 0; // ...este número de vezes
+let areaW: number | null = null; // idem para `maxw`
+let originY: string | null = null; // canto informado no lugar de `oy`
+let clipLimit = { w: Infinity, h: Infinity }; // recorte de cartão maior que isto é recusado...
+let limitRefusals = 0; // ...este número de vezes
 
 function hold(cmd: string): void {
   held.set(cmd, []);
@@ -102,8 +104,9 @@ const commands: Record<string, Handler> = {
       refusals--;
       applied = false; // como o Windows recusando o recorte
     }
-    if (a.shape === "confirm" && Number(a.height) > tallLimit && tallRefusals > 0) {
-      tallRefusals--;
+    const over = Number(a.width) > clipLimit.w || Number(a.height) > clipLimit.h;
+    if (a.shape === "confirm" && over && limitRefusals > 0) {
+      limitRefusals--;
       applied = false;
     }
     (w.__layoutLog ??= []).push({
@@ -116,9 +119,9 @@ const commands: Record<string, Handler> = {
     });
     return {
       origin_x: params.get("ox") ?? "center",
-      origin_y: params.get("oy") ?? "top",
+      origin_y: originY ?? params.get("oy") ?? "top",
       applied,
-      max_width: Number(params.get("maxw") ?? "480"),
+      max_width: areaW ?? Number(params.get("maxw") ?? "480"),
       max_height: areaH ?? Number(params.get("maxh") ?? "640"),
     };
   },
@@ -855,8 +858,8 @@ async function seqCard(): Promise<void> {
     const small = islandH();
     check(`${name}: antes, cartão destravado na área baixa`, !no.disabled && small <= 300 && inside(), `${small} px, recorte ${clip}`);
     w.__layoutLog = w.__layoutLog?.slice(-1);
-    tallLimit = clip;
-    tallRefusals = times;
+    clipLimit = { w: Infinity, h: clip };
+    limitRefusals = times;
     areaH = 640;
     let overflow = 0; // quanto a ilha passou do recorte aplicado
     let hidden = 0; // amostras com botão fora da ilha enquanto o recorte maior não foi aceito
@@ -873,8 +876,7 @@ async function seqCard(): Promise<void> {
     check(`${name}: o cartão destravado continua utilizável`, relocked === 0 && inside(), `${relocked} amostras travado`);
     if (times === Infinity) check(`${name}: tentou de novo e parou`, refused >= 4 && refused <= 6 && islandH() <= small + 1, `${refused} recusas, ${islandH()} px`);
     else check(`${name}: as tentativas seguem até crescer`, refused === 2 && islandH() > small + 50 && applied() > clip, `${refused} recusas, ${small} → ${islandH()} px`);
-    tallLimit = Infinity;
-    tallRefusals = 0;
+    limitRefusals = 0;
     emit("spark://appearance", appearance);
     await sleep(900);
     check(`${name}: aceito de novo, o cartão cresce`, islandH() > small + 50 && !no.disabled && inside(), `${islandH()} px`);
@@ -882,6 +884,99 @@ async function seqCard(): Promise<void> {
     emit("spark://confirm-end", { id, aprovado: false, motivo: "cancelado" });
     await sleep(2600);
   }
+
+  // A área alarga e o núcleo recusa o recorte maior: a camada continua na largura recortada.
+  {
+    voice("idle");
+    island.collapse();
+    areaW = 360;
+    emit("spark://overlay-shown", { reason: "text" });
+    await sleep(700);
+    emit("spark://confirm", confirmRequest(++id, long));
+    await sleep(2200);
+    const clip = last((w.__layoutLog ?? []).filter((l) => l.confirmId === id && l.applied))?.width ?? 0;
+    check("largura: antes, cartão destravado na área estreita", !no.disabled && clip <= 360, `recorte ${clip}`);
+    clipLimit = { w: clip, h: Infinity };
+    limitRefusals = Infinity;
+    areaW = 480;
+    let excess = 0;
+    emit("spark://appearance", appearance);
+    for (let k = 0; k < 150; k++) {
+      await sleep(20);
+      const box = $("island").getBoundingClientRect();
+      for (const el of [document.querySelector('[data-layer="confirm"]') as HTMLElement, no, $("confirm-ok")]) {
+        const r = el.getBoundingClientRect();
+        excess = Math.max(excess, box.left - r.left, r.right - box.right);
+      }
+    }
+    const refused = (w.__layoutLog ?? []).filter((l) => l.confirmId === id && !l.applied).length;
+    check("largura recusada: camada e botões dentro do recorte", excess <= 1 && refused >= 4 && inside(), `excesso ${Math.round(excess)} px, ${refused} recusas`);
+    limitRefusals = 0;
+    emit("spark://appearance", appearance);
+    await sleep(900);
+    const full = $("island").getBoundingClientRect().width;
+    check("largura aceita: o cartão alarga", full > 420 && !no.disabled && inside(), `${Math.round(full)} px`);
+    areaW = null;
+    emit("spark://confirm-end", { id, aprovado: false, motivo: "cancelado" });
+    await sleep(2600);
+  }
+
+  // O núcleo muda o canto ou a área e não recorta: o recorte antigo não vale mais.
+  const acceptedAt = (): number => last((w.__layoutLog ?? []).filter((l) => l.confirmId === id && l.applied))?.t ?? 0;
+  let openedAt = 0;
+  const watch = new MutationObserver(() => {
+    if (!no.disabled) openedAt = performance.now();
+  });
+  watch.observe(no, { attributes: true, attributeFilter: ["disabled"] });
+
+  // Canto novo durante os 700 ms: a contagem em curso é cancelada.
+  voice("idle");
+  island.collapse();
+  await sleep(500);
+  emit("spark://confirm", confirmRequest(++id));
+  await sleep(350);
+  originY = "bottom";
+  refusals = Infinity;
+  emit("spark://appearance", appearance);
+  await sleep(2500);
+  check("canto mudou sem recorte, na contagem: não destrava", no.disabled && $<HTMLButtonElement>("confirm-ok").disabled);
+  refusals = 0;
+  emit("spark://appearance", appearance);
+  await sleep(1800);
+  check(
+    "canto: aceito depois, destrava 700 ms após o recorte",
+    !no.disabled && document.activeElement === no && openedAt - acceptedAt() >= 700,
+    `${Math.round(openedAt - acceptedAt())} ms`,
+  );
+  emit("spark://confirm-end", { id, aprovado: false, motivo: "cancelado" });
+  originY = null;
+  await sleep(2600);
+
+  // Área nova com o cartão já destravado e duas recusas: volta a travar e destrava sozinho.
+  emit("spark://confirm", confirmRequest(++id));
+  await sleep(2000);
+  const wasOpen = !no.disabled;
+  let locked = 0;
+  const relock = new MutationObserver(() => {
+    if (no.disabled) locked++;
+  });
+  relock.observe(no, { attributes: true, attributeFilter: ["disabled"] });
+  openedAt = 0;
+  areaH = 620;
+  refusals = 2;
+  emit("spark://appearance", appearance);
+  await sleep(2500);
+  check("área mudou sem recorte: o cartão destravado volta a travar", wasOpen && locked > 0, `${locked}`);
+  check(
+    "área: a tentativa seguinte destrava de novo, 700 ms após o recorte",
+    !no.disabled && document.activeElement === no && openedAt - acceptedAt() >= 700,
+    `${Math.round(openedAt - acceptedAt())} ms`,
+  );
+  relock.disconnect();
+  watch.disconnect();
+  areaH = null;
+  emit("spark://confirm-end", { id, aprovado: false, motivo: "cancelado" });
+  await sleep(600);
 }
 
 // error_source: a saída perdida em repouso não encerra nem substitui um aviso de microfone. Sem

@@ -72,6 +72,8 @@ export interface IslandHooks {
   onShape?: (shape: Shape) => void;
   // O cartão deste pedido está de fato legível na tela: a trava de segurança conta a partir daqui.
   onConfirmShown?: (id: number) => void;
+  // O recorte deste cartão deixou de valer sem outro no lugar: a trava volta, até nova apresentação.
+  onConfirmHidden?: (id: number) => void;
 }
 
 let hooks: IslandHooks = {};
@@ -381,22 +383,25 @@ function normalizeLayout(l: Layout | null | undefined): Layout | null {
   return { ...l, origin_x: ox, origin_y: oy };
 }
 
-function applyArea(l: Layout): void {
+// Diz se a área mudou.
+function applyArea(l: Layout): boolean {
   const { max_width: w, max_height: h } = l;
-  if (typeof w !== "number" || typeof h !== "number" || w <= 0 || h <= 0) return;
-  if (coreArea?.w === w && coreArea.h === h) return;
+  if (typeof w !== "number" || typeof h !== "number" || w <= 0 || h <= 0) return false;
+  if (coreArea?.w === w && coreArea.h === h) return false;
   coreArea = { w, h };
   refreshSize();
+  return true;
 }
 
-// A janela já foi reposicionada pelo núcleo: a ilha troca de canto na hora, sem deslizar.
-function applyOrigin(l: Layout): void {
-  if (rootEl.dataset.ox === l.origin_x && rootEl.dataset.oy === l.origin_y) return;
+// A janela já foi reposicionada pelo núcleo: a ilha troca de canto na hora, sem deslizar. Diz se mudou.
+function applyOrigin(l: Layout): boolean {
+  if (rootEl.dataset.ox === l.origin_x && rootEl.dataset.oy === l.origin_y) return false;
   islandEl.style.transition = "none";
   rootEl.dataset.ox = l.origin_x;
   rootEl.dataset.oy = l.origin_y;
   void islandEl.offsetWidth;
   islandEl.style.transition = "";
+  return true;
 }
 
 // O pedido falhou ou não foi aplicado: a próxima atualização tenta de novo. Só vale para o último pedido:
@@ -483,9 +488,16 @@ function callLayout(s: Shape, size: Size): Promise<unknown> {
       (l) => {
         const n = normalizeLayout(l);
         if (n === null) return failed();
-        applyOrigin(n);
-        applyArea(n);
-        if (n.applied === false) return failed();
+        const moved = applyOrigin(n);
+        const resized = applyArea(n);
+        if (n.applied === false) {
+          // Canto ou área novos sem recorte novo: o antigo já não diz o que está à vista.
+          if (moved || resized) {
+            clipped = null;
+            if (confirmId !== null) hooks.onConfirmHidden?.(confirmId);
+          }
+          return failed();
+        }
         clipped = { id, w: size.w, h: size.h };
         if (id !== null) {
           if (id === confirmId) resetCardTries();
@@ -512,7 +524,10 @@ function applyVisual(s: Shape, g: Geometry, signal: Signal | null): void {
   islandEl.style.height = `${g.h}px`;
   islandEl.style.borderRadius = `${g.radius}px`;
   drawn = s === "confirm" && confirmId !== null ? { id: confirmId, ...windowSize(g, s, restMode) } : null;
-  if (s === "confirm") layers.confirm.style.maxHeight = `${g.h}px`;
+  if (s === "confirm") {
+    layers.confirm.style.width = `${g.w}px`; // contido no recorte, o conteúdo encolhe junto
+    layers.confirm.style.maxHeight = `${g.h}px`;
+  }
   zoneEl.style.setProperty("--padx", `${g.padX}px`);
   zoneEl.style.setProperty("--near", `${g.near}px`);
   zoneEl.style.setProperty("--far", `${g.far}px`);
@@ -589,10 +604,11 @@ async function transition(): Promise<void> {
   const wide = fitArea(geometry(s, restMode, signal, 0, undefined, textW), space);
   const maxH = Math.max(0, Math.min(MAX_H, Math.floor(space.h - wide.near - wide.far)));
   // O cartão à vista só muda de medida quando o recorte novo for respondido: medir não pode mexer nele.
-  const held = s === "confirm" && drawn !== null && drawn.id === confirmId ? layers.confirm.style.maxHeight : null;
+  const card = layers.confirm.style;
+  const held = s === "confirm" && drawn !== null && drawn.id === confirmId ? [card.width, card.maxHeight] : null;
   showLayer(s, wide, maxH);
   const contentH = s === "peek" || s === "panel" || s === "confirm" ? layers[s].offsetHeight : 0;
-  if (held !== null) layers.confirm.style.maxHeight = held;
+  if (held !== null) [card.width, card.maxHeight] = held;
   const g = fitArea(geometry(s, restMode, signal, contentH, maxH, textW), space);
   const win = windowSize(g, s, restMode);
   const key = `${s}|${restMode}|${signal}|${confirmId}|${g.w}x${g.h}|${win.w}x${win.h}`;
