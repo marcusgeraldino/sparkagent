@@ -22,8 +22,6 @@ pub const WINDOW_W: f64 = 480.0;
 pub const WINDOW_H: f64 = 640.0;
 /// Caixa do repouso enquanto a interface ainda não informou a dela (px lógicos).
 const DEFAULT_REST_BOX: (f64, f64) = (60.0, 60.0);
-/// Distância do canto para um mascote que nunca foi arrastado (px lógicos).
-const MASCOT_MARGIN: f64 = 24.0;
 /// Um clique na bandeja logo depois de a perda de foco fechar o painel significa "fechar".
 const TRAY_AFTER_BLUR: Duration = Duration::from_millis(500);
 /// Teto de um arrasto (rede de segurança se o botão "prender").
@@ -250,25 +248,27 @@ fn clamp_center(c: Point, bx: (i32, i32), work: Rect) -> Point {
     }
 }
 
-/// Centro do mascote a usar: o salvo (trazido para dentro) ou o canto inferior direito.
+/// Centro do mascote a usar: o salvo (trazido para dentro) ou o topo central da área útil.
 fn mascot_center(m: &Monitor, saved: Option<Point>, rest_box: (f64, f64)) -> Point {
     let bx = rest_box_px(m, rest_box);
-    let margin = physical(MASCOT_MARGIN, m.scale);
     let c = saved.unwrap_or(Point {
-        x: m.work.right() - margin - bx.0 / 2,
-        y: m.work.bottom() - margin - bx.1 / 2,
+        x: m.work.x + m.work.w / 2,
+        y: m.work.y + bx.1 / 2,
     });
     clamp_center(c, bx, m.work)
 }
 
-/// Origem pelo quadrante do mascote: a ilha cresce na direção do meio da tela. Nos outros modos, topo
-/// central.
+/// Origem pelo quadrante do mascote: a ilha cresce na direção do meio da tela; no meio exato da largura
+/// (a posição inicial), cresce para os dois lados. Nos outros modos, topo central.
 fn origin_for(mode: RestMode, center: Point, work: Rect) -> Layout {
     if mode != RestMode::Mascot {
         return TOP_CENTER;
     }
+    let from_middle = center.x - (work.x + work.w / 2);
     Layout {
-        origin_x: if center.x < work.x + work.w / 2 {
+        origin_x: if from_middle.abs() <= 1 {
+            OriginX::Center
+        } else if from_middle < 0 {
             OriginX::Left
         } else {
             OriginX::Right
@@ -1552,6 +1552,13 @@ mod tests {
         assert_eq!(at(1800, 100), layout(OriginX::Right, OriginY::Top));
         assert_eq!(at(100, 900), layout(OriginX::Left, OriginY::Bottom));
         assert_eq!(at(1800, 900), layout(OriginX::Right, OriginY::Bottom));
+        assert_eq!(
+            at(960, 100),
+            TOP_CENTER,
+            "no meio: cresce para os dois lados"
+        );
+        assert_eq!(at(958, 100), layout(OriginX::Left, OriginY::Top));
+        assert_eq!(at(962, 900), layout(OriginX::Right, OriginY::Bottom));
         for mode in [RestMode::Capsule, RestMode::Line, RestMode::Hidden] {
             assert_eq!(origin_for(mode, Point { x: 100, y: 900 }, work), TOP_CENTER);
         }
@@ -1660,16 +1667,30 @@ mod tests {
     }
 
     #[test]
-    fn default_mascot_is_the_bottom_right_corner_scaled() {
-        let m = full_hd(1.5);
-        let c = mascot_center(&m, None, (96.0, 96.0));
-        assert_eq!(
-            c,
-            Point {
-                x: 1920 - 36 - 72,
-                y: m.work.h - 36 - 72
-            }
-        );
+    fn mascot_without_a_saved_position_starts_at_the_top_center() {
+        for scale in [1.0, 1.5] {
+            // Barra de tarefas no topo: o topo é o da área útil, não o do monitor.
+            let mut m = monitor(1920, -200, 2560, 1440, scale, true);
+            m.work.y += 48;
+            m.work.h = 1440 - 48;
+            let bx = (60.0, 60.0);
+            let c = mascot_center(&m, None, bx);
+            let l = origin_for(RestMode::Mascot, c, m.work);
+            assert_eq!(l, TOP_CENTER);
+            let rest = on_screen(plan(&m, RestMode::Mascot, None, bx, l, Some(bx)));
+            assert_eq!(rest.y, m.work.y, "{scale}");
+            assert_eq!(rest.x + rest.w / 2, m.work.x + m.work.w / 2, "{scale}");
+            let panel = on_screen(plan(
+                &m,
+                RestMode::Mascot,
+                None,
+                bx,
+                l,
+                Some((472.0, 600.0)),
+            ));
+            assert_eq!(panel.y, rest.y);
+            assert_eq!(panel.x + panel.w / 2, rest.x + rest.w / 2);
+        }
     }
 
     #[test]

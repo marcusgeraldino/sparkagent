@@ -63,6 +63,14 @@ type Layout = {                   // onde a ilha se prende dentro da janela
 Ao **crescer**, a interface chama `island_layout` com o tamanho novo, espera e só então anima. Ao **encolher**, anima e só
 então chama. Assim nada é cortado e fora da ilha os cliques passam para o app de trás.
 
+- **Tamanho máximo:** 480 x 640 px lógicos (menor se a área útil não comportar). Um pedido maior é cortado sem erro.
+- **Confirmação pendente:** `island_layout` com `rest`, `active` ou `peek` é ignorado (o recorte não encolhe).
+- **Origem nova:** depois de um arrasto do mascote, ou de uma mudança de monitor, se a origem mudar o núcleo emite
+  `spark://appearance` e a interface chama `island_layout` de novo para recebê-la, mesmo sem mudar de tamanho.
+  `island_drag` só responde ao soltar.
+- **Eventos idempotentes:** a interface pode receber o mesmo evento mais de uma vez. `spark://overlay-shown` repete quando
+  o Spark é chamado antes de a interface carregar; `spark://island-rest` chega também quando `hide_overlay` devolve o foco.
+
 ## Regras do núcleo
 
 - **"Em uso" não é "visível".** `island::is_engaged` = `panel` aberto ou confirmação na tela. Ele substitui `is_visible()` em
@@ -73,6 +81,8 @@ então chama. Assim nada é cortado e fora da ilha os cliques passam para o app 
 - Perder o foco recolhe para `rest`, exceto com confirmação pendente.
 - Posição pela área útil do monitor principal; refeita quando a resolução, a escala ou os monitores mudam. Uma posição
   salva do mascote fora da tela volta para dentro.
+- O mascote fica no monitor onde foi solto. Sem posição salva, começa no topo central da área útil, com origem
+  `center`/`top`; fora do meio, a origem segue o quadrante e a ilha cresce na direção do centro da tela.
 - As garantias da confirmação (`confirm.rs`: trava de 700 ms, pressão nova, prazo, negar ao recolher) não mudam.
 
 ## Tema
