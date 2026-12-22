@@ -1,9 +1,10 @@
-//! Spark — núcleo do app: bandeja, atalho global e janela overlay.
+//! Spark — núcleo do app: bandeja, atalho global e janela overlay (a "ilha", em [`island`]).
 //! O motor de IA vive em [`engine`]; contrato em `docs/ARCHITECTURE.md`.
 
 mod confirm;
 mod display;
 mod engine;
+mod island;
 mod settings;
 mod updater;
 mod vision;
@@ -12,14 +13,14 @@ mod voice;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{
-    AppHandle, Emitter, Manager, RunEvent, WebviewWindow,
+    AppHandle, Manager, RunEvent, WebviewWindow,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 const OVERLAY: &str = "overlay";
-/// Segurar o atalho por mais que isso = falar; menos = abrir/fechar o overlay.
+/// Segurar o atalho por mais que isso = falar; menos = toque (ver [`island::tap`]).
 const HOLD_TO_TALK: Duration = Duration::from_millis(300);
 
 /// Se um Pressed chega com o atalho "preso" e sem eventos há mais que isso, o Released anterior se perdeu
@@ -215,7 +216,7 @@ fn overlay(app: &AppHandle) -> Option<WebviewWindow> {
 fn run_act(app: &AppHandle, act: Act) {
     match act {
         Act::None => {}
-        Act::Toggle => toggle_overlay(app),
+        Act::Toggle => island::tap(app),
         Act::Finish => voice::finish_listening(app),
     }
 }
@@ -243,7 +244,7 @@ fn on_hotkey(app: &AppHandle, state: ShortcutState) {
                     hotkey().abort_start(generation);
                     return;
                 }
-                show_overlay(&app);
+                show_overlay(&app, island::Reason::Voice);
                 voice::listen_now(&app);
                 let outcome = hotkey().started(generation);
                 match outcome {
@@ -260,32 +261,28 @@ fn on_hotkey(app: &AppHandle, state: ShortcutState) {
     }
 }
 
-pub(crate) fn show_overlay(app: &AppHandle) {
-    let Some(win) = overlay(app) else { return };
-    let _ = win.center();
-    let _ = win.show();
-    let _ = win.set_focus();
-    let _ = app.emit("spark://overlay-shown", ());
+/// Mostra a ilha. O motivo decide a forma e se toma o foco (só texto e confirmação).
+pub(crate) fn show_overlay(app: &AppHandle, reason: island::Reason) {
+    island::show(app, reason);
+    renew_activity(app);
+}
+
+/// Mostra o cartão do pedido `id`, se ele ainda estiver pendente.
+pub(crate) fn show_confirm(app: &AppHandle, id: u64) {
+    island::show_confirm(app, id);
+    renew_activity(app);
+}
+
+/// Toda abertura adianta os modelos de voz e renova a atividade do monitor.
+fn renew_activity(app: &AppHandle) {
     voice::preload(app);
     display::touch(true);
 }
 
-fn toggle_overlay(app: &AppHandle) {
-    let Some(win) = overlay(app) else { return };
-    if win.is_visible().unwrap_or(false) {
-        confirm::on_overlay_hidden(app);
-        let _ = win.hide();
-    } else {
-        show_overlay(app);
-    }
-}
-
+/// Recolhe a ilha para o repouso (a interface pediu); nega a confirmação pendente.
 #[tauri::command]
 fn hide_overlay(app: AppHandle) {
-    if let Some(win) = overlay(&app) {
-        confirm::on_overlay_hidden(&app);
-        let _ = win.hide();
-    }
+    island::dismiss(&app, false);
 }
 
 fn build_tray(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
@@ -311,7 +308,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "open" => show_overlay(app),
+            "open" => show_overlay(app, island::Reason::Text),
             "reset" => {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move { engine::reset(&app).await });
@@ -327,7 +324,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
                 ..
             } = event
             {
-                toggle_overlay(tray.app_handle());
+                island::tray_click(tray.app_handle());
             }
         })
         .build(app)?;
@@ -366,7 +363,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         // Uma segunda instância só abre o overlay da que já está rodando.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_overlay(app)
+            show_overlay(app, island::Reason::Text)
         }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -383,27 +380,25 @@ pub fn run() {
                 // Outro programa pode já usar o atalho; a bandeja continua funcionando.
                 log::warn!("não foi possível registrar Ctrl+Espaço: {e}");
             }
-            // Fecha o overlay ao perder o foco, como um launcher.
+            // Perder o foco recolhe a ilha, como um launcher (nunca com confirmação pendente).
             if let Some(win) = overlay(app.handle()) {
                 let w = win.clone();
                 win.on_window_event(move |e| match e {
-                    // Com uma confirmação pendente o overlay fica (o usuário precisa responder).
-                    tauri::WindowEvent::Focused(false) => {
-                        if !confirm::has_pending(w.app_handle()) {
-                            let _ = w.hide();
-                        }
+                    tauri::WindowEvent::Focused(false) => island::on_blur(w.app_handle()),
+                    tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                        island::on_scale_changed(w.app_handle())
                     }
-                    // Alt+F4 destruiria o overlay e o Spark não o reabriria mais: só esconde.
+                    // Alt+F4 destruiria a ilha e o Spark não a reabriria mais: só recolhe.
                     tauri::WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
-                        confirm::on_overlay_hidden(w.app_handle());
-                        let _ = w.hide();
+                        island::dismiss(w.app_handle(), true);
                     }
                     _ => {}
                 });
             }
             engine::setup(app.handle())?;
             voice::setup(app.handle());
+            island::setup(app.handle()); // depois da voz, que carrega o settings.json
             display::setup(app.handle());
             vision::setup(app.handle(), voice::screen_vision_enabled(app.handle()));
             updater::setup(app.handle());
@@ -412,6 +407,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             hide_overlay,
+            island::island_layout,
+            island::island_open,
+            island::island_drag,
+            island::get_appearance,
+            island::set_appearance,
             engine::ask,
             engine::reset_conversation,
             engine::engine_status,

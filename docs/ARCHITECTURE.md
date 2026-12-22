@@ -6,7 +6,7 @@ interface em HTML/CSS/TS (WebView2), motor de IA = **Claude CLI** (`claude`) rod
 modelo como um servidor **MCP** (`spark-mcp`).
 
 ```
-Ctrl+Espaço / bandeja ──► overlay (src/) ──invoke("ask")──► engine (src-tauri/src/engine)
+Ctrl+Espaço / bandeja ──► ilha (src/)    ──invoke("ask")──► engine (src-tauri/src/engine)
                                                               │ stdin  (stream-json)
                                                               ▼
                                                claude -p --model haiku ... (processo quente)
@@ -14,7 +14,7 @@ Ctrl+Espaço / bandeja ──► overlay (src/) ──invoke("ask")──► eng
                                                               ▼
                                                       spark-mcp.exe (crates/spark-mcp)
                                                       abrir_app, volume, ...
-overlay ◄── eventos spark://delta | spark://done | ... ◄─────┘ stdout (stream-json)
+ilha    ◄── eventos spark://delta | spark://done | ... ◄─────┘ stdout (stream-json)
 ```
 
 ## Layout do repositório
@@ -22,10 +22,29 @@ overlay ◄── eventos spark://delta | spark://done | ... ◄─────�
 | Caminho | Dono | Conteúdo |
 |---|---|---|
 | `Cargo.toml` | núcleo | workspace (`src-tauri`, `crates/spark-mcp`), perfil release |
-| `src-tauri/src/lib.rs`, `main.rs` | núcleo | builder Tauri, bandeja, atalho global, janela overlay |
+| `src-tauri/src/lib.rs`, `main.rs` | núcleo | builder Tauri, bandeja, atalho global |
+| `src-tauri/src/island.rs` | núcleo | janela `overlay` (a "ilha"): geometria, visibilidade, foco, aparência |
 | `src-tauri/src/engine/**` | engine | gerência do processo `claude`, parser stream-json, comandos Tauri |
 | `crates/spark-mcp/**` | módulos | servidor MCP stdio com as ferramentas do Spark |
-| `src/**`, `index.html` | interface | overlay |
+| `src/**`, `index.html` | interface | a ilha |
+
+## Janela (a "ilha")
+
+As formas, a aparência em repouso e os comandos e eventos da ilha são o contrato de [INTERFACE.md](INTERFACE.md). Aqui
+fica só como o núcleo (`src-tauri/src/island.rs`) cumpre.
+
+- **Sem tremor:** a janela `overlay` é transparente, de tamanho fixo (752 x 480 lógicos), e `SetWindowRgn` recorta a área
+  visível e clicável, filhos do WebView2 inclusive. Redimensionar a janela desloca o conteúdo por alguns quadros; trocar
+  só o recorte, não.
+- **Sem roubar foco:** mostrar e esconder é Win32 direto (`SW_SHOWNOACTIVATE`), nunca `show()`/`hide()` do Tauri. Só o
+  texto e a confirmação tomam o foco; ao recolher ele volta para o app anterior. É janela de ferramenta (fora do Alt+Tab
+  e da barra de tarefas).
+- **"Em uso" não é "visível":** a ilha pode ficar sempre na tela. Quem precisa saber se o Spark está em uso (tela
+  acordada, instalação automática) usa `island::is_engaged`: painel aberto ou confirmação pendente.
+- **Atalho e perda de foco:** regras em [INTERFACE.md](INTERFACE.md), "Regras do núcleo".
+- **Sem verificação periódica:** tela cheia, monitores e área útil chegam por `SetWinEventHook` e por uma janela oculta.
+  O gancho de movimento vale só para a thread da janela em primeiro plano.
+- Nada é mostrado antes de a interface chamar `island_layout` pela primeira vez (salvo uma confirmação).
 
 ## Contrato interface ⇄ núcleo
 
@@ -36,7 +55,10 @@ overlay ◄── eventos spark://delta | spark://done | ... ◄─────�
 | `ask` | `{ text: string }` | `Promise<number>` = `turn_id` | engine |
 | `reset_conversation` | — | `Promise<void>` | engine |
 | `engine_status` | — | `Promise<EngineStatus>` | engine |
-| `hide_overlay` | — | `Promise<void>` | núcleo (lib.rs) |
+| `hide_overlay` | — | `Promise<void>` (recolhe a ilha para o repouso; nega confirmação pendente) | núcleo (lib.rs) |
+
+Os demais comandos da ilha (`island_layout`, `island_open`, `island_drag`, `get_appearance`, `set_appearance`) estão em
+[INTERFACE.md](INTERFACE.md).
 
 `ask` rejeita (string de erro) se o motor estiver ocupado ou indisponível.
 
@@ -49,7 +71,9 @@ overlay ◄── eventos spark://delta | spark://done | ... ◄─────�
 | `spark://tool` | `{ turn_id: number, name: string }` — modelo começou a usar uma ferramenta |
 | `spark://done` | `{ turn_id: number, text: string, duration_ms: number }` — `text` é a resposta completa |
 | `spark://error` | `{ turn_id: number \| null, message: string }` |
-| `spark://overlay-shown` | `null` — overlay ficou visível (focar o input) |
+| `spark://overlay-shown` | `{ reason: "text" \| "voice" \| "confirm" }`: o núcleo chamou a ilha |
+
+`spark://island-rest` e `spark://appearance` estão em [INTERFACE.md](INTERFACE.md).
 
 ```ts
 type EngineStatus = {
@@ -132,7 +156,7 @@ Valores padrão no código, sobrescritos opcionalmente por `%APPDATA%\com.spark.
 - **Quando instala:** o download nunca interrompe nada. O reinício (`Install`) só ocorre com **nenhum** turno do motor
   (`engine::is_busy`), voz ativa (`voice::interaction_active`: ouvindo, transcrevendo, falando ou conversa contínua) nem
   confirmação pendente (`confirm::has_pending`), e depois de 3 s seguidos de calma. Com "Atualizar agora" o pedido fica
-  em espera (`waiting: true`) até lá. Com `auto_update_install` exige ainda o **overlay oculto**; uma versão silenciada por
+  em espera (`waiting: true`) até lá. Com `auto_update_install` exige ainda a ilha **fora de uso** (`island::is_engaged` falso); uma versão silenciada por
   "Depois" não é instalada sozinha. Antes de o instalador assumir, `on_before_exit` fecha display/voz/motor como o `Exit`.
 - **Segurança:** a assinatura minisign do pacote é verificada pelo plugin contra a chave pública do `tauri.conf.json`
   (`plugins.updater.pubkey`). A chave privada só existe nos secrets da CI. Endpoint:
@@ -178,7 +202,7 @@ adulterado e chave pública trocada); para antes de instalar.
 
 Fluxo: "Spark" (ou **segurar Ctrl+Espaço**, ou o botão de microfone) → ouvir → transcrever (local) → `ask` no motor →
 a resposta aparece em texto **e** é falada frase a frase (local), quando a pergunta veio por voz.
-Tocar Ctrl+Espaço rápido continua abrindo/fechando o overlay em modo texto.
+Tocar Ctrl+Espaço rápido cancela a voz ativa; sem voz, abre ou recolhe o painel de texto.
 
 ### Comandos
 
@@ -192,7 +216,7 @@ Tocar Ctrl+Espaço rápido continua abrindo/fechando o overlay em modo texto.
 
 | Evento | Payload |
 |---|---|
-| `spark://voice` | `VoiceStatus` (mudou o estado) |
+| `spark://voice` | `VoiceStatus` (mudou o estado, o detalhe, `conversation` ou `error_source`) |
 | `spark://voice-level` | `{ level: number }`, de 0 a 1, até ~20/s, só durante `listening` |
 | `spark://voice-turn` | `{ turn_id: number, text: string }`: o núcleo transcreveu e já chamou `ask`; a interface adota esse turno como o atual (pergunta = `text`) |
 | `spark://models` | `{ id: string, downloaded: number, total: number \| null, done: boolean }`: download dos modelos (1ª execução) |
@@ -201,9 +225,14 @@ Tocar Ctrl+Espaço rápido continua abrindo/fechando o overlay em modo texto.
 type VoiceStatus = {
   state: "loading" | "idle" | "listening" | "transcribing" | "speaking" | "off" | "error";
   detail: string | null;   // ex.: "Baixando modelos de voz…", "Microfone não encontrado"
+  conversation: boolean;   // há sessão de voz em andamento, mesmo em "idle"
+  error_source: "input" | "output" | null; // em "error": microfone ou saída; null se não for de dispositivo
 };
 ```
 `loading` = baixando/carregando modelos; `idle` = esperando "Spark"; `off` = voz desativada/indisponível (o texto continua funcionando).
+`conversation` fica `true` do "Spark"/atalho/botão até o fim da conversa contínua, inclusive em `idle` (esperando o modelo,
+ou na pausa antes de voltar a ouvir): a interface usa para oferecer "parar". Se o download dos modelos falhar, o estado é
+`error` com o motivo em `detail` (o texto continua funcionando).
 
 ### Dispositivos de áudio e configurações
 
@@ -222,18 +251,26 @@ Configurações persistentes em `%APPDATA%\com.spark.assistant\settings.json` (s
 ausente ou corrompido = padrão do Windows):
 
 ```json
-{ "output_device": null, "input_device": null, "wake_display": true, "auto_update_check": true, "auto_update_install": false }
+{ "output_device": null, "input_device": null, "wake_display": true, "screen_vision": false,
+  "auto_update_check": true, "auto_update_install": false,
+  "appearance": { "rest_mode": "capsule", "mascot_opacity": 0.45, "hide_in_fullscreen": true },
+  "mascot_position": null }
 ```
 `wake_display` (padrão `true`; arquivos antigos sem o campo ficam ligados): acordar o monitor ao chamar o Spark (abaixo).
 `auto_update_check` (padrão `true`) e `auto_update_install` (padrão `false`): ver "Atualizações". Arquivos antigos sem esses
-campos ficam com os padrões. `set_settings` **preserva** as duas opções de atualização já gravadas (o painel de áudio envia o
-objeto inteiro e não pode desfazê-las); elas só mudam por `set_update_options`.
+campos ficam com os padrões. `appearance` é a aparência da ilha (tipo em [INTERFACE.md](INTERFACE.md)) e
+`mascot_position` o centro do mascote em px físicos (`null` = topo central); um valor inválido em um deles vira o padrão
+sem descartar o resto do arquivo. `set_settings` aceita um objeto **parcial** (campo ausente fica como está; `null` em
+dispositivo = padrão do Windows) e **não muda** as opções de atualização, a aparência nem a posição, mesmo se vierem:
+elas só mudam por `set_update_options`, `set_appearance` e o arrasto do mascote.
+
+Gravações do `settings.json` são uma por vez e fora da thread principal; as leituras nunca esperam o disco.
 
 | Comando | Args | Efeito |
 |---|---|---|
 | `audio_devices` | — | `Promise<{ outputs: Dev[], inputs: Dev[] }>`, `Dev = { id: string, label: string, is_default: boolean }` |
-| `get_settings` | — | `Promise<{ output_device: string \| null, input_device: string \| null, wake_display: boolean }>` |
-| `set_settings` | `settings` (mesmo formato; `wake_display` ausente = `true`) | valida os ids (erro legível se não existir), grava e aplica na hora, sem reiniciar |
+| `get_settings` | — | `Promise<Settings>`: o objeto do `settings.json` acima |
+| `set_settings` | `settings` (parcial: `output_device`, `input_device`, `wake_display`, `screen_vision`) | valida os ids enviados (erro legível se não existir), grava e aplica na hora, sem reiniciar |
 | `test_output` | — | fala "Teste de som do Spark." na saída atual; erro legível se a voz não carregou |
 | `audio_in_use` | — | `Promise<{ output: string, input: string }>`: rótulos em uso agora (extra; `""` = ainda não aberto) |
 
@@ -245,12 +282,12 @@ objeto inteiro e não pode desfazê-las); elas só mudam por `set_update_options
 
 Se o som sai pelo monitor (HDMI/DisplayPort) e ele entra em descanso, o Windows **remove o endpoint de áudio** (medido: some
 ~0,3–0,6 s depois de apagar a tela). Com `wake_display` ligado, ao iniciar uma interação (palavra de ativação, atalho, botão do
-microfone, overlay aberto) o Spark chama `SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED)` **e** um `SendInput` de
+microfone, painel aberto) o Spark chama `SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED)` **e** um `SendInput` de
 movimento de mouse nulo (dx=dy=0, não mexe no cursor). Medido (`examples/wake_display`): só o primeiro **não** liga uma tela já
 apagada (20 s sem saída); com o `SendInput` o endpoint volta em ~0,4–0,5 s.
 
-A tela é mantida acordada enquanto há interação (overlay visível, ouvindo, transcrevendo, falando ou conversa contínua) e solta
-com `SetThreadExecutionState(ES_CONTINUOUS)` ~3 s depois que ela acaba (Esc, fim da conversa, overlay escondido sem voz, erro),
+A tela é mantida acordada enquanto há interação (ilha em uso, ouvindo, transcrevendo, falando ou conversa contínua) e solta
+com `SetThreadExecutionState(ES_CONTINUOUS)` ~3 s depois que ela acaba (Esc, fim da conversa, painel recolhido sem voz, erro),
 ao desligar a opção, ao sair do app e por um timeout de segurança de 10 min sem atividade. Uma thread própria (`spark-display`)
 segura o estado (ele vale por thread e some com ela); `display::Wake` é a máquina de estados pura e testada.
 
@@ -278,14 +315,15 @@ Uma conversa começa com "Spark", segurar o atalho ou o botão de microfone. Dep
   observa a chamada no evento `spark://tool`, deixa a despedida ser falada e não volta a ouvir;
 - o usuário fica em silêncio por `no_speech_timeout_s` (5 s) depois de o Spark voltar a ouvir;
 - Esc / `voice_cancel`, transcrição vazia ou erro no turno.
-Sem cancelamento de eco: com alto-falante (sem fone), falar por cima da resposta não a interrompe; use o atalho ou Esc.
+Sem cancelamento de eco: com alto-falante (sem fone), falar por cima da resposta não a interrompe; use o atalho, o botão
+parar ou Esc (o Esc só chega com o foco na ilha).
 
 ## Fase 2: confirmação de ações (núcleo ⇄ spark-mcp ⇄ interface)
 
 Pesquisa na web e ferramentas locais dividem o mesmo modelo, e as `mcp__spark__*` são pré-autorizadas: uma página
 maliciosa poderia induzir o modelo a abrir uma URL de phishing ou mexer no volume. Por isso `abrir_app` e
 `definir_volume` (no `spark-mcp`) **pedem permissão ao núcleo** antes de executar; o núcleo aprova na hora ou pergunta
-ao usuário (overlay ou voz). `obter_volume` e `encerrar_conversa` não passam pelo canal.
+ao usuário (ilha ou voz). `obter_volume` e `encerrar_conversa` não passam pelo canal.
 
 ### Canal spark-mcp → núcleo
 
@@ -338,8 +376,9 @@ descendente (cadeia de pais via Toolhelp) do processo `claude` do worker dono do
 ### Visão da tela (`ver_tela`, `src-tauri/src/vision.rs`)
 
 - O **núcleo** captura (GDI, thread de prioridade mínima, ~1 quadro/s, maior lado 1568 px, JPEG) o monitor da janela em
-  primeiro plano e guarda os últimos 10 s **só na RAM**. Quadros iguais não são recodificados. O overlay é excluído das
-  capturas (`set_content_protected`), e por isso também não aparece em prints ou compartilhamento de tela.
+  primeiro plano e guarda os últimos 10 s **só na RAM**. Quadros iguais não são recodificados. Com a visão ligada, a ilha é
+  excluída das capturas (`set_content_protected`), e por isso também não aparece em prints ou compartilhamento de tela;
+  desligada, ela aparece.
 - No início do turno o histórico é **congelado** (`freeze`), e solto no fim: `segundos` conta a partir da pergunta.
 - `ver_tela {segundos?: 0..10}` passa pelo mesmo canal, com token, PID, barreira e política. Aprovado, a resposta traz
   `"imagens":[{"rotulo","dados"(base64)}]` (até 4 do passado + a de agora); falha do núcleo vem em `"erro"`. Nada vai para
@@ -357,8 +396,8 @@ descendente (cadeia de pais via Toolhelp) do processo `claude` do worker dono do
 | `spark://confirm` | `{ "id": u64, "turn_id": u64, "acao": "abrir_url"\|..., "titulo": "Abrir o site exemplo.com?", "detalhe": "exemplo.com — https://exemplo.com/x", "expira_ms": 30000 }` |
 | `spark://confirm-end` | `{ "id": u64, "aprovado": bool, "motivo": "usuario"\|"voz"\|"tempo"\|"cancelado" }` |
 
-Ao emitir `spark://confirm` o núcleo mostra o overlay (mesmo se oculto). Enquanto houver confirmação pendente o overlay
-**não** se esconde ao perder o foco.
+Ao emitir `spark://confirm` o núcleo mostra a ilha (mesmo se oculta) e toma o foco. Enquanto houver confirmação pendente
+ela **não** recolhe ao perder o foco, não se esconde (tela cheia inclusive) e não encolhe.
 
 ### Comando
 
@@ -370,7 +409,7 @@ Ao emitir `spark://confirm` o núcleo mostra o overlay (mesmo se oculto). Enquan
 
 - Teclado/clique: `confirm_action`. Voz (turnos falados): ver abaixo. O que vier primeiro resolve.
 - 30 s sem resposta → negado `tempo`. `cancel_turn` (palavra de ativação), reset, promoção, erro/fim do turno ou
-  shutdown → negado `cancelado`. Esconder o overlay (Esc, atalho, `hide_overlay`, fechar) → negado `usuario`.
+  shutdown → negado `cancelado`. Recolher a ilha (Esc, atalho, bandeja, `hide_overlay`, fechar) → negado `usuario`.
 - O tempo esperando confirmação **não** conta para `turn_timeout_secs`: o prazo do turno é estendido por ele.
 
 ### Voz

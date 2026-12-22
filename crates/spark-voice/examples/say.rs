@@ -25,7 +25,7 @@ fn main() {
             .expect("sem Ready")
         {
             VoiceEvent::Ready => break,
-            VoiceEvent::Error(e) => println!("(erro) {e}"),
+            VoiceEvent::Error { message, .. } => println!("(erro) {message}"),
             _ => {}
         }
     }
@@ -47,7 +47,7 @@ fn main() {
                 println!("fim da fala após {:.2}s", t1.elapsed().as_secs_f32());
                 break;
             }
-            VoiceEvent::Error(e) => println!("(erro) {e}"),
+            VoiceEvent::Error { message, .. } => println!("(erro) {message}"),
             _ => {}
         }
     }

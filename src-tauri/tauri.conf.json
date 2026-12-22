@@ -15,16 +15,18 @@
       {
         "label": "overlay",
         "title": "Spark",
-        "width": 680,
-        "height": 420,
+        "width": 752,
+        "height": 480,
         "visible": false,
+        "focus": false,
         "decorations": false,
         "transparent": true,
         "shadow": false,
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "resizable": false,
-        "center": true
+        "maximizable": false,
+        "minimizable": false
       }
     ],
     "security": {

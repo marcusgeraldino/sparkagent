@@ -178,6 +178,9 @@ pub async fn reset_conversation(state: State<'_, Engine>) -> Result<(), String> 
 pub async fn engine_status(state: State<'_, Engine>) -> Result<EngineStatus, String> {
     let inner = state.0.clone();
     inner.kick_warm(); // reavalia "unavailable" (ex.: usuário instalou o claude depois)
+    // A interface chama isto depois de registrar os ouvintes: um pedido de confirmação que ela
+    // tenha perdido enquanto carregava vai de novo.
+    inner.confirm.resend_pending();
     Ok(inner.lock().status.clone())
 }
 

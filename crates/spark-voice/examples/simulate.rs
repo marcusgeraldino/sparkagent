@@ -67,7 +67,7 @@ fn main() {
                     );
                     break;
                 }
-                Ok(VoiceEvent::Error(e)) => println!("erro: {e}"),
+                Ok(VoiceEvent::Error { message, .. }) => println!("erro: {message}"),
                 Ok(_) => {}
                 Err(_) => {
                     println!("timeout");

@@ -3,5 +3,7 @@
 .nodal{display:inline-block;width:52px;height:52px;flex:none;position:relative;contain:layout style}
 .nodal>svg,.nodal>canvas{display:block;width:100%;height:100%;pointer-events:none}
 .nodal[data-rendered]>svg{display:none}
-html[data-motion="paused"] *,html[data-motion="paused"] *::before,html[data-motion="paused"] *::after{animation-play-state:paused!important;transition:none!important}
+/* Um só relógio: as animações CSS ficam sempre pausadas e avançam junto do canvas (island-view.ts, tick).
+   Assim o compositor não produz quadros por conta própria; em rest o relógio para. */
+html *,html *::before,html *::after{animation-play-state:paused!important}
 @media(prefers-reduced-motion:reduce){.nodal *{animation:none!important;transition:none!important}}

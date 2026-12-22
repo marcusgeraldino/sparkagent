@@ -6,7 +6,7 @@
 //!   pergunta, e a espera pelo modelo ou pela confirmação não pode empurrar isso para fora da janela.
 //! * Nada vai para o disco nem para o log. Os quadros só saem daqui por [`frames`], chamada pelo canal de
 //!   confirmação depois de a ação ser aprovada. Desligar a opção apaga tudo na hora.
-//! * O overlay do Spark é excluído das capturas (`set_content_protected`), senão taparia o centro da tela.
+//! * A ilha do Spark é excluída das capturas (`set_content_protected`), senão taparia parte da tela.
 
 use base64::Engine as _;
 use serde::Serialize;

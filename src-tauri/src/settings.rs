@@ -1,12 +1,13 @@
 //! Configurações do usuário em `%APPDATA%\com.spark.assistant\settings.json` (separado do
 //! `config.json` do motor). Escrita atômica; arquivo ausente ou corrompido = valores padrão.
 
+use crate::island::{Appearance, Point};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::Path;
 
 /// `null` = acompanhar o dispositivo padrão do Windows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub output_device: Option<String>,
@@ -19,8 +20,14 @@ pub struct Settings {
     pub screen_vision: bool,
     /// Verificar atualizações sozinho (ao iniciar e a cada 24 h). Padrão: ligado.
     pub auto_update_check: bool,
-    /// Instalar sem perguntar, só com o Spark ocioso e o overlay oculto. Padrão: desligado.
+    /// Instalar sem perguntar, só com o Spark ocioso e fora de uso. Padrão: desligado.
     pub auto_update_install: bool,
+    /// Aparência da ilha. Valores inválidos viram o padrão sem descartar o resto do arquivo.
+    #[serde(deserialize_with = "Appearance::lenient")]
+    pub appearance: Appearance,
+    /// Centro do mascote (px físicos), depois de arrastado.
+    #[serde(deserialize_with = "Point::lenient")]
+    pub mascot_position: Option<Point>,
 }
 
 impl Default for Settings {
@@ -32,6 +39,8 @@ impl Default for Settings {
             screen_vision: false,
             auto_update_check: true,
             auto_update_install: false,
+            appearance: Appearance::default(),
+            mascot_position: None,
         }
     }
 }
@@ -46,13 +55,52 @@ impl Settings {
         }
         self
     }
+}
 
-    /// Copia as opções de atualização de `other`: o painel de áudio envia o objeto inteiro e não pode
-    /// sobrescrever o que o painel de atualizações mudou por conta própria.
-    pub fn keep_update_options(mut self, other: &Settings) -> Self {
-        self.auto_update_check = other.auto_update_check;
-        self.auto_update_install = other.auto_update_install;
+/// Campo presente no JSON (mesmo `null`) vira `Some`; ausente fica `None`.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
+/// O que `set_settings` recebe: só o que muda. As opções de atualização, a aparência e a posição do
+/// mascote têm comandos próprios e são ignoradas aqui, mesmo se vierem.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct SettingsPatch {
+    /// `Some(None)` = `null` = padrão do Windows.
+    #[serde(deserialize_with = "present")]
+    pub output_device: Option<Option<String>>,
+    #[serde(deserialize_with = "present")]
+    pub input_device: Option<Option<String>>,
+    pub wake_display: Option<bool>,
+    pub screen_vision: Option<bool>,
+}
+
+impl SettingsPatch {
+    /// Id vazio/só espaços vira `null` (padrão do Windows).
+    pub fn normalized(mut self) -> Self {
+        for d in [&mut self.output_device, &mut self.input_device]
+            .into_iter()
+            .flatten()
+        {
+            if d.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                *d = None;
+            }
+        }
         self
+    }
+
+    pub fn apply(&self, current: &Settings) -> Settings {
+        let mut new = current.clone();
+        if let Some(d) = &self.output_device {
+            new.output_device = d.clone();
+        }
+        if let Some(d) = &self.input_device {
+            new.input_device = d.clone();
+        }
+        new.wake_display = self.wake_display.unwrap_or(new.wake_display);
+        new.screen_vision = self.screen_vision.unwrap_or(new.screen_vision);
+        new
     }
 }
 
@@ -96,12 +144,39 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::island::RestMode;
 
     fn tmp(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("spark-settings-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d.join("settings.json")
+    }
+
+    fn patch(json: &str) -> SettingsPatch {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_partial_patch_changes_only_what_it_carries() {
+        let current = Settings {
+            output_device: Some("o".into()),
+            input_device: Some("m".into()),
+            wake_display: false,
+            screen_vision: true,
+            ..Settings::default()
+        };
+        assert_eq!(patch("{}").apply(&current), current);
+        let s = patch(r#"{"screen_vision":false}"#).apply(&current);
+        assert!(!s.screen_vision && !s.wake_display);
+        assert_eq!(s.output_device.as_deref(), Some("o"));
+        // `null` e vazio em dispositivo = padrão do Windows; o outro fica.
+        for json in [r#"{"output_device":null}"#, r#"{"output_device":"  "}"#] {
+            let s = patch(json).normalized().apply(&current);
+            assert_eq!(s.output_device, None, "{json}");
+            assert_eq!(s.input_device.as_deref(), Some("m"));
+            assert!(s.screen_vision);
+        }
     }
 
     #[test]
@@ -152,14 +227,64 @@ mod tests {
         };
         save(&p, &a).unwrap();
         assert_eq!(load(&p), a);
-        // Um envio do painel de áudio (valores antigos) não desfaz as opções de atualização.
-        let from_audio = Settings {
-            output_device: Some("o".into()),
-            ..Settings::default()
-        };
-        let merged = from_audio.keep_update_options(&a);
+        // Um envio do painel de áudio (mesmo com valores antigos) não desfaz as opções de atualização.
+        let merged = patch(r#"{"output_device":"o","auto_update_check":true}"#).apply(&a);
         assert_eq!(merged.output_device.as_deref(), Some("o"));
         assert!(!merged.auto_update_check && merged.auto_update_install);
+    }
+
+    #[test]
+    fn old_file_gets_the_default_look() {
+        let p = tmp("old-look");
+        std::fs::write(&p, r#"{"output_device":"o","wake_display":false}"#).unwrap();
+        let s = load(&p);
+        assert_eq!(s.appearance, Appearance::default());
+        assert_eq!(s.mascot_position, None);
+        assert_eq!(s.output_device.as_deref(), Some("o"));
+    }
+
+    #[test]
+    fn invalid_look_does_not_discard_the_rest_of_the_file() {
+        let p = tmp("bad-look");
+        std::fs::write(
+            &p,
+            r#"{"output_device":"o","mascot_position":{"x":"a"},
+                "appearance":{"theme":"roxo","rest_mode":"balão","mascot_opacity":9,"hide_in_fullscreen":false}}"#,
+        )
+        .unwrap();
+        let s = load(&p);
+        assert_eq!(s.output_device.as_deref(), Some("o"));
+        assert_eq!(s.mascot_position, None);
+        assert_eq!(s.appearance.theme, crate::island::Theme::System);
+        assert_eq!(s.appearance.rest_mode, RestMode::Capsule);
+        assert_eq!(s.appearance.mascot_opacity, 1.0);
+        assert!(!s.appearance.hide_in_fullscreen, "o campo bom vale");
+        std::fs::write(&p, r#"{"appearance":7,"wake_display":false}"#).unwrap();
+        let s = load(&p);
+        assert_eq!(s.appearance, Appearance::default());
+        assert!(!s.wake_display);
+    }
+
+    #[test]
+    fn look_roundtrips_and_is_kept_by_audio_saves() {
+        let p = tmp("look");
+        let a = Settings {
+            appearance: Appearance {
+                theme: crate::island::Theme::Light,
+                rest_mode: RestMode::Mascot,
+                mascot_opacity: 0.8,
+                hide_in_fullscreen: false,
+            },
+            mascot_position: Some(Point { x: -40, y: 900 }),
+            ..Settings::default()
+        };
+        save(&p, &a).unwrap();
+        assert_eq!(load(&p), a);
+        // O painel de áudio não mexe na aparência, mesmo mandando uma antiga.
+        let merged = patch(r#"{"output_device":"o","appearance":{"rest_mode":"line"}}"#).apply(&a);
+        assert_eq!(merged.output_device.as_deref(), Some("o"));
+        assert_eq!(merged.appearance, a.appearance);
+        assert_eq!(merged.mascot_position, a.mascot_position);
     }
 
     #[test]

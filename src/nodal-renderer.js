@@ -133,7 +133,8 @@ function render(ctx,size,scene,level,still) {
   scene.positions=positions;scene.drawOrder=list;
 }
 
-export function initNodal(root=document) {
+// `onFrame(now)`: chamado a cada quadro desenhado, para o resto do movimento andar no mesmo relógio.
+export function initNodal(root=document,onFrame=()=>{}) {
   const reduced=matchMedia('(prefers-reduced-motion: reduce)');let raf=0,timer=0,last=0,disposed=false;
   const scenes=[...root.querySelectorAll('.nodal')].map(el=>{
     const canvas=document.createElement('canvas');canvas.setAttribute('aria-hidden','true');el.append(canvas);el.dataset.rendered='true';
@@ -153,8 +154,11 @@ export function initNodal(root=document) {
     raf=0;if(disposed)return;
     const dt=last?Math.min((now-last)/1000,.15):0;
     const moving=scenes.filter(active);
-    const interval=moving.every(s=>s.el.dataset.state==='ready')?1000/15:1000/30;
+    const interval=moving.every(s=>s.el.dataset.state==='ready')?1000/15:1000/20;
+    // Teto de quadros: em telas de alta taxa o rAF chega antes do intervalo; espera o próximo.
+    if(moving.length&&last&&now-last<interval-1){raf=requestAnimationFrame(frame);return;}
     for(const s of moving)draw(s,dt);last=now;
+    if(moving.length)onFrame(now);
     // Sleep between presentation frames instead of waking on every display refresh.
     if(moving.length&&!reduced.matches)timer=window.setTimeout(()=>{timer=0;raf=requestAnimationFrame(frame)},Math.max(0,interval-8-(performance.now()-now)));
   }
@@ -163,7 +167,7 @@ export function initNodal(root=document) {
     for(const s of scenes){
       const size=Math.round(s.el.getBoundingClientRect().width*Math.min(devicePixelRatio||1,2));
       if(size&&size!==s.size){s.size=size;s.canvas.width=size;s.canvas.height=size;draw(s,0,true);}
-      if(reduced.matches||!active(s))draw(s,0,true);
+      if(s.size&&!s.el.closest('[hidden]')&&(reduced.matches||!active(s)))draw(s,0,true);
     }
     if(reduced.matches||!scenes.some(active)){cancelAnimationFrame(raf);clearTimeout(timer);raf=0;timer=0;last=0;}
     else if(!raf&&!timer){last=0;raf=requestAnimationFrame(frame);}

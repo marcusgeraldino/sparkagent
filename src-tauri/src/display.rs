@@ -11,12 +11,12 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
-/// Sem nenhuma atividade por tanto tempo, solta a tela mesmo que o overlay siga aberto.
+/// Sem nenhuma atividade por tanto tempo, solta a tela mesmo que o painel siga aberto.
 pub const SAFETY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Depois que a interação acaba, espera isto antes de soltar (cobre pausas entre a resposta e a próxima
-/// escuta, e a troca de estado do overlay).
+/// escuta, e a troca de estado da ilha).
 pub const RELEASE_GRACE: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_secs(1);
 
@@ -62,7 +62,7 @@ impl Wake {
         self.held
     }
 
-    /// Um passo. `enabled`: opção ligada. `want`: há interação em curso (overlay visível, ouvindo,
+    /// Um passo. `enabled`: opção ligada. `want`: há interação em curso (ilha em uso, ouvindo,
     /// transcrevendo, falando ou conversa contínua). `activity`: aconteceu algo agora (renova o timeout de
     /// segurança). `start`: começou uma interação (palavra de ativação, atalho, botão, overlay aberto).
     pub fn step(
@@ -166,12 +166,6 @@ pub fn setup(app: &AppHandle) {
     }
 }
 
-fn overlay_visible(app: &AppHandle) -> bool {
-    app.get_webview_window("overlay")
-        .and_then(|w| w.is_visible().ok())
-        .unwrap_or(false)
-}
-
 fn apply(act: Act) {
     match act {
         Act::None => {}
@@ -214,8 +208,10 @@ fn run(app: AppHandle, rx: Receiver<Msg>) {
             Err(RecvTimeoutError::Timeout) => (false, false),
         };
         let enabled = crate::voice::wake_display_enabled(&app);
-        // Só consulta o estado da voz/overlay quando a opção está ligada.
-        let want = enabled && (overlay_visible(&app) || crate::voice::interaction_active(&app));
+        // Só consulta o estado da voz/ilha quando a opção está ligada. A ilha em repouso não conta: senão o
+        // monitor nunca dormiria.
+        let want =
+            enabled && (crate::island::is_engaged(&app) || crate::voice::interaction_active(&app));
         apply(wake.step(Instant::now(), enabled, want, activity, start));
     }
 }

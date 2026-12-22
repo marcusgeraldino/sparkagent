@@ -58,7 +58,8 @@ pub struct Activity {
     pub voice: bool,
     /// Confirmação de ação pendente.
     pub confirm: bool,
-    pub overlay_visible: bool,
+    /// Painel aberto ou confirmação na tela (a ilha em repouso não conta).
+    pub engaged: bool,
 }
 
 impl Activity {
@@ -173,7 +174,7 @@ impl Machine {
             }
             Phase::Ready => {
                 let calm = !act.busy() && self.idle_for(now) >= IDLE_GRACE;
-                let auto = opts.auto_install && !self.dismissed() && !act.overlay_visible;
+                let auto = opts.auto_install && !self.dismissed() && !act.engaged;
                 if calm && (self.want_install || auto) {
                     Action::Install
                 } else {
@@ -362,7 +363,7 @@ fn activity(app: &AppHandle) -> Activity {
         turn: crate::engine::is_busy(app),
         voice: crate::voice::interaction_active(app),
         confirm: crate::confirm::has_pending(app),
-        overlay_visible: crate::overlay(app).is_some_and(|w| w.is_visible().unwrap_or(false)),
+        engaged: crate::island::is_engaged(app),
     }
 }
 
@@ -665,13 +666,19 @@ pub fn update_dismiss(app: AppHandle) -> UpdateStatus {
     status(&app)
 }
 
+/// `async` para gravar no disco fora da thread principal.
 #[tauri::command]
-pub fn set_update_options(
+pub async fn set_update_options(
     app: AppHandle,
     auto_check: bool,
     auto_install: bool,
 ) -> Result<(), String> {
-    crate::voice::save_update_options(&app, auto_check, auto_install)?;
+    let saver = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::voice::save_update_options(&saver, auto_check, auto_install)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     if let Some(u) = updater(&app) {
         u.wake.notify_one();
     }
@@ -699,7 +706,7 @@ mod tests {
         turn: false,
         voice: false,
         confirm: false,
-        overlay_visible: false,
+        engaged: false,
     };
 
     fn s(n: u64) -> Duration {
@@ -887,7 +894,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_install_does_not_need_the_overlay_hidden() {
+    fn explicit_install_does_not_need_the_island_at_rest() {
         let t0 = Instant::now();
         let mut m = Machine::new(t0);
         found(&mut m, t0, "0.2.0");
@@ -896,14 +903,14 @@ mod tests {
         m.download_done(Ok(()));
         let later = calm(&mut m, t0);
         let open = Activity {
-            overlay_visible: true,
+            engaged: true,
             ..IDLE
         };
         assert_eq!(m.next_action(later, ON, open), Action::Install);
     }
 
     #[test]
-    fn auto_install_needs_idle_and_hidden_overlay() {
+    fn auto_install_needs_idle_and_island_out_of_use() {
         let t0 = Instant::now();
         let mut m = Machine::new(t0);
         found(&mut m, t0, "0.2.0");
@@ -913,13 +920,13 @@ mod tests {
         m.download_done(Ok(()));
         let later = calm(&mut m, t0);
         let open = Activity {
-            overlay_visible: true,
+            engaged: true,
             ..IDLE
         };
         assert_eq!(
             m.next_action(later, AUTO, open),
             Action::None,
-            "overlay aberto"
+            "painel aberto"
         );
         assert_eq!(
             m.next_action(later, AUTO, Activity { turn: true, ..IDLE }),

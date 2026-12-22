@@ -4,9 +4,10 @@
 //! Fluxo: "Spark" / segurar Ctrl+Espaço / botão → transcrição local → `engine::ask_text` →
 //! os deltas desse turno são falados frase a frase.
 
-use crate::settings::{self, Settings};
+use crate::island::{Appearance, Point};
+use crate::settings::{self, Settings, SettingsPatch};
 use serde::{Deserialize, Serialize};
-use spark_voice::{DeviceInUse, Voice, VoiceConfig, VoiceEvent};
+use spark_voice::{DeviceInUse, ErrorSource, Voice, VoiceConfig, VoiceEvent};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Listener, Manager, State};
@@ -34,6 +35,60 @@ pub enum VoiceState {
 pub struct VoiceStatus {
     pub state: VoiceState,
     pub detail: Option<String>,
+    /// Há sessão de voz em andamento, mesmo em `idle` (esperando o modelo ou na pausa antes de voltar a
+    /// ouvir): a interface ainda oferece "parar".
+    pub conversation: bool,
+    /// Com `state: error`, o dispositivo que falhou (`"input"` ou `"output"`), vindo de quem emitiu o
+    /// erro; `null` nos demais estados e erros. A interface só silencia `"output"` em repouso.
+    pub error_source: Option<&'static str>,
+}
+
+/// Estado, detalhe e origem do erro a publicar.
+type StatusChange = (VoiceState, Option<String>, Option<ErrorSource>);
+
+/// O status a publicar, se algo mudou. `change`: estado e detalhe novos (`None` = só a conversa).
+fn next_status(
+    current: &VoiceStatus,
+    change: Option<StatusChange>,
+    conversation: bool,
+) -> Option<VoiceStatus> {
+    let (state, detail, error_source) = match change {
+        Some((state, detail, source)) => (state, detail, source.map(ErrorSource::as_str)),
+        None => (current.state, current.detail.clone(), current.error_source),
+    };
+    let new = VoiceStatus {
+        state,
+        detail,
+        conversation,
+        error_source,
+    };
+    (new != *current).then_some(new)
+}
+
+/// Status quando o download dos modelos falha: `error`, que a interface mostra (`off` só aparece na dica
+/// do microfone).
+fn download_failure(error: &str) -> (VoiceState, String) {
+    (
+        VoiceState::Error,
+        format!("Voz indisponível: falha ao baixar os modelos ({error})"),
+    )
+}
+
+/// Grava e troca as configurações, uma gravação por vez (`writing`). `settings` só fica travado para ler
+/// e para trocar, nunca durante o disco: quem lê não espera. Devolve (antes, depois); se `save` falhar,
+/// nada muda.
+fn persist(
+    writing: &Mutex<()>,
+    settings: &Mutex<Settings>,
+    save: impl FnOnce(&Settings) -> Result<(), String>,
+    change: impl FnOnce(&Settings) -> Settings,
+) -> Result<(Settings, Settings), String> {
+    let _turn = lock(writing);
+    let old = lock(settings).clone();
+    let new = change(&old);
+    save(&new)?;
+    *lock(settings) = new.clone();
+    Ok((old, new))
 }
 
 /// Etapa da confirmação por voz de uma ação.
@@ -248,6 +303,10 @@ impl Conv {
 pub struct VoiceHub {
     voice: Mutex<Option<Arc<Voice>>>,
     status: Mutex<VoiceStatus>,
+    /// Mantém os `spark://voice` na ordem das mudanças (travado antes de `conv` e de `status`).
+    publishing: Mutex<()>,
+    /// Uma gravação do `settings.json` por vez.
+    writing: Mutex<()>,
     /// Único dono do estado da conversa. Ordem de locks: motor → `conv` → `status`;
     /// nunca chamar o motor nem emitir eventos (que têm ouvintes aqui) com `conv` travado.
     conv: Mutex<Conv>,
@@ -326,14 +385,32 @@ impl VoiceHub {
                 .then(|| lock(&self.audio).notice())
                 .flatten()
         });
-        let new = VoiceStatus { state, detail };
-        let mut cur = lock(&self.status);
-        if *cur != new {
+        self.publish(app, Some((state, detail, None)));
+    }
+
+    /// `error` com a origem informada pelo motor de voz.
+    fn set_error(&self, app: &AppHandle, detail: String, source: Option<ErrorSource>) {
+        self.publish(app, Some((VoiceState::Error, Some(detail), source)));
+    }
+
+    /// A conversa contínua pode ter começado ou acabado sem o estado mudar. Chamar sem `conv` travado.
+    fn publish_conversation(&self, app: &AppHandle) {
+        self.publish(app, None);
+    }
+
+    fn publish(&self, app: &AppHandle, change: Option<StatusChange>) {
+        let _order = lock(&self.publishing);
+        let conversation = lock(&self.conv).conversation;
+        let new = {
+            let mut cur = lock(&self.status);
+            let Some(new) = next_status(&cur, change, conversation) else {
+                return;
+            };
             *cur = new.clone();
-            drop(cur);
-            crate::display::touch(false); // mudança de estado da voz = atividade
-            let _ = app.emit("spark://voice", new);
-        }
+            new
+        };
+        crate::display::touch(false); // mudança de estado da voz = atividade
+        let _ = app.emit("spark://voice", new);
     }
 
     fn state(&self) -> VoiceState {
@@ -353,7 +430,11 @@ pub fn setup(app: &AppHandle) {
         status: Mutex::new(VoiceStatus {
             state: VoiceState::Loading,
             detail: Some("Preparando voz…".into()),
+            conversation: false,
+            error_source: None,
         }),
+        publishing: Mutex::new(()),
+        writing: Mutex::new(()),
         conv: Mutex::new(Conv::default()),
         settings: Mutex::new(
             settings_path(app)
@@ -418,11 +499,8 @@ async fn init(app: AppHandle) {
         );
         if let Err(e) = res {
             log::warn!("falha ao baixar modelos de voz: {e}");
-            h.set_status(
-                &app,
-                VoiceState::Off,
-                Some(format!("Voz indisponível: {e}")),
-            );
+            let (state, detail) = download_failure(&e.to_string());
+            h.set_status(&app, state, Some(detail));
             return;
         }
     }
@@ -485,7 +563,7 @@ fn on_voice_event(app: &AppHandle, ev: VoiceEvent) {
             ev,
             VoiceEvent::Cancelled
                 | VoiceEvent::Ready
-                | VoiceEvent::Error(_)
+                | VoiceEvent::Error { .. }
                 | VoiceEvent::Level(_)
                 | VoiceEvent::OutputDevice(_)
                 | VoiceEvent::InputDevice(_)
@@ -509,7 +587,7 @@ fn on_voice_event(app: &AppHandle, ev: VoiceEvent) {
                     v.stop_speaking();
                 }
             }
-            crate::show_overlay(app);
+            crate::show_overlay(app, crate::island::Reason::Voice);
             h.set_status(app, VoiceState::Listening, None);
         }
         VoiceEvent::Listening => h.set_status(app, VoiceState::Listening, None),
@@ -550,9 +628,9 @@ fn on_voice_event(app: &AppHandle, ev: VoiceEvent) {
         }
         VoiceEvent::OutputDevice(d) => on_audio_device(app, &h, d, false),
         VoiceEvent::InputDevice(d) => on_audio_device(app, &h, d, true),
-        VoiceEvent::Error(msg) => {
-            log::warn!("voz: {msg}");
-            h.set_status(app, VoiceState::Error, Some(msg));
+        VoiceEvent::Error { message, source } => {
+            log::warn!("voz: {message}");
+            h.set_error(app, message, source);
         }
     }
 }
@@ -627,7 +705,8 @@ fn on_transcript(app: &AppHandle, h: &VoiceHub, text: String) {
         crate::confirm::answer_by_voice(app, id, &text);
         return;
     }
-    let Some(session) = lock(&h.conv).accept_transcript() else {
+    let session = lock(&h.conv).accept_transcript();
+    let Some(session) = session else {
         h.set_status(app, VoiceState::Idle, None);
         return;
     };
@@ -635,6 +714,7 @@ fn on_transcript(app: &AppHandle, h: &VoiceHub, text: String) {
     let text = text.trim().to_owned();
     if text.is_empty() {
         lock(&h.conv).end_if_session(session);
+        h.publish_conversation(app);
         return;
     }
     log::debug!("transcrição: {text}");
@@ -659,6 +739,7 @@ fn on_transcript(app: &AppHandle, h: &VoiceHub, text: String) {
         Err(m) if m == SESSION_GONE => {} // cancelado no meio: descarta em silêncio
         Err(message) => {
             lock(&h.conv).end_if_session(session);
+            h.publish_conversation(app);
             #[derive(Clone, Serialize)]
             struct Err {
                 turn_id: Option<u64>,
@@ -744,12 +825,15 @@ fn listen_engine(app: &AppHandle) {
             return;
         };
         // Erro do turno falado (ou erro geral do motor): fala o que já estava no buffer e encerra.
-        let mut c = lock(&h.conv);
-        if c.error_turn(p.turn_id)
-            && let Some(v) = h.voice()
         {
-            v.speak_end();
+            let mut c = lock(&h.conv);
+            if c.error_turn(p.turn_id)
+                && let Some(v) = h.voice()
+            {
+                v.speak_end();
+            }
         }
+        h.publish_conversation(&a);
     });
 }
 
@@ -777,6 +861,8 @@ fn maybe_resume(app: &AppHandle) {
         }
         if c.end_requested {
             c.end();
+            drop(c);
+            h.publish_conversation(&app);
             return;
         }
         v.listen();
@@ -864,14 +950,18 @@ pub fn confirm_ended(app: &AppHandle, id: u64) {
 pub fn listen_now(app: &AppHandle) -> Option<u64> {
     let h = hub(app)?;
     let v = h.voice()?;
-    let mut c = lock(&h.conv);
-    let session = c.start();
-    v.listen();
+    let session = {
+        let mut c = lock(&h.conv);
+        let session = c.start();
+        v.listen();
+        session
+    };
+    h.publish_conversation(app);
     crate::display::touch(true);
     Some(session)
 }
 
-/// Começa a carregar o modelo de transcrição em segundo plano (overlay abriu / atalho pressionado).
+/// Começa a carregar o modelo de transcrição em segundo plano (ilha chamada / atalho pressionado).
 pub fn preload(app: &AppHandle) {
     if let Some(v) = hub(app).and_then(|h| h.voice()) {
         v.preload();
@@ -903,17 +993,45 @@ pub fn update_options(app: &AppHandle) -> (bool, bool) {
     })
 }
 
-/// Grava as opções de atualização (atômico), sem mexer nos dispositivos de áudio.
-pub fn save_update_options(app: &AppHandle, check: bool, install: bool) -> Result<(), String> {
+/// Muda um pedaço do `settings.json` (atômico): o resto fica como está.
+fn change_settings(app: &AppHandle, f: impl FnOnce(&mut Settings)) -> Result<(), String> {
     let h = hub(app).ok_or("O Spark ainda está iniciando.")?;
     let path = settings_path(app).ok_or("Sem pasta de dados para salvar as configurações.")?;
-    let mut s = lock(&h.settings);
-    let mut new = s.clone();
-    new.auto_update_check = check;
-    new.auto_update_install = install;
-    settings::save(&path, &new)?;
-    *s = new;
-    Ok(())
+    persist(
+        &h.writing,
+        &h.settings,
+        |s| settings::save(&path, s),
+        |current| {
+            let mut new = current.clone();
+            f(&mut new);
+            new
+        },
+    )
+    .map(|_| ())
+}
+
+/// Grava as opções de atualização, sem mexer no resto.
+pub fn save_update_options(app: &AppHandle, check: bool, install: bool) -> Result<(), String> {
+    change_settings(app, |s| {
+        s.auto_update_check = check;
+        s.auto_update_install = install;
+    })
+}
+
+/// Aparência da ilha e posição do mascote.
+pub fn island_settings(app: &AppHandle) -> (Appearance, Option<Point>) {
+    hub(app).map_or_else(Default::default, |h| {
+        let s = lock(&h.settings);
+        (s.appearance, s.mascot_position)
+    })
+}
+
+pub fn save_appearance(app: &AppHandle, appearance: Appearance) -> Result<(), String> {
+    change_settings(app, |s| s.appearance = appearance)
+}
+
+pub fn save_mascot_position(app: &AppHandle, position: Point) -> Result<(), String> {
+    change_settings(app, |s| s.mascot_position = Some(position))
 }
 
 /// Há uma interação por voz em curso (ouvindo, transcrevendo, falando ou conversa contínua)?
@@ -953,12 +1071,15 @@ pub fn shutdown(app: &AppHandle) {
 pub fn cancel(app: &AppHandle) {
     let Some(h) = hub(app) else { return };
     let voice = h.voice();
-    let mut c = lock(&h.conv);
-    c.cancel(voice.is_some());
-    if let Some(v) = voice {
-        v.cancel();
-        v.stop_speaking();
+    {
+        let mut c = lock(&h.conv);
+        c.cancel(voice.is_some());
+        if let Some(v) = voice {
+            v.cancel();
+            v.stop_speaking();
+        }
     }
+    h.publish_conversation(app);
 }
 
 #[tauri::command]
@@ -1020,9 +1141,10 @@ pub async fn audio_devices() -> Result<AudioDevices, String> {
     })
 }
 
+/// `async`: fora da thread principal. Não espera gravação em andamento (ver `persist`).
 #[tauri::command]
-pub fn get_settings(state: State<'_, VoiceHub>) -> Settings {
-    lock(&state.settings).clone()
+pub async fn get_settings(state: State<'_, VoiceHub>) -> Result<Settings, String> {
+    Ok(lock(&state.settings).clone())
 }
 
 /// Rótulos dos dispositivos em uso agora (também chegam por `spark://audio-device`).
@@ -1035,27 +1157,25 @@ pub fn audio_in_use(state: State<'_, VoiceHub>) -> AudioDeviceEvent {
     }
 }
 
-/// Valida os ids, grava (atômico) e aplica na hora. Com a voz ainda carregando, vale na partida dela.
+/// Valida os ids, grava (atômico) e aplica na hora. Aceita o objeto parcial: campo ausente fica como
+/// está. Com a voz ainda carregando, vale na partida dela.
 #[tauri::command]
 pub async fn set_settings(
     app: AppHandle,
     state: State<'_, VoiceHub>,
-    settings: Settings,
+    settings: SettingsPatch,
 ) -> Result<(), String> {
-    // As opções de atualização têm comandos próprios (`set_update_options`).
-    let new = settings
-        .normalized()
-        .keep_update_options(&lock(&state.settings));
-    let check = new.clone();
+    let patch = settings.normalized();
+    let check = patch.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        if let Some(id) = &check.output_device
+        if let Some(Some(id)) = &check.output_device
             && !spark_voice::device_exists(false, id)
         {
             return Err(format!(
                 "A saída de áudio escolhida não existe mais ({id}). Atualize a lista de dispositivos."
             ));
         }
-        if let Some(id) = &check.input_device
+        if let Some(Some(id)) = &check.input_device
             && !spark_voice::device_exists(true, id)
         {
             return Err(format!(
@@ -1068,8 +1188,19 @@ pub async fn set_settings(
     .map_err(|e| format!("falha ao validar os dispositivos: {e}"))??;
 
     let path = settings_path(&app).ok_or("Sem pasta de dados para salvar as configurações.")?;
-    settings::save(&path, &new)?;
-    let old = std::mem::replace(&mut *lock(&state.settings), new.clone());
+    let saver = app.clone();
+    // A mescla parte do que estiver gravado na hora, depois da validação acima.
+    let (old, new) = tauri::async_runtime::spawn_blocking(move || {
+        let h = hub(&saver).ok_or("O Spark ainda está iniciando.")?;
+        persist(
+            &h.writing,
+            &h.settings,
+            |s| settings::save(&path, s),
+            |current| patch.apply(current),
+        )
+    })
+    .await
+    .map_err(|e| format!("falha ao salvar as configurações: {e}"))??;
     log::info!(
         "áudio: configurações salvas (saída={}, entrada={})",
         new.output_device.as_deref().unwrap_or("padrão do Windows"),
@@ -1141,6 +1272,98 @@ mod tests {
             download_message(&all),
             format!("Baixando modelos de voz (~{total} MB)…")
         );
+    }
+
+    #[test]
+    fn status_is_published_when_only_the_conversation_changes() {
+        let idle = VoiceStatus {
+            state: VoiceState::Idle,
+            detail: Some("aviso".into()),
+            conversation: false,
+            error_source: None,
+        };
+        assert_eq!(next_status(&idle, None, false), None);
+        let talking = next_status(&idle, None, true).unwrap();
+        assert!(talking.conversation);
+        assert_eq!((talking.state, &talking.detail), (idle.state, &idle.detail));
+        let change = Some((VoiceState::Listening, None, None));
+        let listening = next_status(&talking, change.clone(), true).unwrap();
+        assert!(listening.conversation && listening.state == VoiceState::Listening);
+        assert_eq!(next_status(&listening, change, true), None);
+    }
+
+    #[test]
+    fn the_error_source_is_published_with_the_error_and_leaves_with_it() {
+        let idle = VoiceStatus {
+            state: VoiceState::Idle,
+            detail: None,
+            conversation: false,
+            error_source: None,
+        };
+        let failed = |source| Some((VoiceState::Error, Some("falhou".to_string()), source));
+        let mic = next_status(&idle, failed(Some(ErrorSource::Input)), false).unwrap();
+        assert_eq!(mic.error_source, Some("input"));
+        // a conversa mudando não perde a origem
+        let talking = next_status(&mic, None, true).unwrap();
+        assert_eq!(talking.error_source, Some("input"));
+        // mesmo texto, outra origem: publica
+        let out = next_status(&mic, failed(Some(ErrorSource::Output)), false).unwrap();
+        assert_eq!(out.error_source, Some("output"));
+        // erro que não é de dispositivo e saída do erro: null
+        let other = next_status(&out, failed(None), false).unwrap();
+        assert_eq!(other.error_source, None);
+        let back = next_status(&mic, Some((VoiceState::Idle, None, None)), false).unwrap();
+        assert_eq!(back.error_source, None);
+        // o campo vai sempre no payload, como `null` quando não há origem
+        let json = |s: &VoiceStatus| serde_json::to_value(s).unwrap();
+        assert_eq!(json(&mic)["error_source"], "input");
+        assert!(
+            json(&back)
+                .as_object()
+                .unwrap()
+                .contains_key("error_source")
+        );
+        assert!(json(&back)["error_source"].is_null());
+    }
+
+    #[test]
+    fn a_failed_download_is_an_error_with_the_cause() {
+        let (state, detail) = download_failure("sem rede");
+        assert_eq!(state, VoiceState::Error);
+        assert!(detail.contains("sem rede"), "{detail}");
+    }
+
+    #[test]
+    fn reading_settings_never_waits_for_the_disk() {
+        let writing = Mutex::new(());
+        let settings = Mutex::new(Settings::default());
+        let off = |s: &Settings| Settings {
+            wake_display: false,
+            ..s.clone()
+        };
+        let (old, new) = persist(
+            &writing,
+            &settings,
+            |_| {
+                // No meio da gravação: a leitura passa e ainda vê o valor gravado.
+                assert!(settings.try_lock().expect("livre").wake_display);
+                assert!(writing.try_lock().is_err(), "uma gravação por vez");
+                Ok(())
+            },
+            off,
+        )
+        .unwrap();
+        assert!(old.wake_display && !new.wake_display);
+        assert!(!lock(&settings).wake_display);
+
+        let failed = persist(
+            &writing,
+            &settings,
+            |_| Err("disco cheio".into()),
+            |_| Settings::default(),
+        );
+        assert!(failed.is_err());
+        assert!(!lock(&settings).wake_display, "falhou: nada muda");
     }
 
     fn started() -> (Conv, u64) {

@@ -12,7 +12,7 @@ use crate::audio::{self, Open};
 use crate::devices::{self, DefaultWatch, follow_default_changed};
 use crate::models::{self, Synthesizer, Transcriber};
 use crate::ring::Ring;
-use crate::{DeviceInUse, VoiceConfig, VoiceError, VoiceEvent};
+use crate::{DeviceInUse, ErrorSource, VoiceConfig, VoiceError, VoiceEvent};
 
 /// Limiar de KWS padrão (calibrado com o modelo zh-en 3M e gravações reais; ver `kws_files`).
 pub const DEFAULT_KWS_THRESHOLD: f32 = 0.25;
@@ -393,7 +393,10 @@ impl Output {
             pb.stop();
             if !self.err_reported {
                 self.err_reported = true;
-                let _ = events.send(VoiceEvent::Error("Saída de áudio desconectada".into()));
+                let _ = events.send(VoiceEvent::Error {
+                    message: "Saída de áudio desconectada".into(),
+                    source: Some(ErrorSource::Output),
+                });
             }
             return false;
         }
@@ -445,10 +448,11 @@ impl Output {
                     );
                     if !self.err_reported {
                         self.err_reported = true;
-                        let _ = events.send(VoiceEvent::Error(
-                            "Sem saída de áudio para falar (o monitor ou o dispositivo de som pode estar desligado). Respondi só em texto."
+                        let _ = events.send(VoiceEvent::Error {
+                            message: "Sem saída de áudio para falar (o monitor ou o dispositivo de som pode estar desligado). Respondi só em texto."
                                 .into(),
-                        ));
+                            source: Some(ErrorSource::Output),
+                        });
                     }
                     return None;
                 }
@@ -580,9 +584,10 @@ fn synth_thread(
             }
             _ => {
                 pb.finish_job(epoch);
-                let _ = events.send(VoiceEvent::Error(
-                    "Não consegui sintetizar uma frase da resposta.".into(),
-                ));
+                let _ = events.send(VoiceEvent::Error {
+                    message: "Não consegui sintetizar uma frase da resposta.".into(),
+                    source: None,
+                });
             }
         }
     }
@@ -655,7 +660,10 @@ pub fn spawn(
         .name("spark-voice".into())
         .spawn(move || {
             if let Err(e) = run(cfg, events.clone(), msg_tx, rx, jobs_rx, pb) {
-                let _ = events.send(VoiceEvent::Error(e.to_string()));
+                let _ = events.send(VoiceEvent::Error {
+                    message: e.to_string(),
+                    source: None,
+                });
             }
         })
         .map(|_| ())
@@ -881,9 +889,10 @@ impl Worker {
             });
         if let Err(e) = spawned {
             self.go_idle();
-            self.emit(VoiceEvent::Error(format!(
-                "Falha ao iniciar a transcrição: {e}"
-            )));
+            self.emit(VoiceEvent::Error {
+                message: format!("Falha ao iniciar a transcrição: {e}"),
+                source: None,
+            });
         }
     }
 
@@ -904,9 +913,10 @@ impl Worker {
             });
         if spawned.is_err() {
             self.asr_loading = false;
-            self.emit(VoiceEvent::Error(
-                "Falha ao iniciar a carga do modelo de transcrição.".into(),
-            ));
+            self.emit(VoiceEvent::Error {
+                message: "Falha ao iniciar a carga do modelo de transcrição.".into(),
+                source: None,
+            });
         }
     }
 
@@ -932,9 +942,10 @@ impl Worker {
                 if matches!(self.phase, Phase::Transcribing(_)) {
                     self.go_idle();
                 }
-                self.emit(VoiceEvent::Error(format!(
-                    "Não foi possível carregar o modelo de transcrição: {e}"
-                )));
+                self.emit(VoiceEvent::Error {
+                    message: format!("Não foi possível carregar o modelo de transcrição: {e}"),
+                    source: None,
+                });
             }
         }
     }
@@ -1114,10 +1125,12 @@ impl Worker {
             self.resampler = None;
             if !self.mic_error_reported {
                 self.mic_error_reported = true;
-                self.emit(VoiceEvent::Error(
-                    "O microfone foi desconectado ou parou de responder. Tentando reconectar…"
-                        .into(),
-                ));
+                self.emit(VoiceEvent::Error {
+                    message:
+                        "O microfone foi desconectado ou parou de responder. Tentando reconectar…"
+                            .into(),
+                    source: Some(ErrorSource::Input),
+                });
             }
         }
         if self.input.is_some() || self.last_open_try.elapsed() < REOPEN_EVERY {
@@ -1167,9 +1180,12 @@ impl Worker {
                 log::warn!("áudio: microfone: {e}");
                 if !self.mic_error_reported {
                     self.mic_error_reported = true;
-                    self.emit(VoiceEvent::Error(format!(
-                        "Não consegui abrir o microfone: {e}. Vou tentar de novo a cada poucos segundos."
-                    )));
+                    self.emit(VoiceEvent::Error {
+                        message: format!(
+                            "Não consegui abrir o microfone: {e}. Vou tentar de novo a cada poucos segundos."
+                        ),
+                        source: Some(ErrorSource::Input),
+                    });
                 }
             }
         }

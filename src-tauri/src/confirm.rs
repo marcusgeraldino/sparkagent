@@ -361,6 +361,8 @@ struct Pending {
     turn_id: u64,
     started: Instant,
     tx: oneshot::Sender<Decision>,
+    /// Payload do `spark://confirm`, para reenviar a uma interface que carregou depois.
+    card: serde_json::Value,
 }
 
 /// O que fazer com um pedido que chegou.
@@ -551,8 +553,29 @@ impl State {
             turn_id,
             started: now,
             tx,
+            card: serde_json::Value::Null,
         });
         (id, rx)
+    }
+
+    /// Guarda o `spark://confirm` do pendente `id`.
+    pub fn set_card(&mut self, id: u64, card: serde_json::Value) {
+        if let Some(p) = self.pending.as_mut().filter(|p| p.id == id) {
+            p.card = card;
+        }
+    }
+
+    /// O `spark://confirm` do pedido pendente, com `expira_ms` = o que RESTA do prazo `timeout`.
+    /// `None`: nada pendente, ou prazo esgotado.
+    pub fn card_to_resend(&self, now: Instant, timeout: Duration) -> Option<serde_json::Value> {
+        let p = self.pending.as_ref()?;
+        let left = timeout.saturating_sub(now.saturating_duration_since(p.started));
+        if p.card.is_null() || left.is_zero() {
+            return None;
+        }
+        let mut card = p.card.clone();
+        card["expira_ms"] = json!(left.as_millis() as u64);
+        Some(card)
     }
 
     /// Resolve o pendente `id` (id desconhecido/antigo = `None`).
@@ -604,12 +627,14 @@ impl State {
 /// Efeitos colaterais do `Hub` (eventos, overlay, voz). No app é [`TauriUi`]; nos testes, um registro.
 pub trait Ui: Send + Sync + 'static {
     fn emit(&self, event: &'static str, payload: serde_json::Value);
-    fn show_overlay(&self);
+    /// Mostra a ilha para o pedido `id`; só vale se ele ainda estiver pendente quando for aplicado.
+    fn show_overlay(&self, id: u64);
     /// Inicia a pergunta por voz se o turno for de voz. Chamado SOB o lock do `Hub`, no mesmo trecho
     /// que abre o pedido: nenhuma resolução entra no meio, então um id já resolvido nunca inicia voz.
     /// Não pode chamar o `Hub`.
     fn voice_begin(&self, id: u64, turn_id: u64, titulo: &str);
-    /// A confirmação terminou (por qualquer via): a voz para de falar/ouvir por causa dela.
+    /// A confirmação terminou (por qualquer via): a voz para de falar/ouvir por causa dela, e a ilha em
+    /// segundo plano não volta ao painel.
     /// Chamado depois de soltar o lock do `Hub`; sempre posterior ao `voice_begin` do mesmo id.
     fn voice_ended(&self, id: u64);
     /// O processo `client_pid` (do outro lado do pipe) é descendente de `root_pid` (o `claude` do worker)?
@@ -734,7 +759,20 @@ impl Hub {
     }
 
     pub fn has_pending(&self) -> bool {
-        self.lock().pending_id().is_some()
+        self.pending_id().is_some()
+    }
+
+    pub fn pending_id(&self) -> Option<u64> {
+        self.lock().pending_id()
+    }
+
+    /// Reenvia o pedido pendente (mesmo id, prazo restante). Sob o lock: nunca sai depois do
+    /// `confirm-end` dele.
+    pub fn resend_pending(&self) {
+        let st = self.lock();
+        if let Some(card) = st.card_to_resend(Instant::now(), self.timeout) {
+            self.ui.emit("spark://confirm", card);
+        }
     }
 
     /// Resolve o pedido `id` (id desconhecido/antigo = ignora). `true` se resolveu.
@@ -809,17 +847,16 @@ impl Hub {
                     Admit::Wait => Step::Wait,
                     Admit::Ask(turn_id) => {
                         let (id, rx) = st.open(turn_id, Instant::now());
-                        self.ui.emit(
-                            "spark://confirm",
-                            json!({
-                                "id": id,
-                                "turn_id": turn_id,
-                                "acao": req.acao,
-                                "titulo": titulo,
-                                "detalhe": detalhe,
-                                "expira_ms": self.timeout.as_millis() as u64,
-                            }),
-                        );
+                        let card = json!({
+                            "id": id,
+                            "turn_id": turn_id,
+                            "acao": req.acao,
+                            "titulo": titulo,
+                            "detalhe": detalhe,
+                            "expira_ms": self.timeout.as_millis() as u64,
+                        });
+                        st.set_card(id, card.clone());
+                        self.ui.emit("spark://confirm", card);
                         self.ui.voice_begin(id, turn_id, &titulo);
                         Step::Opened(id, rx)
                     }
@@ -831,7 +868,7 @@ impl Hub {
                 Step::Opened(id, rx) => break (id, rx),
             }
         };
-        self.ui.show_overlay();
+        self.ui.show_overlay(id);
         let decision = match tokio::time::timeout(self.timeout, &mut rx).await {
             Ok(Ok(d)) => d,
             Ok(Err(_)) => Decision {
@@ -1108,8 +1145,8 @@ impl Ui for TauriUi {
         }
     }
 
-    fn show_overlay(&self) {
-        crate::show_overlay(&self.0);
+    fn show_overlay(&self, id: u64) {
+        crate::show_confirm(&self.0, id);
     }
 
     fn voice_begin(&self, id: u64, turn_id: u64, titulo: &str) {
@@ -1118,6 +1155,7 @@ impl Ui for TauriUi {
 
     fn voice_ended(&self, id: u64) {
         crate::voice::confirm_ended(&self.0, id);
+        crate::island::on_confirm_end(&self.0);
     }
 
     fn client_belongs(&self, client_pid: u32, root_pid: u32) -> bool {
@@ -1168,6 +1206,11 @@ fn hub_of(app: &AppHandle) -> Option<Arc<Hub>> {
 /// Há confirmação pendente? (o overlay não se esconde ao perder o foco)
 pub fn has_pending(app: &AppHandle) -> bool {
     hub_of(app).is_some_and(|h| h.has_pending())
+}
+
+/// Id do pedido pendente.
+pub fn pending_id(app: &AppHandle) -> Option<u64> {
+    hub_of(app).and_then(|h| h.pending_id())
 }
 
 /// O overlay foi escondido: nega a confirmação pendente (`usuario`).
@@ -1653,7 +1696,7 @@ mod tests {
         fn emit(&self, event: &'static str, payload: serde_json::Value) {
             self.events.lock().unwrap().push((event, payload));
         }
-        fn show_overlay(&self) {
+        fn show_overlay(&self, _: u64) {
             self.events.lock().unwrap().push(("show", json!(null)));
         }
         fn voice_begin(&self, id: u64, _t: u64, _titulo: &str) {
@@ -1789,7 +1832,7 @@ mod tests {
             fn emit(&self, e: &'static str, _: serde_json::Value) {
                 panic!("não devia perguntar: {e}");
             }
-            fn show_overlay(&self) {}
+            fn show_overlay(&self, _: u64) {}
             fn voice_begin(&self, _: u64, _: u64, _: &str) {}
             fn voice_ended(&self, _: u64) {}
             fn client_belongs(&self, c: u32, r: u32) -> bool {
@@ -1978,7 +2021,7 @@ mod tests {
         struct Nega;
         impl Ui for Nega {
             fn emit(&self, _: &'static str, _: serde_json::Value) {}
-            fn show_overlay(&self) {}
+            fn show_overlay(&self, _: u64) {}
             fn voice_begin(&self, _: u64, _: u64, _: &str) {}
             fn voice_ended(&self, _: u64) {}
             fn client_belongs(&self, c: u32, r: u32) -> bool {
@@ -2046,7 +2089,7 @@ mod tests {
         struct Checa(Mutex<Option<Arc<Hub>>>, Mutex<Vec<bool>>);
         impl Ui for Checa {
             fn emit(&self, _: &'static str, _: serde_json::Value) {}
-            fn show_overlay(&self) {}
+            fn show_overlay(&self, _: u64) {}
             fn voice_begin(&self, _id: u64, _t: u64, _titulo: &str) {
                 // não pode tomar o lock do Hub aqui (já está travado): try_lock tem de falhar
                 let hub = self.0.lock().unwrap().clone().unwrap();
@@ -2106,6 +2149,56 @@ mod tests {
             *ui.voice.lock().unwrap(),
             vec![("begin", id), ("ended", id)]
         );
+    }
+
+    #[test]
+    fn reenvio_leva_o_mesmo_id_e_o_prazo_restante() {
+        let now = Instant::now();
+        let mut s = st(T);
+        let limite = Duration::from_secs(30);
+        assert_eq!(s.card_to_resend(now, limite), None, "nada pendente");
+        let (id, _rx) = s.open(1, now);
+        s.set_card(id, json!({"id": id, "expira_ms": 30000}));
+        let depois = |seg| now + Duration::from_secs(seg);
+        let card = s.card_to_resend(depois(12), limite).unwrap();
+        assert_eq!(
+            (card["id"].as_u64(), card["expira_ms"].as_u64()),
+            (Some(id), Some(18000))
+        );
+        assert_eq!(s.card_to_resend(depois(30), limite), None, "prazo esgotado");
+        s.resolve(id, false, Via::Usuario, now);
+        assert_eq!(s.card_to_resend(now, limite), None, "já resolvido");
+    }
+
+    #[tokio::test]
+    async fn hub_reenvia_so_enquanto_pendente_e_nao_resolve_nada() {
+        let ui = Arc::new(FakeUi::default());
+        let hub = Hub::new(ui.clone(), ConfirmMode::Sempre);
+        hub.begin_turn(1, T, Some(100));
+        let h2 = hub.clone();
+        let t = tokio::spawn(async move { h2.handle(req(Acao::AbrirApp), CLIENT).await });
+        while !nomes(&ui).contains(&"show") {
+            tokio::task::yield_now().await;
+        }
+        hub.resend_pending();
+        let cards: Vec<_> = ui
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.0 == "spark://confirm")
+            .map(|e| e.1.clone())
+            .collect();
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0]["id"], cards[1]["id"]);
+        assert_eq!(cards[0]["titulo"], cards[1]["titulo"]);
+        assert!(cards[1]["expira_ms"].as_u64().unwrap() <= 30000);
+        assert!(hub.has_pending(), "reenviar não decide");
+        assert!(hub.deny_pending(Via::Usuario));
+        assert_eq!(t.await.unwrap(), Response::denied(Motivo::Usuario));
+        let antes = ui.events.lock().unwrap().len();
+        hub.resend_pending();
+        assert_eq!(ui.events.lock().unwrap().len(), antes);
     }
 
     #[tokio::test]
