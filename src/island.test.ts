@@ -4,6 +4,7 @@ import {
   DRAG_PX,
   clampHeight,
   exceedsDrag,
+  fitArea,
   geometry,
   normalizeAppearance,
   planLayout,
@@ -13,6 +14,7 @@ import {
   type ShapeInputs,
   type Size,
 } from "./island.ts";
+import { applyModelEvent, errorKey, isIdleVoiceError, isNewTurn, reconcileDeadline, type ModelEvent } from "./state.ts";
 
 let failures = 0;
 function eq(name: string, got: unknown, want: unknown): void {
@@ -78,6 +80,36 @@ eq("erro", signalFromKind("unavailable", false), "error");
 eq("download so sem outro sinal", signalFromKind("ready", true), "downloading");
 eq("ouvindo vence download", signalFromKind("listening", true), "listening");
 eq("pronto", signalFromKind("ready", false), null);
+
+// Área baixa ou estreita (achado 4)
+const low = fitArea(geometry("panel", "capsule", null, 600), { w: 480, h: 400 });
+eq("cabe na altura útil", low.h + low.near + low.far, 400);
+eq("cabe na largura útil", fitArea(geometry("confirm", "capsule", null, 200), { w: 360, h: 640 }).w, 328);
+eq("área grande não muda", fitArea(g, { w: 480, h: 640 }), g);
+
+// Downloads de voz (achado 1): dois ids e o fim do lote com id vazio
+const models = new Map<string, ModelEvent>();
+const progress = (id: string): ModelEvent => ({ id, downloaded: 1, total: 2, done: false });
+applyModelEvent(models, progress("vad"));
+applyModelEvent(models, progress("whisper"));
+eq("um download por vez", [...models.keys()], ["whisper"]);
+applyModelEvent(models, { id: "", downloaded: 0, total: null, done: true });
+eq("id vazio encerra o lote", models.size, 0);
+
+// Eventos repetidos (achado 9)
+eq("turno novo", isNewTurn(8, 7), true);
+eq("turno repetido ou encerrado", isNewTurn(7, 7), false);
+eq("reenvio não amplia o prazo", reconcileDeadline(1000, 500, 30000), 1000);
+eq("reenvio pode encurtar", reconcileDeadline(1000, 500, 200), 700);
+
+// Erro de voz sem ninguém usando (saída de áudio some com o monitor em descanso)
+eq("erro parado não abre a cápsula", isIdleVoiceError("idle", false), true);
+eq("erro durante o uso aparece", isIdleVoiceError("speaking", true), false);
+eq("erro na carga (download) aparece", isIdleVoiceError("loading", false), false);
+eq("erro já presente ao abrir aparece", isIdleVoiceError(undefined, false), false);
+
+// Erro repetido (achado 6)
+eq("mesma mensagem, nova ocorrência", errorKey(1, "x") !== errorKey(2, "x"), true);
 
 if (failures > 0) {
   console.error(`${failures} falha(s)`);

@@ -10,6 +10,7 @@ import {
   type Geometry,
   LINGER_MS,
   type Layout,
+  MAX_H,
   PEEK_DELAY_MS,
   PEEK_LEAVE_MS,
   type RestMode,
@@ -17,6 +18,7 @@ import {
   type Signal,
   type Size,
   exceedsDrag,
+  fitArea,
   geometry,
   planLayout,
   resolveShape,
@@ -24,8 +26,8 @@ import {
 } from "./island.js";
 
 const SIZE_MS = 300; // igual a --t-size no CSS
+const PRESENT_MS = 500; // teto para a entrada do cartão (atraso + esmaecimento do CSS)
 const FADE_MS = 160; // tempo até esconder a camada que saiu
-const LEVEL_MIN_GAP_MS = 33; // ondas da voz: no máximo ~30 atualizações por segundo
 
 function byId<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -68,6 +70,8 @@ export interface IslandHooks {
   // Clique fora do painel aberto.
   onClickOutside?: () => void;
   onShape?: (shape: Shape) => void;
+  // O cartão deste pedido está de fato legível na tela: a trava de segurança conta a partir daqui.
+  onConfirmShown?: (id: number) => void;
 }
 
 let hooks: IslandHooks = {};
@@ -76,6 +80,10 @@ let hooks: IslandHooks = {};
 let restMode: RestMode = DEFAULT_APPEARANCE.rest_mode;
 let panelOpen = false;
 let confirmOn = false;
+let confirmId: number | null = null; // pedido pendente no cartão (null na linha de resultado)
+let presentingId: number | null = null;
+let savedFocus: HTMLElement | null = null; // foco do painel antes do cartão
+let restoreFocus = false;
 let hoverOn = false;
 let pointerInside = false;
 let rawSignal: Signal | null = null;
@@ -84,14 +92,18 @@ let errorUntil = 0;
 let lingerUntil = 0;
 let lastEffective: Signal | null = null;
 let focusPending = false;
+let focusSelect = false; // só uma abertura nova seleciona o rascunho
 let forceLayout = false; // aparência nova ou chamada do núcleo: avisa de novo mesmo sem mudar de tamanho
 let started = false; // nada vai ao núcleo antes de a interface estar ouvindo os eventos dele
 let sentShape: Shape | null = null; // forma do último island_layout: o núcleo decide "em uso" por ela
+let coreArea: Size | null = null; // área máxima informada pelo núcleo
+let recomputeQueued = false;
 
 let shape: Shape = "rest"; // forma já aplicada ao DOM
 let targetKey = "";
 let seq = 0;
-let lastWindow: Size | null = null;
+let lastWindow: Size | null = null; // último tamanho pedido
+let appliedWindow: Size | null = null; // último tamanho que o núcleo confirmou
 let layoutChain: Promise<unknown> = Promise.resolve();
 
 let peekTimer: number | undefined;
@@ -140,10 +152,27 @@ export function pulse(): void {
   recompute();
 }
 
-export function setConfirm(on: boolean): void {
-  if (confirmOn === on) return;
+// `id` é o pedido pendente; na linha de resultado vem null. Cada id novo exige uma medida própria,
+// mesmo com forma e tamanho iguais.
+export function setConfirm(on: boolean, id: number | null = null): void {
+  if (confirmOn === on && confirmId === id) return;
+  if (on && !confirmOn) {
+    const active = document.activeElement;
+    savedFocus = active instanceof HTMLElement && layers.panel.contains(active) ? active : null;
+    hoverOn = false;
+  }
+  if (id !== confirmId) {
+    forceLayout = true;
+    targetKey = "";
+  }
+  const ended = confirmOn && !on;
   confirmOn = on;
-  if (on) hoverOn = false;
+  confirmId = id;
+  if (ended) {
+    presentingId = null;
+    // Em segundo plano o painel não volta: o núcleo manda spark://island-rest logo após o confirm-end.
+    restoreFocus = panelOpen;
+  }
   recompute();
 }
 
@@ -153,13 +182,16 @@ export function isPanelOpen(): boolean {
 
 export function setPanelOpen(on: boolean, focus = false): void {
   if (panelOpen === on && !focus) return;
+  const opening = on && !panelOpen;
   panelOpen = on;
   if (on) {
     hoverOn = false;
     clearTimeout(peekTimer);
     clearTimeout(leaveTimer);
-    focusPending = focus;
     if (focus) {
+      // Evento repetido com o painel já aberto e em uso: não mexe no foco nem no rascunho.
+      if (opening || !layers.panel.contains(document.activeElement)) focusPending = true;
+      focusSelect = opening;
       forceLayout = true;
       targetKey = "";
     }
@@ -175,6 +207,7 @@ export function collapse(): void {
   hoverOn = false;
   lingerUntil = 0;
   focusPending = false;
+  restoreFocus = false;
   clearTimeout(peekTimer);
   clearTimeout(leaveTimer);
   recompute();
@@ -220,7 +253,6 @@ export interface IslandContent {
 }
 
 let lastLabel = "";
-let lastLevelAt = 0;
 
 export function setContent(c: IslandContent): void {
   // O motivo do erro vai no quadro; o cabeçalho não o repete.
@@ -251,21 +283,35 @@ export function setContent(c: IslandContent): void {
 
 // Nível real da voz: as 7 barras mostram os últimos níveis, da direita para a esquerda.
 const levels: number[] = new Array<number>(waveBars.length).fill(0);
+let levelsDirty = false;
 export function pushLevel(level: number): void {
   levels.shift();
   levels.push(level);
-  const now = performance.now();
-  if (now - lastLevelAt < LEVEL_MIN_GAP_MS) return;
-  lastLevelAt = now;
-  if (shape !== "active" || islandEl.dataset.signal !== "listening") return;
+  levelsDirty = true;
+  if (reducedMotion.matches) paintLevels(); // sem relógio: desenha no evento
+}
+
+export function resetLevels(): void {
+  levels.fill(0);
+  levelsDirty = false;
+  for (const bar of waveBars) bar.style.removeProperty("--l");
+}
+
+function paintLevels(): void {
+  if (!levelsDirty || shape !== "active" || islandEl.dataset.signal !== "listening") return;
+  levelsDirty = false;
   for (let i = 0; i < waveBars.length; i++) {
     waveBars[i].style.setProperty("--l", (0.16 + 0.84 * Math.min(1, levels[i] * 1.4)).toFixed(3));
   }
 }
 
-export function resetLevels(): void {
-  levels.fill(0);
-  for (const bar of waveBars) bar.style.removeProperty("--l");
+// Relógio único do movimento, chamado a cada quadro do mascote: as animações CSS ficam pausadas
+// (nodal.css) e só avançam aqui. Valor repetido (steps) não repinta.
+export function tick(now: number): void {
+  for (const animation of document.getAnimations()) {
+    if (animation instanceof CSSAnimation) animation.currentTime = now;
+  }
+  paintLevels();
 }
 
 // ---- transição ----
@@ -285,13 +331,22 @@ function errorTextWidth(signal: Signal | null): number {
   return width;
 }
 
-function showLayer(s: Shape, g: Geometry): void {
+// Área disponível: a janela real, limitada ao que o núcleo informar.
+function area(): Size {
+  return {
+    w: Math.min(window.innerWidth || Infinity, coreArea?.w ?? Infinity),
+    h: Math.min(window.innerHeight || Infinity, coreArea?.h ?? Infinity),
+  };
+}
+
+function showLayer(s: Shape, g: Geometry, maxH: number): void {
   const layer = layers[s];
   clearTimeout(hideTimers.get(s));
   hideTimers.delete(s);
   layer.hidden = false;
   layer.style.width = `${g.w}px`;
   if (s === "rest" || s === "active") layer.style.height = `${g.h}px`;
+  else layer.style.maxHeight = `${maxH}px`; // o excesso rola por dentro (ver styles.css)
 }
 
 function syncMotion(s: Shape): void {
@@ -299,30 +354,33 @@ function syncMotion(s: Shape): void {
   rootEl.dataset.motion = run ? "running" : "paused";
 }
 
-function waitAnimation(changed: boolean): Promise<void> {
-  if (!changed || reducedMotion.matches) return new Promise((r) => window.setTimeout(r, 0));
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = (): void => {
-      if (done) return;
-      done = true;
-      clearTimeout(t);
-      islandEl.removeEventListener("transitionend", onEnd);
-      resolve();
-    };
-    const onEnd = (e: TransitionEvent): void => {
-      if (e.target === islandEl && (e.propertyName === "height" || e.propertyName === "width")) finish();
-    };
-    const t = window.setTimeout(finish, SIZE_MS + 80);
-    islandEl.addEventListener("transitionend", onEnd);
-  });
+const delay = (ms: number): Promise<void> => new Promise((r) => window.setTimeout(r, ms));
+
+// Espera as transições em curso de um elemento (inclusive uma redução iniciada por uma sequência
+// anterior), com teto para o caso de não haver quadros.
+function settled(el: HTMLElement, properties: string[], limit: number): Promise<unknown> {
+  const running = reducedMotion.matches && !properties.includes("opacity")
+    ? []
+    : el.getAnimations().filter((a) => a instanceof CSSTransition && properties.includes(a.transitionProperty));
+  if (running.length === 0) return delay(0);
+  return Promise.race([Promise.allSettled(running.map((a) => a.finished)), delay(limit)]);
 }
+
+const SIZE_PROPS = ["width", "height", "left", "right", "top", "bottom"];
 
 function normalizeLayout(l: Layout | null | undefined): Layout | null {
   if (l === null || l === undefined) return null;
   const ox = l.origin_x === "left" || l.origin_x === "right" ? l.origin_x : "center";
   const oy = l.origin_y === "bottom" ? "bottom" : "top";
-  return { origin_x: ox, origin_y: oy };
+  return { ...l, origin_x: ox, origin_y: oy };
+}
+
+function applyArea(l: Layout): void {
+  const { max_width: w, max_height: h } = l;
+  if (typeof w !== "number" || typeof h !== "number" || w <= 0 || h <= 0) return;
+  if (coreArea?.w === w && coreArea.h === h) return;
+  coreArea = { w, h };
+  refreshSize();
 }
 
 // A janela já foi reposicionada pelo núcleo: a ilha troca de canto na hora, sem deslizar.
@@ -335,29 +393,41 @@ function applyOrigin(l: Layout): void {
   islandEl.style.transition = "";
 }
 
+// O pedido falhou ou não foi aplicado: a próxima atualização tenta de novo (sem temporizador).
+function forgetRequest(): void {
+  lastWindow = appliedWindow;
+  sentShape = null;
+  targetKey = "";
+}
+
 // Pede o tamanho ao núcleo. As chamadas saem em fila, então a última a ser pedida é a última a chegar.
 function callLayout(s: Shape, size: Size): Promise<void> {
   lastWindow = size;
   sentShape = s;
+  const id = s === "confirm" ? confirmId : null;
   zoneEl.style.width = `${size.w}px`;
   zoneEl.style.height = `${size.h}px`;
   const p = layoutChain
-    .then(() => invoke<Layout>("island_layout", { shape: s, width: size.w, height: size.h }))
+    .then(() => invoke<Layout>("island_layout", { shape: s, width: size.w, height: size.h, confirmId: id }))
     .then(
       (l) => {
         const n = normalizeLayout(l);
-        if (n !== null) applyOrigin(n);
+        if (n === null) return;
+        applyOrigin(n);
+        applyArea(n);
+        if (n.applied === false) forgetRequest();
+        else appliedWindow = size;
       },
       (err: unknown) => {
         console.error("island_layout falhou:", err);
+        forgetRequest();
       },
     );
   layoutChain = p;
   return p;
 }
 
-function applyVisual(s: Shape, g: Geometry, signal: Signal | null): boolean {
-  const before = `${islandEl.style.width}|${islandEl.style.height}|${islandEl.style.borderRadius}`;
+function applyVisual(s: Shape, g: Geometry, signal: Signal | null): void {
   const prev = shape;
   shape = s;
   syncMotion(s);
@@ -390,11 +460,38 @@ function applyVisual(s: Shape, g: Geometry, signal: Signal | null): boolean {
     }
   }
   if (prev !== s) hooks.onShape?.(s);
-  return before !== `${islandEl.style.width}|${islandEl.style.height}|${islandEl.style.borderRadius}`;
+}
+
+// Avisa quando o cartão do pedido atual terminou de entrar.
+async function present(id: number): Promise<void> {
+  await settled(layers.confirm, ["opacity"], PRESENT_MS);
+  await settled(islandEl, SIZE_PROPS, PRESENT_MS);
+  if (confirmId === id && shape === "confirm") hooks.onConfirmShown?.(id);
+}
+
+function focusPanel(): void {
+  if (focusPending) {
+    focusPending = false;
+    restoreFocus = false;
+    promptEl.focus({ preventScroll: true });
+    if (focusSelect) promptEl.select();
+    focusSelect = false;
+    return;
+  }
+  if (!restoreFocus) return;
+  restoreFocus = false;
+  const usable =
+    savedFocus !== null && savedFocus.isConnected && savedFocus.closest("[hidden]") === null && !savedFocus.matches(":disabled");
+  (usable ? (savedFocus as HTMLElement) : promptEl).focus({ preventScroll: true });
 }
 
 function recompute(): void {
-  if (started) void transition();
+  if (!started || recomputeQueued) return;
+  recomputeQueued = true;
+  queueMicrotask(() => {
+    recomputeQueued = false;
+    void transition();
+  });
 }
 
 export function startIsland(): void {
@@ -417,41 +514,38 @@ async function transition(): Promise<void> {
     lingering: Date.now() < lingerUntil,
   });
 
-  // Mede o conteúdo natural (precisa da camada visível e com a largura da forma).
+  // Mede o conteúdo natural (precisa da camada visível, com a largura e o teto da forma).
   const textW = errorTextWidth(signal);
-  const wide = geometry(s, restMode, signal, 0, undefined, textW);
-  showLayer(s, wide);
+  const space = area();
+  const wide = fitArea(geometry(s, restMode, signal, 0, undefined, textW), space);
+  const maxH = Math.max(0, Math.min(MAX_H, Math.floor(space.h - wide.near - wide.far)));
+  showLayer(s, wide, maxH);
   const contentH = s === "peek" || s === "panel" || s === "confirm" ? layers[s].offsetHeight : 0;
-  const maxH = Math.max(240, Math.min(600, (window.screen.availHeight || 900) - 80));
-  const g = geometry(s, restMode, signal, contentH, maxH, textW);
+  const g = fitArea(geometry(s, restMode, signal, contentH, maxH, textW), space);
   const win = windowSize(g, s, restMode);
-  const key = `${s}|${restMode}|${signal}|${g.w}x${g.h}|${win.w}x${win.h}`;
+  const key = `${s}|${restMode}|${signal}|${confirmId}|${g.w}x${g.h}|${win.w}x${win.h}`;
   if (key === targetKey) {
-    if (focusPending && s === "panel" && shape === "panel") {
-      focusPending = false;
-      promptEl.focus({ preventScroll: true });
-      promptEl.select();
-    }
+    if (s === "panel" && shape === "panel") focusPanel();
     return;
   }
   targetKey = key;
   const mine = ++seq;
 
   const plan = planLayout(lastWindow, win);
-  // Mesmo tamanho, mas forma nova (ou pedido explícito): o núcleo precisa saber.
+  // Mesmo tamanho, mas forma ou pedido novo: o núcleo precisa saber.
   if (plan.grow === null && plan.shrink === null && (forceLayout || s !== sentShape)) plan.grow = win;
   forceLayout = false;
-  if (plan.grow !== null) {
-    await callLayout(s, plan.grow);
-    if (mine !== seq) return;
+  if (plan.grow !== null) void callLayout(s, plan.grow);
+  // Espera também um crescimento pedido por uma sequência anterior e ainda em voo.
+  await layoutChain;
+  if (mine !== seq) return;
+  applyVisual(s, g, signal);
+  if (s === "panel") focusPanel();
+  if (s === "confirm" && confirmId !== null && presentingId !== confirmId) {
+    presentingId = confirmId;
+    void present(confirmId);
   }
-  const changed = applyVisual(s, g, signal);
-  if (focusPending && s === "panel") {
-    focusPending = false;
-    promptEl.focus({ preventScroll: true });
-    promptEl.select();
-  }
-  await waitAnimation(changed);
+  await settled(islandEl, SIZE_PROPS, SIZE_MS + 80);
   if (mine !== seq) return;
   if (plan.shrink !== null) {
     await callLayout(s, plan.shrink);
@@ -565,6 +659,7 @@ function bindPointer(): void {
   document.addEventListener("keydown", () => (rootEl.dataset.input = "keyboard"), true);
   peekStop.addEventListener("click", () => hooks.onStop?.());
   reducedMotion.addEventListener("change", recompute);
+  window.addEventListener("resize", refreshSize);
   document.addEventListener("visibilitychange", () => syncMotion(shape));
 }
 

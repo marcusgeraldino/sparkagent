@@ -6,6 +6,7 @@ import nodalSvg from "./nodal.svg?raw";
 import { initAppearance } from "./appearance.js";
 import { signalFromKind } from "./island.js";
 import * as island from "./island-view.js";
+import { type ModelEvent, applyModelEvent, errorKey, isIdleVoiceError, isNewTurn, reconcileDeadline } from "./state.js";
 import {
   type AudioInUse,
   closeSettings,
@@ -21,7 +22,8 @@ type EngineState = "starting" | "ready" | "busy" | "error" | "unavailable";
 type EngineStatus = { state: EngineState; model: string; detail: string | null; warning?: string | null };
 
 type VoiceState = "loading" | "idle" | "listening" | "transcribing" | "speaking" | "off" | "error";
-type VoiceStatus = { state: VoiceState; detail: string | null };
+// `conversation`: há sessão de voz em andamento, mesmo em "idle" (esperando o modelo ou na pausa).
+type VoiceStatus = { state: VoiceState; detail: string | null; conversation?: boolean };
 
 type DeltaEvent = { turn_id: number; text: string };
 type ToolEvent = { turn_id: number; name: string };
@@ -29,7 +31,6 @@ type DoneEvent = { turn_id: number; text: string; duration_ms: number };
 type ErrorEvent = { turn_id: number | null; message: string };
 type VoiceLevelEvent = { level: number };
 type VoiceTurnEvent = { turn_id: number; text: string };
-type ModelEvent = { id: string; downloaded: number; total: number | null; done: boolean };
 
 // Confirmação de ação sensível (contrato com o núcleo, ver docs/ARCHITECTURE.md).
 type ConfirmAction = "abrir_url" | "abrir_app" | "abrir_pasta" | "abrir_configuracoes" | "definir_volume";
@@ -75,17 +76,34 @@ function el<T extends HTMLElement>(id: string): T {
 
 const nodalEls = document.querySelectorAll<HTMLElement>(".nodal");
 for (const mascot of nodalEls) if (mascot.firstElementChild === null) mascot.innerHTML = nodalSvg;
-initNodal();
+// Último nível de áudio suavizado (0 a 1), para o medidor do microfone e o mascote.
+let smoothLevel = 0;
+let paintedLevel = "";
+
+// Um só relógio: o quadro do mascote também avança as animações CSS e desenha o nível da voz.
+const stillClock = window.matchMedia("(prefers-reduced-motion: reduce)"); // sem relógio: desenha no evento
+initNodal(document, (now) => {
+  paintLevel();
+  island.tick(now);
+});
+
+function paintLevel(): void {
+  const value = smoothLevel.toFixed(3);
+  if (value === paintedLevel) return;
+  paintedLevel = value;
+  el<HTMLElement>("meter").style.setProperty("--level", value);
+  for (const mascot of nodalEls) mascot.style.setProperty("--voice-level", value);
+}
 
 // The status indicator is the single source of truth; no independent state clock.
-function renderNodal(kind: Kind, tool: string | null): void {
+function renderNodal(kind: Kind, restKind: Kind, tool: string | null): void {
   const toolKind = /^(WebSearch|WebFetch)$/i.test(tool ?? "") ? "web" : "action";
   for (const mascot of nodalEls) {
+    const state = mascot.classList.contains("nodal-rest") ? restKind : kind;
     // Avoid restarting the entry/glitch animation on streamed text updates.
-    if (mascot.dataset.state !== kind) mascot.dataset.state = kind;
+    if (mascot.dataset.state !== state) mascot.dataset.state = state;
     if (mascot.dataset.tool !== toolKind) mascot.dataset.tool = toolKind;
   }
-  document.documentElement.style.setProperty("--voice-level", kind === "listening" ? smoothLevel.toFixed(3) : "0");
 }
 
 const input = el<HTMLInputElement>("prompt");
@@ -124,6 +142,7 @@ interface Session {
   engine: EngineStatus | null;
   voice: VoiceStatus | null;
   voiceRejected: string | null; // comando de voz rejeitado: voz mostrada como indisponível
+  quietVoiceError: boolean; // erro de voz que chegou sem uso: não abre a cápsula
   models: Map<string, ModelEvent>; // downloads de modelos em andamento (done = false)
   turnActive: boolean; // true desde o envio (ou voice-turn) até done/error
   turnId: number | null; // null enquanto o turno é desconhecido
@@ -131,6 +150,7 @@ interface Session {
   question: string;
   answer: string;
   errorMsg: string | null;
+  errorSeq: number; // muda a cada ocorrência, para a ilha mostrar de novo um erro repetido
   confirm: PendingConfirm | null; // cartão de confirmação aberto (só um por vez)
 }
 
@@ -151,6 +171,7 @@ const session: Session = {
   engine: null,
   voice: null,
   voiceRejected: null,
+  quietVoiceError: false,
   models: new Map(),
   turnActive: false,
   turnId: null,
@@ -158,8 +179,17 @@ const session: Session = {
   question: "",
   answer: "",
   errorMsg: null,
+  errorSeq: 0,
   confirm: null,
 };
+
+function setError(message: string): void {
+  session.errorMsg = message;
+  session.errorSeq++;
+}
+
+// Houve download de voz nesta execução: se a voz cair depois, o motivo aparece.
+let downloadSeen = false;
 
 // Geração: incrementa a cada envio por texto, a cada voice-turn e a cada reset bem-sucedido.
 // Um invoke("ask") só aplica seu resultado se a geração ainda for a dele.
@@ -174,9 +204,6 @@ interface BufferedEvent {
   apply: () => void;
 }
 let buffered: BufferedEvent[] = [];
-
-// Último nível de áudio suavizado (0 a 1), para o medidor do microfone.
-let smoothLevel = 0;
 
 // Cancelamento já pedido nesta fase de voz: o próximo Esc fecha o overlay.
 let cancelSent = false;
@@ -201,17 +228,27 @@ function isVoiceBusy(state: VoiceState): boolean {
   return state === "listening" || state === "transcribing" || state === "speaking";
 }
 
-// Prioridade: erro > aguardando confirmação > ouvindo > transcrevendo > ferramenta > pensando > falando > pronto.
-function indicator(): Indicator {
+// Uma ação da pessoa conta como uso por alguns segundos (ver isIdleVoiceError).
+const RECENT_ACTION_MS = 10_000;
+let lastActionAt = -RECENT_ACTION_MS;
+const markAction = (): void => {
+  lastActionAt = performance.now();
+};
+for (const type of ["pointerdown", "keydown"]) document.addEventListener(type, markAction, { capture: true });
+
+// Prioridade: erro novo > confirmação > ouvindo > transcrevendo > erro persistente > ferramenta > pensando >
+// falando > pronto. Um erro de turno antigo é descartado quando uma escuta começa.
+// `skipVoiceError`: o que a cápsula mostraria sem o erro de voz (para o erro que chegou sem uso).
+function indicator(skipVoiceError = false): Indicator {
   const e = session.engine;
   const v = voiceView();
   if (session.errorMsg !== null) return ind("error", "erro", session.errorMsg);
+  if (session.confirm === null && v.state === "listening") return ind("listening", "ouvindo");
+  if (session.confirm === null && v.state === "transcribing") return ind("transcribing", "transcrevendo");
   if (e?.state === "unavailable") return ind("unavailable", e.detail ?? "indisponível", e.detail ?? "");
   if (e?.state === "error") return ind("error", "erro", e.detail ?? "");
-  if (v.state === "error") return ind("error", "erro", v.detail ?? "");
+  if (v.state === "error" && !skipVoiceError) return ind("error", "erro", v.detail ?? "");
   if (session.confirm !== null) return ind("confirm", "aguardando confirmação");
-  if (v.state === "listening") return ind("listening", "ouvindo");
-  if (v.state === "transcribing") return ind("transcribing", "transcrevendo");
   if (session.turnActive) {
     if (session.tool !== null) return ind("tool", session.tool === "ver_tela" ? "vendo a sua tela" : `usando ferramenta ${session.tool}`);
     return ind("thinking", "pensando");
@@ -223,16 +260,24 @@ function indicator(): Indicator {
   return ind("starting", "iniciando");
 }
 
+// "Parar" encerra a voz (inclusive a conversa contínua em espera); não interrompe o turno do motor.
+function canStopVoice(): boolean {
+  const v = voiceView();
+  return v.state === "speaking" || v.conversation === true;
+}
+
 function render(): void {
   const nearBottom = answerEl.scrollHeight - answerEl.scrollTop - answerEl.clientHeight < 48;
 
   const i = indicator();
-  renderNodal(i.kind, session.tool);
+  // Com erro silencioso, a cápsula e o mascote em repouso seguem como se ele não existisse.
+  const calm = session.quietVoiceError ? indicator(true) : i;
+  renderNodal(i.kind, calm.kind, session.tool);
   statusEl.className = `status kind-${i.kind}`;
   statusEl.title = i.title;
   statusText.textContent = i.label;
   dotsEl.hidden = !(i.kind === "thinking" || i.kind === "starting" || i.kind === "transcribing");
-  stopBtn.hidden = i.kind !== "speaking";
+  stopBtn.hidden = !canStopVoice();
 
   // Microfone: desabilitado em loading/off/error; cancela quando há voz ativa.
   const v = voiceView();
@@ -284,13 +329,13 @@ function render(): void {
 
   appearanceQuickEl.classList.toggle("compact", hasTurn);
   if (session.turnActive && nearBottom) answerEl.scrollTop = answerEl.scrollHeight;
-  syncIsland(i, first);
+  syncIsland(i, calm, first);
 }
 
 // Entrega à ilha o que ela mostra em `active` e `peek` e o que decide a forma.
-function syncIsland(i: Indicator, download: ModelEvent | undefined): void {
-  const signal = signalFromKind(i.kind, download !== undefined);
-  const errorText = signal === "error" ? i.title || i.label : "";
+function syncIsland(i: Indicator, calm: Indicator, download: ModelEvent | undefined): void {
+  const signal = signalFromKind(calm.kind, download !== undefined);
+  const errorText = i.kind === "error" ? i.title || i.label : "";
   let downloadPct: number | null = null;
   if (download !== undefined && download.total !== null && download.total > 0) {
     downloadPct = Math.min(100, Math.floor((download.downloaded / download.total) * 100));
@@ -300,12 +345,12 @@ function syncIsland(i: Indicator, download: ModelEvent | undefined): void {
     label: i.label,
     question: session.question,
     answer: session.answer,
-    canStop: isVoiceBusy(voiceView().state),
+    canStop: isVoiceBusy(voiceView().state) || canStopVoice(),
     downloadPct,
     errorText,
   });
-  island.setConfirm(session.confirm !== null || !confirmResultEl.hidden);
-  island.setSignal(signal, errorText);
+  island.setConfirm(session.confirm !== null || !confirmResultEl.hidden, session.confirm?.req.id ?? null);
+  island.setSignal(signal, errorKey(session.errorSeq, errorText));
 }
 
 // Roteia um evento de turno. `apply` só muta o estado da sessão.
@@ -336,7 +381,7 @@ async function sendQuestion(): Promise<void> {
   if (text === "") return;
 
   if (session.turnActive) {
-    session.errorMsg = "Aguarde a resposta atual terminar.";
+    setError("Aguarde a resposta atual terminar.");
     render();
     return;
   }
@@ -369,7 +414,7 @@ async function sendQuestion(): Promise<void> {
     session.tool = null;
     session.question = previous.question;
     session.answer = previous.answer;
-    session.errorMsg = errorText(err);
+    setError(errorText(err));
     if (input.value === "") input.value = text;
   }
   render();
@@ -377,8 +422,7 @@ async function sendQuestion(): Promise<void> {
 
 // Adota um turno iniciado pelo núcleo por voz, sem esperar invoke: a pergunta é o texto transcrito.
 function adoptVoiceTurn(turnId: number, text: string): void {
-  if (turnId < floorTurnId) return; // turno mais antigo que o atual
-  if (turnId === floorTurnId && session.turnActive && session.turnId === turnId) return; // duplicado
+  if (!isNewTurn(turnId, floorTurnId)) return; // antigo, repetido ou já encerrado
 
   closeSettings(); // um turno por voz começando mostra a conversa
   ++generation;
@@ -408,7 +452,7 @@ async function resetConversation(): Promise<void> {
     session.answer = "";
     session.errorMsg = null;
   } catch (err) {
-    session.errorMsg = errorText(err);
+    setError(errorText(err));
   }
   render();
 }
@@ -419,7 +463,7 @@ async function hideOverlay(): Promise<void> {
     closeSettings();
     island.collapse();
   } catch (err) {
-    session.errorMsg = errorText(err);
+    setError(errorText(err));
     render();
   }
 }
@@ -429,7 +473,7 @@ async function cancelVoice(): Promise<void> {
   try {
     await invoke("voice_cancel");
   } catch (err) {
-    session.errorMsg = errorText(err);
+    setError(errorText(err));
   }
   render();
 }
@@ -453,6 +497,7 @@ let confirmUnlockTimer: number | undefined;
 let confirmResultTimer: number | undefined;
 let confirmTickTimer: number | undefined;
 let shownConfirmId: number | null = null; // id cujos textos já estão no cartão
+let endedConfirmId: number | null = null; // um reenvio atrasado de pedido encerrado é ignorado
 
 function confirmResultText(aprovado: boolean, motivo: ConfirmEndEvent["motivo"]): string | null {
   if (aprovado) return motivo === "voz" ? "Confirmado por voz" : "Confirmado";
@@ -522,6 +567,14 @@ function renderConfirm(): void {
 }
 
 function openConfirm(req: ConfirmRequest): void {
+  if (req.id === endedConfirmId) return;
+  const current = session.confirm;
+  if (current !== null && current.req.id === req.id) {
+    // Reenvio do mesmo pedido: preserva decisão, trava e foco; o prazo não aumenta.
+    current.deadline = reconcileDeadline(current.deadline, Date.now(), req.expira_ms);
+    updateCountdown();
+    return;
+  }
   stopConfirmTimers(); // um novo pedido substitui o anterior
   hideConfirmResult();
   const pending: PendingConfirm = {
@@ -533,15 +586,21 @@ function openConfirm(req: ConfirmRequest): void {
   };
   session.confirm = pending;
   confirmTickTimer = window.setInterval(updateCountdown, 250);
+  render();
+}
+
+// A ilha avisa quando o cartão está de fato legível: os 700 ms contam daí (nunca antes da chegada).
+function startConfirmLock(id: number): void {
+  const pending = session.confirm;
+  if (pending === null || pending.req.id !== id || pending.unlocked || confirmUnlockTimer !== undefined) return;
   confirmUnlockTimer = window.setTimeout(() => {
     confirmUnlockTimer = undefined;
     if (session.confirm !== pending) return;
     pending.unlocked = true;
     render();
     // O foco só pode ir para Cancelar agora: o botão fica desabilitado até a janela de 700 ms acabar.
-    if (!pending.sent) confirmNoBtn.focus();
+    if (!pending.sent) confirmNoBtn.focus({ preventScroll: true });
   }, CONFIRM_LOCK_MS);
-  render();
 }
 
 // Confirm-end com o mesmo id esconde o cartão; id diferente é ignorado.
@@ -550,6 +609,7 @@ function closeConfirm(id: number, aprovado: boolean, motivo: ConfirmEndEvent["mo
   if (c === null || c.req.id !== id) return;
   stopConfirmTimers();
   session.confirm = null;
+  endedConfirmId = id;
   const text = confirmResultText(aprovado, motivo);
   if (text !== null) showConfirmResult(text);
   render();
@@ -577,7 +637,11 @@ function bindConfirmKeys(): void {
     (e) => {
       if (e.key === "Enter" && !e.isComposing) enterHeld = true;
       if (session.confirm === null || e.isComposing) return;
-      if (e.key === "Escape") {
+      // Nova conversa e configurações não agem com o cartão aberto.
+      if (e.ctrlKey && (e.key.toLowerCase() === "l" || e.key === ",")) {
+        e.preventDefault();
+        e.stopPropagation();
+      } else if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
         void sendConfirm(false);
@@ -696,7 +760,7 @@ async function subscribe(): Promise<void> {
       const fail = (): void => {
         session.turnActive = false;
         session.tool = null;
-        session.errorMsg = p.message;
+        setError(p.message);
       };
       // Erro sem turn_id vale sempre; com turn_id segue as regras de roteamento.
       if (p.turn_id === null) {
@@ -708,11 +772,32 @@ async function subscribe(): Promise<void> {
     }),
 
     listen<VoiceStatus>("spark://voice", (e) => {
+      const previous = session.voice;
+      const before = previous?.state;
+      const state = e.payload.state;
+      if (state !== "error") {
+        session.quietVoiceError = false;
+      } else if (before !== "error" || previous?.detail !== e.payload.detail) {
+        const inUse =
+          previous?.conversation === true ||
+          e.payload.conversation === true ||
+          (before !== undefined && isVoiceBusy(before)) ||
+          session.turnActive ||
+          session.confirm !== null ||
+          island.isPanelOpen() ||
+          performance.now() - lastActionAt < RECENT_ACTION_MS;
+        session.quietVoiceError = isIdleVoiceError(before, inUse);
+      }
       session.voice = e.payload;
       session.voiceRejected = null;
-      if (isVoiceBusy(e.payload.state)) closeSettings(); // voz começando mostra a conversa
+      // Só a entrada na captura mostra a conversa: "Testar som" fala sem fechar as configurações, e um
+      // evento que só muda `conversation` não mexe em nada.
+      if (state !== before && (state === "listening" || state === "transcribing")) closeSettings();
+      if (state === "listening" && before !== "listening") session.errorMsg = null; // erro antigo não esconde a escuta
+      if (state === "off" && before !== "off" && downloadSeen && e.payload.detail !== null) setError(e.payload.detail);
       if (e.payload.state !== "listening") {
         smoothLevel = 0;
+        paintLevel();
         island.resetLevels();
       }
       if (e.payload.state !== "listening" && e.payload.state !== "speaking") cancelSent = false;
@@ -721,12 +806,11 @@ async function subscribe(): Promise<void> {
 
     listen<VoiceLevelEvent>("spark://voice-level", (e) => {
       const target = Number.isFinite(e.payload.level) ? Math.min(1, Math.max(0, e.payload.level)) : 0;
+      if (voiceView().state !== "listening") return;
+      // Só guarda: quem desenha é o relógio (no máximo 20 vezes por segundo).
       smoothLevel = smoothLevel * 0.6 + target * 0.4;
-      meterEl.style.setProperty("--level", smoothLevel.toFixed(3));
-      if (voiceView().state === "listening") island.pushLevel(smoothLevel);
-      if (voiceView().state === "listening") {
-        document.documentElement.style.setProperty("--voice-level", smoothLevel.toFixed(3));
-      }
+      island.pushLevel(smoothLevel);
+      if (stillClock.matches) paintLevel();
     }),
 
     listen<VoiceTurnEvent>("spark://voice-turn", (e) => {
@@ -744,9 +828,8 @@ async function subscribe(): Promise<void> {
     }),
 
     listen<ModelEvent>("spark://models", (e) => {
-      const m = e.payload;
-      if (m.done) session.models.delete(m.id);
-      else session.models.set(m.id, m);
+      if (!e.payload.done) downloadSeen = true;
+      applyModelEvent(session.models, e.payload);
       render();
     }),
 
@@ -756,8 +839,14 @@ async function subscribe(): Promise<void> {
 
     listen<{ reason: "text" | "voice" | "confirm" } | null>("spark://overlay-shown", (e) => {
       const reason = e.payload?.reason ?? "text";
+      if (reason !== "confirm") markAction();
       if (reason === "text") island.setPanelOpen(true, true);
-      else if (reason === "voice") island.pulse();
+      else if (reason === "voice") {
+        // Chamaram o Spark por voz: um erro que estava quieto passa a aparecer.
+        session.quietVoiceError = false;
+        island.pulse();
+        render();
+      }
     }),
 
     listen<null>("spark://island-rest", () => {
@@ -784,6 +873,7 @@ async function init(): Promise<void> {
   island.initIsland({
     onStop: () => void cancelVoice(),
     onClickOutside: () => void hideOverlay(),
+    onConfirmShown: startConfirmLock,
   });
   void initUpdates();
   void initAppearance((a) => island.setRestMode(a));

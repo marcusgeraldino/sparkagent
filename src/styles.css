@@ -233,15 +233,16 @@ html[data-oy="bottom"] .layer {
 .island[data-rest="hidden"] .l-rest {
   visibility: hidden;
 }
-.nodal-rest {
+/* Duas classes: nodal.css vem depois e a regra `.nodal` (52 px) venceria uma classe só. */
+.nodal.nodal-rest {
   width: 52px;
   height: 52px;
 }
-.nodal-sm {
+.nodal.nodal-sm {
   width: 30px;
   height: 30px;
 }
-.nodal-md {
+.nodal.nodal-md {
   width: 36px;
   height: 36px;
 }
@@ -294,29 +295,27 @@ html[data-oy="bottom"] .layer {
   border-radius: 2px;
   background: var(--accent-2);
   transform: scaleY(var(--l, 0.16));
-  transition: transform 90ms linear;
 }
 .signal[data-signal="speaking"] .wave i {
-  transition: none;
   animation: talk 1.1s steps(5, end) infinite;
 }
 .signal[data-signal="speaking"] .wave i:nth-child(2) {
-  animation-delay: -0.15s;
+  animation-delay: -0.165s;
 }
 .signal[data-signal="speaking"] .wave i:nth-child(3) {
-  animation-delay: -0.4s;
+  animation-delay: -0.385s;
 }
 .signal[data-signal="speaking"] .wave i:nth-child(4) {
-  animation-delay: -0.7s;
+  animation-delay: -0.715s;
 }
 .signal[data-signal="speaking"] .wave i:nth-child(5) {
-  animation-delay: -0.25s;
+  animation-delay: -0.275s;
 }
 .signal[data-signal="speaking"] .wave i:nth-child(6) {
   animation-delay: -0.55s;
 }
 .signal[data-signal="speaking"] .wave i:nth-child(7) {
-  animation-delay: -0.85s;
+  animation-delay: -0.825s;
 }
 
 .dots-soft {
@@ -564,7 +563,6 @@ html[data-oy="bottom"] .layer {
   border-radius: 2px;
   background: var(--accent-2);
   transform: scaleY(calc(0.2 + var(--level, 0) * 0.8 * var(--k, 1)));
-  transition: transform 80ms linear;
 }
 .meter i:nth-child(1),
 .meter i:nth-child(5) {
@@ -580,6 +578,25 @@ html[data-oy="bottom"] .layer {
 .l-panel {
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+}
+/* Tela baixa: cabeçalho e faixas ficam; o meio encolhe e rola. */
+.panel-head,
+.bands,
+.appearance-quick,
+.panel-foot,
+.settings-head,
+.tabs,
+.page-foot {
+  flex: none;
+}
+.l-panel > .view {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+.l-peek {
+  overflow-y: auto;
 }
 .panel-head {
   display: flex;
@@ -617,6 +634,8 @@ html[data-oy="bottom"] .layer {
 }
 
 .answer {
+  flex: 0 1 auto;
+  min-height: 56px;
   max-height: 244px;
   overflow-y: auto;
   padding: 6px 18px 20px;
@@ -683,6 +702,12 @@ html[data-oy="bottom"] .layer {
 .appearance-quick .caps {
   margin-bottom: 8px;
 }
+.aq-error {
+  flex-basis: 100%;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--danger-text);
+}
 .rest-options {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -737,6 +762,7 @@ html[data-oy="bottom"] .layer {
 /* Compacto: com conversa aberta o seletor vira uma linha de miniaturas. */
 .appearance-quick.compact {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   border-top: 1px solid var(--stroke);
@@ -964,6 +990,8 @@ html:not([data-input="keyboard"]) :is(.tab, .icon-btn):focus-visible {
   background: var(--accent);
 }
 .pages {
+  flex: 0 1 auto;
+  min-height: 72px;
   max-height: 390px;
   overflow-y: auto;
   padding: 12px 14px 6px;
@@ -1146,8 +1174,29 @@ input[type="range"]:disabled {
 }
 .confirm-card {
   display: flex;
+  flex: 0 1 auto;
   flex-direction: column;
   gap: 12px;
+  min-height: 0;
+}
+.confirm-body {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  overflow-y: auto;
+}
+.confirm-body > * {
+  flex: none;
+}
+.confirm-body:focus-visible {
+  outline-offset: -2px;
+  border-radius: 6px;
+}
+.confirm-timer,
+.confirm-actions {
+  flex: none;
 }
 .confirm-head {
   display: flex;
@@ -1163,8 +1212,6 @@ input[type="range"]:disabled {
   overflow-wrap: anywhere;
 }
 .confirm-detail {
-  max-height: 4.6em;
-  overflow-y: auto;
   padding: 8px 10px;
   border-radius: 6px;
   background: rgba(255, 255, 255, 0.05);
@@ -1221,7 +1268,15 @@ input[type="range"]:disabled {
   color: var(--text);
 }
 
-/* ---- movimento (só transform e opacity; em passos, abaixo de 30 quadros/s) ---- */
+/* ---- movimento (só transform e opacity; avançado pelo relógio do mascote, no máximo 20 quadros/s) ---- */
+
+/* Camada própria só enquanto anima: atualizar não repinta a cápsula. */
+html[data-motion="running"] .wave i,
+html[data-motion="running"] .dots-soft i,
+html[data-motion="running"] .sweep i,
+html[data-motion="running"] .dots i {
+  will-change: transform, opacity;
+}
 
 @keyframes talk {
   0% {
@@ -1278,8 +1333,6 @@ input[type="range"]:disabled {
   *::after {
     animation: none !important;
   }
-  .wave i,
-  .meter i,
   .progress i,
   .sig-progress .bar i,
   .switch,

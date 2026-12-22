@@ -31,6 +31,8 @@ const OPTIONS: { value: RestMode; label: string; thumb: string }[] = [
 
 let appearance: Appearance = { ...DEFAULT_APPEARANCE };
 let onChange: (a: Appearance) => void = () => undefined;
+let confirmed: Appearance = { ...DEFAULT_APPEARANCE }; // último valor que o núcleo aceitou
+let queued: Appearance | null = null; // ajuste esperando a gravação em curso terminar
 let saving = false;
 
 const rootEl = document.documentElement;
@@ -72,18 +74,14 @@ function percent(v: number): number {
 }
 
 function syncControls(): void {
-  for (const r of radios()) {
-    r.checked = r.value === appearance.rest_mode;
-    r.disabled = saving;
-  }
+  for (const r of radios()) r.checked = r.value === appearance.rest_mode;
   const slider = byId<HTMLInputElement>("mascot-opacity");
   slider.value = String(percent(appearance.mascot_opacity));
-  slider.disabled = saving || appearance.rest_mode !== "mascot";
+  slider.disabled = appearance.rest_mode !== "mascot";
   byId<HTMLElement>("mascot-opacity-val").textContent = `${percent(appearance.mascot_opacity)}%`;
   byId<HTMLElement>("opacity-row").classList.toggle("dim", appearance.rest_mode !== "mascot");
   const fs = byId<HTMLInputElement>("hide-fullscreen");
   fs.checked = appearance.hide_in_fullscreen;
-  fs.disabled = saving;
 }
 
 function apply(next: Appearance): void {
@@ -96,21 +94,40 @@ export function getAppearance(): Appearance {
   return appearance;
 }
 
-async function save(next: Appearance): Promise<void> {
+// Erro aparece onde o usuário está: no seletor rápido e no cabeçalho das configurações.
+function showSaveError(text: string): void {
+  const quick = byId<HTMLElement>("aq-error");
+  quick.textContent = text;
+  quick.hidden = text === "";
+  if (text !== "") showFeedback(text, "error");
+}
+
+// Aplica na hora e grava em seguida; ajustes feitos durante a gravação são agrupados e o último sempre vai.
+function change(next: Appearance): void {
+  apply(next);
+  showSaveError("");
+  queued = appearance;
+  void flush();
+}
+
+async function flush(): Promise<void> {
+  if (saving) return;
   saving = true;
-  syncControls();
-  try {
-    await invoke("set_appearance", { appearance: next });
-    apply(next);
-    showFeedback("Salvo", "ok");
-  } catch (err) {
-    syncControls();
-    rootEl.style.setProperty("--mascot-opacity", String(appearance.mascot_opacity));
-    showFeedback(errorText(err), "error");
-  } finally {
-    saving = false;
-    syncControls();
+  while (queued !== null) {
+    const target: Appearance = queued;
+    queued = null;
+    try {
+      await invoke("set_appearance", { appearance: target });
+      confirmed = target;
+      if (queued === null) showFeedback("Salvo", "ok");
+    } catch (err) {
+      if (queued !== null) continue; // há um valor mais novo para tentar
+      apply(confirmed);
+      rootEl.style.setProperty("--mascot-opacity", String(confirmed.mascot_opacity));
+      showSaveError(`Não foi possível salvar: ${errorText(err)}`);
+    }
   }
+  saving = false;
 }
 
 export async function initAppearance(cb: (a: Appearance) => void): Promise<void> {
@@ -119,7 +136,7 @@ export async function initAppearance(cb: (a: Appearance) => void): Promise<void>
 
   for (const r of radios()) {
     r.addEventListener("change", () => {
-      if (r.checked) void save({ ...appearance, rest_mode: r.value as RestMode });
+      if (r.checked) change({ ...appearance, rest_mode: r.value as RestMode });
     });
   }
   const slider = byId<HTMLInputElement>("mascot-opacity");
@@ -129,16 +146,26 @@ export async function initAppearance(cb: (a: Appearance) => void): Promise<void>
     rootEl.style.setProperty("--mascot-opacity", String(v)); // prévia na hora
   });
   slider.addEventListener("change", () => {
-    void save({ ...appearance, mascot_opacity: clampOpacity(Number(slider.value) / 100) });
+    change({ ...appearance, mascot_opacity: clampOpacity(Number(slider.value) / 100) });
   });
   byId<HTMLInputElement>("hide-fullscreen").addEventListener("change", (e) => {
-    void save({ ...appearance, hide_in_fullscreen: (e.target as HTMLInputElement).checked });
+    change({ ...appearance, hide_in_fullscreen: (e.target as HTMLInputElement).checked });
   });
 
   apply(appearance); // padrão até o núcleo responder
-  await listen<Appearance>("spark://appearance", (e) => apply(e.payload));
+  await listen<Appearance>("spark://appearance", (e) => {
+    // Durante a gravação o eco pode ser de um valor velho: mantém o local e só refaz o layout (o núcleo
+    // reenvia o evento quando a origem muda, e a ilha precisa pedir a nova).
+    if (saving) {
+      onChange(appearance);
+      return;
+    }
+    confirmed = normalizeAppearance(e.payload);
+    apply(confirmed);
+  });
   try {
-    apply(await invoke<Appearance>("get_appearance"));
+    confirmed = normalizeAppearance(await invoke<Appearance>("get_appearance"));
+    apply(confirmed);
   } catch (err) {
     console.error("get_appearance falhou:", errorText(err));
   }

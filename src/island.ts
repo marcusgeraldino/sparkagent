@@ -10,7 +10,13 @@ export type Appearance = {
 };
 export type OriginX = "left" | "center" | "right";
 export type OriginY = "top" | "bottom";
-export type Layout = { origin_x: OriginX; origin_y: OriginY };
+export type Layout = {
+  origin_x: OriginX;
+  origin_y: OriginY;
+  applied?: boolean; // o recorte pedido foi aplicado
+  max_width?: number; // área máxima atual da janela (px lógicos)
+  max_height?: number;
+};
 export type Size = { w: number; h: number };
 
 // Sinal do estado mostrado na forma `active` (sem transcrição).
@@ -104,6 +110,15 @@ export function geometry(
     case "confirm":
       return { w: CONFIRM_W, h: Math.max(96, clampHeight(contentH, maxH)), radius: 20, padX: 16, near: 8, far: 24 };
   }
+}
+
+// Encolhe a forma para caber na área disponível (tela baixa ou estreita), contando as folgas.
+export function fitArea(g: Geometry, area: Size): Geometry {
+  return {
+    ...g,
+    w: Math.max(0, Math.min(g.w, Math.floor(area.w - 2 * g.padX))),
+    h: Math.max(0, Math.min(g.h, Math.floor(area.h - g.near - g.far))),
+  };
 }
 
 // Tamanho da janela pedido ao núcleo: área visível mais as folgas. `rest` oculto não ocupa nada.

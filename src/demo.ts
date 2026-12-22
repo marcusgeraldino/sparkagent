@@ -1,5 +1,7 @@
 // Só desenvolvimento (import.meta.env.DEV): simula o núcleo e abre cada forma pela URL.
 // Exemplos: /?demo=listening   /?demo=panel&bg=light   /?demo=settings-audio   /?demo=rest&rest=line
+// Sequências com verificação (resultado em window.__seq): /?demo=seq-download, seq-settings, seq-confirm,
+// seq-transition, seq-error, seq-duplicates, seq-idle-error. `maxh=400` simula uma área útil baixa.
 // Este módulo só é importado dentro de `if (import.meta.env.DEV)` em main.ts e não entra no build.
 import type { Appearance, RestMode } from "./island.js";
 import * as island from "./island-view.js";
@@ -9,9 +11,17 @@ type Handler = (args: Record<string, unknown>) => unknown;
 type Win = Window & {
   __TAURI_INTERNALS__?: unknown;
   __TAURI_EVENT_PLUGIN_INTERNALS__?: unknown;
-  __layoutLog?: { shape: string; width: number; height: number; t: number }[];
+  __layoutLog?: {
+    shape: string;
+    width: number;
+    height: number;
+    confirmId: number | null;
+    applied: boolean;
+    t: number;
+  }[];
   __demoLog?: string[];
   __demoDone?: boolean;
+  __seq?: { name: string; ok: boolean; extra: string }[];
   __emit?: (event: string, payload: unknown) => void;
   __calls?: { cmd: string; args: unknown }[];
 };
@@ -50,7 +60,24 @@ const updateStatus = {
   message: null,
 };
 
+let pendingConfirm: number | null = null; // como o núcleo: só aplica o cartão do pedido pendente
+const held = new Map<string, (() => void)[]>(); // comandos segurados: a resposta só sai em release()
+const delays = new Map<string, number>(); // atraso, em ms, da resposta de um comando
+const failures = new Set<string>(); // comandos que falham
+
+function hold(cmd: string): void {
+  held.set(cmd, []);
+}
+
+function release(cmd: string): void {
+  const waiting = held.get(cmd) ?? [];
+  held.delete(cmd);
+  for (const go of waiting) go();
+}
+
 function emit(event: string, payload: unknown): void {
+  if (event === "spark://confirm") pendingConfirm = (payload as { id: number }).id;
+  if (event === "spark://confirm-end" && (payload as { id: number }).id === pendingConfirm) pendingConfirm = null;
   for (const id of listeners.get(event) ?? []) callbacks.get(id)?.({ event, id, payload });
 }
 
@@ -64,8 +91,23 @@ const commands: Record<string, Handler> = {
     return null;
   },
   island_layout: (a) => {
-    (w.__layoutLog ??= []).push({ shape: String(a.shape), width: Number(a.width), height: Number(a.height), t: Math.round(performance.now()) });
-    return { origin_x: params.get("ox") ?? "center", origin_y: params.get("oy") ?? "top" };
+    // Regra do núcleo (layout_allowed): o cartão só vale para o pedido pendente; o resto, sem pendência.
+    const applied = a.shape === "confirm" ? (a.confirmId ?? null) === pendingConfirm : pendingConfirm === null;
+    (w.__layoutLog ??= []).push({
+      shape: String(a.shape),
+      width: Number(a.width),
+      height: Number(a.height),
+      confirmId: (a.confirmId as number | null) ?? null,
+      applied,
+      t: Math.round(performance.now()),
+    });
+    return {
+      origin_x: params.get("ox") ?? "center",
+      origin_y: params.get("oy") ?? "top",
+      applied,
+      max_width: Number(params.get("maxw") ?? "480"),
+      max_height: Number(params.get("maxh") ?? "640"),
+    };
   },
   island_open: () => null,
   island_drag: () => {
@@ -86,11 +128,12 @@ const commands: Record<string, Handler> = {
       { id: "i2", label: "Headset (USB)", is_default: false },
     ],
   }),
-  get_settings: () => settings,
+  get_settings: () => ({ ...settings }),
   set_settings: (a) => {
-    settings = a.settings as typeof settings;
+    settings = { ...settings, ...(a.settings as Partial<typeof settings>) }; // objeto parcial
     return null;
   },
+  audio_in_use: () => ({ output: "Alto-falantes (Realtek Audio)", input: "Microfone (Realtek Audio)" }),
   set_update_options: () => null,
   test_output: () => null,
   update_status: () => updateStatus,
@@ -125,13 +168,19 @@ export function installMock(): void {
         return ++counter;
       }
       if (cmd.startsWith("plugin:event|")) return null;
-      (w.__calls ??= []).push({ cmd, args });
+      (w.__calls ??= []).push({ cmd, args: structuredClone(args) });
       const h = commands[cmd];
       if (h === undefined) {
         console.warn("demo: comando sem simulação:", cmd);
         return null;
       }
-      return h(args);
+      if (failures.has(cmd)) throw new Error(`falha simulada em ${cmd}`);
+      const result = h(args); // o valor é o do momento do pedido, como numa resposta lenta
+      const queue = held.get(cmd);
+      if (queue !== undefined) await new Promise<void>((resolve) => queue.push(resolve));
+      const wait = delays.get(cmd);
+      if (wait !== undefined) await sleep(wait);
+      return result;
     },
   };
   w.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener(): void {} };
@@ -181,6 +230,252 @@ function startLevelPump(): void {
     emit("spark://voice-level", { level: 0.15 + 0.7 * Math.abs(Math.sin(t * 0.55) * Math.cos(t * 0.21)) });
   }, 60);
 }
+
+const LONG_HOST = ["www", "wwwwwwwwmmmmmmmmwwwwwwwwmmmmmmmm", "mmmmmmmmwwwwwwwwmmmmmmmmwwwwwwww", "wwwwwwwwmmmmmmmmwwwwwwww", "exemplo"].join(".");
+
+function confirmRequest(id: number, over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id,
+    turn_id: 1,
+    acao: "definir_volume",
+    titulo: "Mudar o volume para 40%?",
+    detalhe: "volume: 40",
+    expira_ms: 15000,
+    ...over,
+  };
+}
+
+// ---- sequências da revisão ----
+
+const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
+const shapeNow = (): string => $("island").dataset.shape ?? "";
+
+function check(name: string, ok: boolean, extra: unknown = ""): void {
+  (w.__seq ??= []).push({ name, ok, extra: typeof extra === "string" ? extra : JSON.stringify(extra) });
+}
+
+const last = <T>(list: T[] | undefined): T | undefined => (list === undefined ? undefined : list[list.length - 1]);
+
+function calls(cmd: string): Record<string, unknown>[] {
+  return (w.__calls ?? []).filter((c) => c.cmd === cmd).map((c) => c.args as Record<string, unknown>);
+}
+
+const voice = (state: string, conversation = false, detail: string | null = null): void =>
+  emit("spark://voice", { state, detail, conversation });
+
+async function seqDownload(): Promise<void> {
+  const model = (id: string, downloaded: number, done = false): void =>
+    emit("spark://models", { id, downloaded, total: 100, done });
+  for (const failed of [false, true]) {
+    const end = failed ? "falha" : "sucesso";
+    voice("loading");
+    model("vad", 40);
+    await sleep(100);
+    model("whisper", 10);
+    await sleep(100);
+    check(`download (${end}): mostra o modelo atual`, $("download-text").textContent?.includes("whisper 10%") === true, $("download-text").textContent);
+    model("", 0, true); // fim do lote: id vazio
+    if (failed) voice("off", false, "Voz indisponível: sem conexão");
+    else voice("idle");
+    await sleep(2200);
+    check(`download (${end}): a faixa some`, Boolean($("download").hidden));
+    if (failed) {
+      check("download (falha): o motivo aparece", shapeNow() === "active" && $("sig-error").textContent === "Voz indisponível: sem conexão", `${shapeNow()} ${$("sig-error").textContent}`);
+      await sleep(5000);
+    }
+    check(`download (${end}): volta a rest`, shapeNow() === "rest", shapeNow());
+  }
+}
+
+async function seqSettings(): Promise<void> {
+  settings.screen_vision = true;
+  hold("audio_devices"); // a enumeração demora
+  emit("spark://overlay-shown", { reason: "text" });
+  await sleep(200);
+  openSettings("vision");
+  await sleep(300);
+  const box = $<HTMLInputElement>("screen-vision");
+  check("visão: preferências chegam antes da enumeração", box.checked && !box.disabled);
+  box.click(); // desliga
+  await sleep(100);
+  release("audio_devices");
+  await sleep(200);
+  check("visão: continua desligada após o fim da enumeração", !box.checked && !settings.screen_vision);
+  $<HTMLInputElement>("wake-display").click();
+  await sleep(100);
+  const sent = last(calls("set_settings"))?.settings;
+  check("gravação parcial: só o campo alterado", JSON.stringify(sent) === '{"wake_display":false}', sent);
+  check("visão: não foi religada por outra gravação", !settings.screen_vision);
+  hold("get_settings"); // leitura iniciada antes de uma gravação
+  settings.screen_vision = false;
+  $("audio-refresh").click();
+  await sleep(100);
+  box.click(); // liga enquanto a leitura antiga não voltou
+  await sleep(100);
+  release("get_settings");
+  await sleep(200);
+  check("leitura antiga descartada após gravação", box.checked && settings.screen_vision);
+}
+
+async function seqConfirm(): Promise<void> {
+  for (const [label, detail] of [["mesma altura", "volume: 40"], ["altura diferente", "linha 1\nlinha 2\nlinha 3\nlinha 4"]]) {
+    const a = label === "mesma altura" ? 11 : 21;
+    emit("spark://confirm", confirmRequest(a));
+    await sleep(1400);
+    emit("spark://confirm-end", { id: a, aprovado: true, motivo: "usuario" });
+    await sleep(100); // o resultado ainda está encolhendo
+    emit("spark://confirm", confirmRequest(a + 1, { detalhe: detail }));
+    await sleep(600);
+    const sent = last(w.__layoutLog);
+    const h = Math.round($("island").getBoundingClientRect().height);
+    check(`A → resultado → B (${label}): B pede a própria medida`, sent?.confirmId === a + 1 && sent.applied && sent.height === h + 32, { sent, h });
+    await sleep(600);
+    check(`A → resultado → B (${label}): B destrava`, !$<HTMLButtonElement>("confirm-no").disabled);
+    emit("spark://confirm-end", { id: a + 1, aprovado: false, motivo: "cancelado" });
+    await sleep(600);
+  }
+}
+
+async function seqTransition(): Promise<void> {
+  // Crescimento em voo: nada é desenhado antes de o núcleo responder.
+  voice("idle");
+  emit("spark://voice-turn", { turn_id: 1, text: QUESTION });
+  emit("spark://tool", { turn_id: 1, name: "mcp__spark__abrir_url" });
+  await sleep(700);
+  delays.set("island_layout", 500);
+  emit("spark://confirm", confirmRequest(31));
+  emit("spark://done", { turn_id: 1, text: ANSWER, duration_ms: 10 });
+  await sleep(200);
+  check("crescimento em voo: a forma espera o núcleo", shapeNow() === "active", shapeNow());
+  await sleep(900);
+  delays.delete("island_layout");
+  check("crescimento em voo: cartão aplicado depois", shapeNow() === "confirm", shapeNow());
+  emit("spark://confirm-end", { id: 31, aprovado: false, motivo: "cancelado" });
+  await sleep(2500);
+
+  // Redução em curso interrompida por outro sinal do mesmo tamanho.
+  emit("spark://overlay-shown", { reason: "text" });
+  await sleep(600);
+  voice("listening");
+  await sleep(100);
+  w.__layoutLog = [];
+  island.collapse(); // como o clique fora: painel → active
+  await sleep(50);
+  voice("transcribing");
+  await sleep(40);
+  const h = $("island").getBoundingClientRect().height;
+  check("redução em curso: recorte ainda não encolheu", (w.__layoutLog?.length ?? 0) === 0 || h < 46, { h, log: w.__layoutLog });
+  await sleep(700);
+  check("redução em curso: encolhe no fim", last(w.__layoutLog)?.shape === "active" && last(w.__layoutLog)?.height === 70, last(w.__layoutLog));
+
+  // Falha do IPC não fica registrada como enviada.
+  voice("idle");
+  await sleep(2400);
+  failures.add("island_layout");
+  emit("spark://overlay-shown", { reason: "text" });
+  await sleep(600);
+  failures.delete("island_layout");
+  w.__layoutLog = [];
+  emit("spark://status", { state: "ready", model: "claude-sonnet", detail: null });
+  await sleep(600);
+  check("falha do IPC: a próxima atualização reenvia", last(w.__layoutLog)?.shape === "panel", w.__layoutLog);
+}
+
+async function seqError(): Promise<void> {
+  emit("spark://error", { turn_id: null, message: "Não entendi o áudio." });
+  await sleep(6500);
+  check("erro: some depois de 6 s", shapeNow() === "rest", shapeNow());
+  emit("spark://overlay-shown", { reason: "voice" });
+  voice("listening");
+  await sleep(2200);
+  check("erro antigo não esconde a escuta nova", shapeNow() === "active" && $("signal").dataset.signal === "listening", `${shapeNow()} ${$("signal").dataset.signal}`);
+  voice("idle");
+  await sleep(2200);
+  emit("spark://error", { turn_id: null, message: "Falhou." });
+  await sleep(6500);
+  emit("spark://error", { turn_id: null, message: "Falhou." });
+  await sleep(500);
+  check("erro repetido ganha outros 6 s", shapeNow() === "active" && $("signal").dataset.signal === "error", shapeNow());
+}
+
+async function seqDuplicates(): Promise<void> {
+  const ok = $<HTMLButtonElement>("confirm-ok");
+  const no = $<HTMLButtonElement>("confirm-no");
+  emit("spark://confirm", confirmRequest(41));
+  await sleep(1500);
+  no.focus();
+  const before = $("confirm-time").textContent;
+  emit("spark://confirm", confirmRequest(41, { expira_ms: 60000 }));
+  check("reenvio do mesmo id não retrava nem move o foco", !no.disabled && !ok.disabled && document.activeElement === no);
+  await sleep(300);
+  check("reenvio não amplia o prazo", Number($("confirm-time").textContent?.replace(/\D/g, "")) <= Number(before?.replace(/\D/g, "")), `${before} → ${$("confirm-time").textContent}`);
+  emit("spark://confirm-end", { id: 41, aprovado: true, motivo: "voz" });
+  emit("spark://confirm", confirmRequest(41));
+  await sleep(100);
+  check("reenvio de pedido encerrado é ignorado", Boolean($("confirm-card").hidden));
+  await sleep(2600);
+
+  emit("spark://voice-turn", { turn_id: 7, text: QUESTION });
+  emit("spark://done", { turn_id: 7, text: ANSWER, duration_ms: 10 });
+  emit("spark://voice-turn", { turn_id: 7, text: QUESTION });
+  await sleep(100);
+  check("voice-turn repetido não ressuscita o turno", $("response").textContent === ANSWER && !$("response").classList.contains("streaming"));
+
+  emit("spark://overlay-shown", { reason: "text" });
+  await sleep(700);
+  const input = $<HTMLInputElement>("prompt");
+  input.value = "rascunho";
+  input.focus();
+  input.setSelectionRange(8, 8);
+  emit("spark://overlay-shown", { reason: "text" });
+  await sleep(500);
+  check("overlay-shown repetido não seleciona o rascunho", input.selectionStart === 8 && input.selectionEnd === 8, `${input.selectionStart}-${input.selectionEnd}`);
+}
+
+async function seqIdleError(): Promise<void> {
+  const lost = "Saída de áudio desconectada";
+  const signalNow = (): string => $("signal").dataset.signal ?? "";
+  voice("idle");
+  await sleep(200);
+  voice("error", false, lost); // monitor em descanso, ninguém usando
+  await sleep(900);
+  const restState = document.querySelector<HTMLElement>(".nodal-rest")?.dataset.state;
+  check("erro sem uso: a cápsula não abre", shapeNow() === "rest" && restState !== "error", `${shapeNow()} ${restState}`);
+  check("erro sem uso: fica no peek", $("peek-error").textContent === lost && !$("peek-error").hidden, $("peek-error").textContent);
+  emit("spark://voice-turn", { turn_id: 1, text: QUESTION });
+  await sleep(700);
+  check("erro sem uso não esconde o turno", shapeNow() === "active" && signalNow() === "thinking", `${shapeNow()} ${signalNow()}`);
+  emit("spark://done", { turn_id: 1, text: ANSWER, duration_ms: 10 });
+  await sleep(2500);
+  check("erro sem uso: volta a rest", shapeNow() === "rest", shapeNow());
+  emit("spark://overlay-shown", { reason: "voice" });
+  await sleep(700);
+  check("chamado por voz: o erro aparece", shapeNow() === "active" && signalNow() === "error", `${shapeNow()} ${signalNow()}`);
+  voice("idle");
+  await sleep(2500);
+  voice("speaking", true);
+  await sleep(300);
+  voice("error", false, lost);
+  await sleep(700);
+  check("erro durante o uso aparece", shapeNow() === "active" && signalNow() === "error", `${shapeNow()} ${signalNow()}`);
+  voice("idle");
+  await sleep(2500);
+  voice("loading");
+  await sleep(100);
+  voice("error", false, "Voz indisponível: falha ao baixar os modelos (sem rede)");
+  await sleep(700);
+  check("falha de download aparece", shapeNow() === "active" && signalNow() === "error", `${shapeNow()} ${signalNow()}`);
+}
+
+const SEQUENCES: Record<string, () => Promise<void>> = {
+  "seq-download": seqDownload,
+  "seq-settings": seqSettings,
+  "seq-confirm": seqConfirm,
+  "seq-transition": seqTransition,
+  "seq-error": seqError,
+  "seq-duplicates": seqDuplicates,
+  "seq-idle-error": seqIdleError,
+};
 
 export async function start(): Promise<void> {
   const name = params.get("demo") ?? "rest";
@@ -273,13 +568,28 @@ export async function start(): Promise<void> {
         expira_ms: 15000,
       });
       break;
+    case "confirm-long":
+      emit("spark://confirm", {
+        ...confirmRequest(8, { acao: "abrir_url" }),
+        titulo: `Abrir o site ${LONG_HOST}?`,
+        detalhe: `https://${LONG_HOST}/caminho/muito/longo/para/testar/quebra-de-linha/?q=teste&ref=demo&mais=parametros`,
+      });
+      break;
+    case "peek-conversation":
+      emit("spark://voice-turn", { turn_id: 1, text: QUESTION });
+      voice("idle", true); // esperando o modelo, com a sessão de voz aberta
+      island.setHover(true);
+      break;
     default:
+      if (name in SEQUENCES) {
+        await SEQUENCES[name]();
+        break;
+      }
       if (name.startsWith("settings-")) {
         emit("spark://overlay-shown", { reason: "text" });
         await sleep(60);
         const page = name.slice("settings-".length) as PageId;
         openSettings(page);
-        emit("spark://audio-device", { output: "Alto-falantes (Realtek Audio)", input: "Microfone (Realtek Audio)" });
       }
   }
   await sleep(900);

@@ -63,9 +63,15 @@ let settings: AudioSettings = {
   auto_update_check: true,
   auto_update_install: false,
 }; // último valor confirmado pelo núcleo
-let loadSeq = 0; // só a última leitura de dispositivos vale
+let loaded = false; // preferências lidas ao menos uma vez: antes disso nada é editável
+let prefsSeq = 0; // só a última leitura de preferências vale
+let devicesSeq = 0; // idem para os dispositivos
+let inUseSeq = 0; // o evento de dispositivo em uso é mais novo que uma consulta pendente
 let loading = false;
-let saving = false;
+let devicesKnown = false;
+let writeGen = 0; // uma leitura iniciada antes de uma gravação é descartada
+let pendingWrites = 0;
+let writes: Promise<void> = Promise.resolve();
 let testing = false;
 let checking = false;
 let page: PageId = "appearance";
@@ -74,13 +80,14 @@ export function isSettingsOpen(): boolean {
   return isOpen;
 }
 
+// Os controles não são desabilitados durante a gravação (tiraria o foco): as gravações entram em fila.
 function syncControls(): void {
-  outputSelect.disabled = saving;
-  inputSelect.disabled = saving;
-  wakeDisplayBox.disabled = saving;
-  screenVisionBox.disabled = saving;
-  autoCheckBox.disabled = saving;
-  autoInstallBox.disabled = saving;
+  outputSelect.disabled = !loaded;
+  inputSelect.disabled = !loaded;
+  wakeDisplayBox.disabled = !loaded;
+  screenVisionBox.disabled = !loaded;
+  autoCheckBox.disabled = !loaded;
+  autoInstallBox.disabled = !loaded;
   updateCheckBtn.disabled = checking;
   testBtn.disabled = testing;
   refreshBtn.disabled = loading;
@@ -102,7 +109,7 @@ function fillSelect(
   select.append(new Option(defaultLabel, ""));
   for (const d of list) select.append(new Option(d.label, d.id));
   if (current !== null && !list.some((d) => d.id === current)) {
-    select.append(new Option("Dispositivo indisponível", current));
+    select.append(new Option(devicesKnown ? "Dispositivo indisponível" : "Carregando…", current));
   }
   select.value = current ?? "";
   select.title = select.selectedOptions[0]?.text ?? ""; // nome comprido: inteiro na dica
@@ -113,101 +120,102 @@ function renderSelects(): void {
   fillSelect(inputSelect, devices.inputs, settings.input_device);
 }
 
+function renderControls(): void {
+  renderSelects();
+  wakeDisplayBox.checked = settings.wake_display;
+  screenVisionBox.checked = settings.screen_vision;
+  autoCheckBox.checked = settings.auto_update_check;
+  autoInstallBox.checked = settings.auto_update_install;
+}
+
+// Preferências e dispositivos são lidos separadamente: a enumeração de áudio pode demorar.
+async function loadSettings(): Promise<void> {
+  const seq = ++prefsSeq;
+  await writes;
+  const gen = writeGen;
+  try {
+    const current = await invoke<AudioSettings>("get_settings");
+    if (seq !== prefsSeq || gen !== writeGen) return; // uma gravação venceu: vale o que está na tela
+    settings = current;
+    loaded = true;
+    renderControls();
+    syncControls();
+  } catch (err) {
+    if (seq === prefsSeq) showFeedback(`Não foi possível ler as configurações: ${errorText(err)}`, "error");
+  }
+}
+
 async function loadDevices(announce: boolean): Promise<void> {
-  const seq = ++loadSeq;
+  const seq = ++devicesSeq;
   loading = true;
   syncControls();
   try {
-    const [list, current] = await Promise.all([
-      invoke<AudioDevices>("audio_devices"),
-      invoke<AudioSettings>("get_settings"),
-    ]);
-    if (seq !== loadSeq) return;
+    const list = await invoke<AudioDevices>("audio_devices");
+    if (seq !== devicesSeq) return;
     devices = list;
-    settings = current;
+    devicesKnown = true;
     renderSelects();
-    wakeDisplayBox.checked = settings.wake_display;
-    screenVisionBox.checked = settings.screen_vision;
-    autoCheckBox.checked = settings.auto_update_check;
-    autoInstallBox.checked = settings.auto_update_install;
     if (announce) showFeedback("Lista atualizada", "ok");
   } catch (err) {
-    if (seq !== loadSeq) return;
+    if (seq !== devicesSeq) return;
     showFeedback(`Não foi possível ler os dispositivos: ${errorText(err)}`, "error");
   } finally {
-    if (seq === loadSeq) {
+    if (seq === devicesSeq) {
       loading = false;
       syncControls();
     }
   }
 }
 
-async function changeDevice(kind: "output" | "input"): Promise<void> {
+// Os dispositivos em uso podem ter sido publicados antes de a interface escutar.
+async function loadInUse(): Promise<void> {
+  const seq = inUseSeq;
+  try {
+    const current = await invoke<AudioInUse | null>("audio_in_use");
+    if (current !== null && seq === inUseSeq) showInUse(current);
+  } catch (err) {
+    console.error("audio_in_use falhou:", errorText(err));
+  }
+}
+
+// Grava só o que mudou, em fila.
+function write(patch: Partial<AudioSettings>, send: () => Promise<unknown>): void {
+  writeGen++;
+  pendingWrites++;
+  hideFeedback();
+  writes = writes.then(async () => {
+    try {
+      await send();
+      settings = { ...settings, ...patch };
+      showFeedback("Salvo", "ok");
+    } catch (err) {
+      showFeedback(errorText(err), "error");
+    } finally {
+      // Na última da fila a tela volta a refletir o que o núcleo aceitou (desfaz o que falhou).
+      if (--pendingWrites === 0) renderControls();
+    }
+  });
+}
+
+function savePatch(patch: Partial<AudioSettings>): void {
+  write(patch, () => invoke("set_settings", { settings: patch }));
+}
+
+function changeDevice(kind: "output" | "input"): void {
   const select = kind === "output" ? outputSelect : inputSelect;
   const value = select.value === "" ? null : select.value;
-  const next: AudioSettings =
-    kind === "output"
-      ? { ...settings, output_device: value }
-      : { ...settings, input_device: value };
-  saving = true;
-  syncControls();
-  hideFeedback();
-  try {
-    await invoke("set_settings", { settings: next });
-    settings = next;
-    showFeedback("Salvo", "ok");
-  } catch (err) {
-    // Volta o select ao valor confirmado.
-    renderSelects();
-    showFeedback(errorText(err), "error");
-  } finally {
-    saving = false;
-    syncControls();
-  }
+  select.title = select.selectedOptions[0]?.text ?? "";
+  savePatch(kind === "output" ? { output_device: value } : { input_device: value });
 }
 
-async function changeOption(key: "wake_display" | "screen_vision", box: HTMLInputElement): Promise<void> {
-  const next: AudioSettings = { ...settings, [key]: box.checked };
-  saving = true;
-  syncControls();
-  hideFeedback();
-  try {
-    await invoke("set_settings", { settings: next });
-    settings = next;
-    showFeedback("Salvo", "ok");
-  } catch (err) {
-    box.checked = settings[key];
-    showFeedback(errorText(err), "error");
-  } finally {
-    saving = false;
-    syncControls();
-  }
-}
-
-async function changeUpdateOptions(): Promise<void> {
-  const next: AudioSettings = {
-    ...settings,
-    auto_update_check: autoCheckBox.checked,
-    auto_update_install: autoInstallBox.checked,
-  };
-  saving = true;
-  syncControls();
-  hideFeedback();
-  try {
-    await invoke("set_update_options", {
-      autoCheck: next.auto_update_check,
-      autoInstall: next.auto_update_install,
-    });
-    settings = next;
-    showFeedback("Salvo", "ok");
-  } catch (err) {
-    autoCheckBox.checked = settings.auto_update_check;
-    autoInstallBox.checked = settings.auto_update_install;
-    showFeedback(errorText(err), "error");
-  } finally {
-    saving = false;
-    syncControls();
-  }
+function changeUpdateOptions(patch: Partial<Pick<AudioSettings, "auto_update_check" | "auto_update_install">>): void {
+  // O comando pede os dois: o que não mudou vem do último valor aceito, no momento do envio.
+  write(patch, () =>
+    invoke("set_update_options", {
+      autoCheck: patch.auto_update_check ?? settings.auto_update_check,
+      autoInstall: patch.auto_update_install ?? settings.auto_update_install,
+    }),
+  );
 }
 
 function renderUpdateInfo(s: UpdateStatus): void {
@@ -278,7 +286,9 @@ export function openSettings(id: PageId = page): void {
   panelEl.hidden = false;
   gearBtn.setAttribute("aria-expanded", "true");
   selectPage(id, true);
+  void loadSettings();
   void loadDevices(false);
+  void loadInUse();
 }
 
 export function closeSettings(): void {
@@ -311,6 +321,11 @@ export function toggleSettings(): void {
 
 // Rótulos dos dispositivos em uso agora (evento spark://audio-device).
 export function onAudioDevice(payload: AudioInUse): void {
+  inUseSeq++;
+  showInUse(payload);
+}
+
+function showInUse(payload: AudioInUse): void {
   const out = payload.output !== "" ? payload.output : "—";
   const mic = payload.input !== "" ? payload.input : "—";
   inUseEl.textContent = `Em uso agora: ${out} · ${mic}`;
@@ -324,15 +339,19 @@ export function initSettings(options: SettingsDeps): void {
     tab.addEventListener("click", () => selectPage(tab.id.replace("tab-", "") as PageId));
     tab.addEventListener("keydown", onTabKey);
   }
-  outputSelect.addEventListener("change", () => void changeDevice("output"));
-  inputSelect.addEventListener("change", () => void changeDevice("input"));
-  wakeDisplayBox.addEventListener("change", () => void changeOption("wake_display", wakeDisplayBox));
-  screenVisionBox.addEventListener("change", () => void changeOption("screen_vision", screenVisionBox));
-  autoCheckBox.addEventListener("change", () => void changeUpdateOptions());
-  autoInstallBox.addEventListener("change", () => void changeUpdateOptions());
+  outputSelect.addEventListener("change", () => changeDevice("output"));
+  inputSelect.addEventListener("change", () => changeDevice("input"));
+  wakeDisplayBox.addEventListener("change", () => savePatch({ wake_display: wakeDisplayBox.checked }));
+  screenVisionBox.addEventListener("change", () => savePatch({ screen_vision: screenVisionBox.checked }));
+  autoCheckBox.addEventListener("change", () => changeUpdateOptions({ auto_update_check: autoCheckBox.checked }));
+  autoInstallBox.addEventListener("change", () => changeUpdateOptions({ auto_update_install: autoInstallBox.checked }));
   updateCheckBtn.addEventListener("click", () => void checkForUpdates());
   onUpdate(renderUpdateInfo);
   testBtn.addEventListener("click", () => void playTest());
-  refreshBtn.addEventListener("click", () => void loadDevices(true));
+  refreshBtn.addEventListener("click", () => {
+    void loadSettings();
+    void loadDevices(true);
+    void loadInUse();
+  });
   syncControls();
 }

@@ -103,6 +103,7 @@
             <section class="appearance-quick" id="appearance-quick" aria-labelledby="aq-title">
               <h3 class="caps" id="aq-title">Aparência em repouso</h3>
               <div class="rest-options" data-group="quick" role="radiogroup" aria-labelledby="aq-title"></div>
+              <p class="aq-error" id="aq-error" role="alert" hidden></p>
             </section>
             <footer class="panel-foot">
               <div class="status kind-starting" id="status" aria-live="polite">
@@ -241,12 +242,15 @@
             aria-describedby="confirm-detail"
             hidden
           >
+            <!-- Só esta parte rola quando a tela é baixa; prazo e botões ficam sempre à vista. -->
+            <div class="confirm-body" tabindex="0" role="group" aria-label="Detalhes do pedido">
             <div class="confirm-head">
               <span class="nodal nodal-md" data-state="confirm" data-tool="action" aria-hidden="true"></span>
               <h2 class="confirm-title" id="confirm-title"></h2>
             </div>
             <p class="confirm-detail" id="confirm-detail"></p>
             <p class="confirm-note" id="confirm-note" hidden>Pedido feito depois de o Spark ler a web ou a sua tela. Confira o endereço.</p>
+            </div>
             <div class="confirm-timer" aria-hidden="true">
               <span class="confirm-bar"><i id="confirm-bar"></i></span>
               <span id="confirm-time"></span>
