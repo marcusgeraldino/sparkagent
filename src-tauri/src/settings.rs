@@ -315,16 +315,17 @@ mod tests {
             r#"{"voice":null}"#,
             r#"{"voice":"vad"}"#,
             r#"{"voice":"../x"}"#,
+            r#"{"voice":"tts-pt-dii"}"#, // retirada
         ] {
             std::fs::write(&p, json).unwrap();
             assert_eq!(load(&p).voice_id(), spark_models::DEFAULT_VOICE, "{json}");
         }
-        std::fs::write(&p, r#"{"voice":"tts-pt-dii"}"#).unwrap();
+        std::fs::write(&p, r#"{"voice":"tts-pt-jeff"}"#).unwrap();
         let s = load(&p);
-        assert_eq!(s.voice_id(), "tts-pt-dii");
+        assert_eq!(s.voice_id(), "tts-pt-jeff");
         // O painel de áudio não muda a voz: ela tem comando próprio, que baixa antes.
         let merged = patch(r#"{"wake_display":false,"voice":"tts-pt"}"#).apply(&s);
-        assert_eq!(merged.voice_id(), "tts-pt-dii");
+        assert_eq!(merged.voice_id(), "tts-pt-jeff");
     }
 
     #[test]

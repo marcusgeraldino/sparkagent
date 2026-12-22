@@ -22,8 +22,6 @@ const MODEL_NAMES: Record<string, string> = {
   "tts-pt": "Faber",
   "tts-pt-cadu": "Cadu",
   "tts-pt-jeff": "Jeff",
-  "tts-pt-dii": "Dii",
-  "tts-pt-miro": "Miro",
 };
 
 export function modelName(id: string): string {

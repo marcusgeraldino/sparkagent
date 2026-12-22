@@ -28,8 +28,8 @@ Código aberto, sem telemetria.
 - **Confirmação de ações:** quando o Claude leu a web ou a tela na conversa (conteúdo que pode conter instruções maliciosas),
   qualquer ação passa por uma confirmação, por clique, teclado ou voz. Detalhes em
   [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
-- **Cinco vozes** em português (quatro masculinas e uma feminina), em Configurações → Voz. Cada voz nova é um download de
-  ~67 MB, feito uma vez. Dii e Miro têm licença só para uso não comercial ([detalhes](docs/LICENSES-MODELS.md)).
+- **Três vozes** em português (Faber, Cadu e Jeff), em Configurações → Voz. Cada voz nova é um download de
+  ~67 MB, feito uma vez ([licenças](docs/LICENSES-MODELS.md)).
 - Respostas faladas frase a frase quando a pergunta foi feita por voz.
 
 ## Requisitos

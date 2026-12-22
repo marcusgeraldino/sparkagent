@@ -52,8 +52,6 @@ let voiceOptions = [
   { id: "tts-pt", name: "Faber", description: "Masculina. A voz padrão do Spark.", size_mb: 67, installed: true, current: true },
   { id: "tts-pt-cadu", name: "Cadu", description: "Masculina.", size_mb: 67, installed: true, current: false },
   { id: "tts-pt-jeff", name: "Jeff", description: "Masculina.", size_mb: 67, installed: false, current: false },
-  { id: "tts-pt-dii", name: "Dii", description: "Feminina. Licença só para uso não comercial.", size_mb: 67, installed: false, current: false },
-  { id: "tts-pt-miro", name: "Miro", description: "Masculina. Licença só para uso não comercial.", size_mb: 67, installed: false, current: false },
 ];
 
 const withUpdate = params.get("update") === "1";
@@ -1079,13 +1077,13 @@ async function seqVoices(): Promise<void> {
   await sleep(200);
   openSettings("voice");
   await sleep(300);
-  check("vozes: a atual não tem botão", button("tts-pt") === null && document.querySelectorAll("[data-voice]").length === 5);
-  check("vozes: a que falta diz o tamanho", button("tts-pt-dii")?.textContent === "Baixar e usar (67 MB)" && button("tts-pt-cadu")?.textContent === "Usar");
+  check("vozes: a atual não tem botão", button("tts-pt") === null && document.querySelectorAll("[data-voice]").length === 3);
+  check("vozes: a que falta diz o tamanho", button("tts-pt-jeff")?.textContent === "Baixar e usar (67 MB)" && button("tts-pt-cadu")?.textContent === "Usar");
   hold("set_voice");
-  button("tts-pt-dii")?.focus();
-  button("tts-pt-dii")?.click();
+  button("tts-pt-jeff")?.focus();
+  button("tts-pt-jeff")?.click();
   await sleep(100);
-  check("troca: mostra o download e mantém o foco", button("tts-pt-dii")?.textContent === "Baixando…" && document.activeElement === button("tts-pt-dii"));
+  check("troca: mostra o download e mantém o foco", button("tts-pt-jeff")?.textContent === "Baixando…" && document.activeElement === button("tts-pt-jeff"));
   button("tts-pt-cadu")?.click();
   await sleep(50);
   check("troca: outra não começa junto", calls("set_voice").length === 1, calls("set_voice"));
@@ -1096,11 +1094,11 @@ async function seqVoices(): Promise<void> {
   release("set_settings");
   release("set_voice");
   await sleep(200);
-  check("troca: a nova fica em uso, com o foco", button("tts-pt-dii") === null && button("tts-pt")?.textContent === "Usar" && document.activeElement?.className === "voice-current", document.activeElement?.className);
+  check("troca: a nova fica em uso, com o foco", button("tts-pt-jeff") === null && button("tts-pt")?.textContent === "Usar" && document.activeElement?.className === "voice-current", document.activeElement?.className);
   failures.add("set_voice");
-  button("tts-pt-jeff")?.click();
+  button("tts-pt-cadu")?.click();
   await sleep(200);
-  check("falha: a anterior continua e o motivo aparece", button("tts-pt-dii") === null && button("tts-pt-jeff") !== null && $("settings-feedback").className.includes("error"), $("settings-feedback").textContent);
+  check("falha: a anterior continua e o motivo aparece", button("tts-pt-jeff") === null && button("tts-pt-cadu") !== null && $("settings-feedback").className.includes("error"), $("settings-feedback").textContent);
 }
 
 const SEQUENCES: Record<string, () => Promise<void>> = {
