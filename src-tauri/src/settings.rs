@@ -55,20 +55,52 @@ impl Settings {
         }
         self
     }
+}
 
-    /// Copia as opções de atualização de `other`: o painel de áudio envia o objeto inteiro e não pode
-    /// sobrescrever o que o painel de atualizações mudou por conta própria.
-    pub fn keep_update_options(mut self, other: &Settings) -> Self {
-        self.auto_update_check = other.auto_update_check;
-        self.auto_update_install = other.auto_update_install;
+/// Campo presente no JSON (mesmo `null`) vira `Some`; ausente fica `None`.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
+/// O que `set_settings` recebe: só o que muda. As opções de atualização, a aparência e a posição do
+/// mascote têm comandos próprios e são ignoradas aqui, mesmo se vierem.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct SettingsPatch {
+    /// `Some(None)` = `null` = padrão do Windows.
+    #[serde(deserialize_with = "present")]
+    pub output_device: Option<Option<String>>,
+    #[serde(deserialize_with = "present")]
+    pub input_device: Option<Option<String>>,
+    pub wake_display: Option<bool>,
+    pub screen_vision: Option<bool>,
+}
+
+impl SettingsPatch {
+    /// Id vazio/só espaços vira `null` (padrão do Windows).
+    pub fn normalized(mut self) -> Self {
+        for d in [&mut self.output_device, &mut self.input_device]
+            .into_iter()
+            .flatten()
+        {
+            if d.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                *d = None;
+            }
+        }
         self
     }
 
-    /// Idem para a aparência e a posição do mascote (`set_appearance` e o arrasto são os donos).
-    pub fn keep_island(mut self, other: &Settings) -> Self {
-        self.appearance = other.appearance;
-        self.mascot_position = other.mascot_position;
-        self
+    pub fn apply(&self, current: &Settings) -> Settings {
+        let mut new = current.clone();
+        if let Some(d) = &self.output_device {
+            new.output_device = d.clone();
+        }
+        if let Some(d) = &self.input_device {
+            new.input_device = d.clone();
+        }
+        new.wake_display = self.wake_display.unwrap_or(new.wake_display);
+        new.screen_vision = self.screen_vision.unwrap_or(new.screen_vision);
+        new
     }
 }
 
@@ -121,6 +153,32 @@ mod tests {
         d.join("settings.json")
     }
 
+    fn patch(json: &str) -> SettingsPatch {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_partial_patch_changes_only_what_it_carries() {
+        let current = Settings {
+            output_device: Some("o".into()),
+            input_device: Some("m".into()),
+            wake_display: false,
+            screen_vision: true,
+            ..Settings::default()
+        };
+        assert_eq!(patch("{}").apply(&current), current);
+        let s = patch(r#"{"screen_vision":false}"#).apply(&current);
+        assert!(!s.screen_vision && !s.wake_display);
+        assert_eq!(s.output_device.as_deref(), Some("o"));
+        // `null` e vazio em dispositivo = padrão do Windows; o outro fica.
+        for json in [r#"{"output_device":null}"#, r#"{"output_device":"  "}"#] {
+            let s = patch(json).normalized().apply(&current);
+            assert_eq!(s.output_device, None, "{json}");
+            assert_eq!(s.input_device.as_deref(), Some("m"));
+            assert!(s.screen_vision);
+        }
+    }
+
     #[test]
     fn missing_file_is_default() {
         assert_eq!(load(&tmp("missing")), Settings::default());
@@ -169,12 +227,8 @@ mod tests {
         };
         save(&p, &a).unwrap();
         assert_eq!(load(&p), a);
-        // Um envio do painel de áudio (valores antigos) não desfaz as opções de atualização.
-        let from_audio = Settings {
-            output_device: Some("o".into()),
-            ..Settings::default()
-        };
-        let merged = from_audio.keep_update_options(&a);
+        // Um envio do painel de áudio (mesmo com valores antigos) não desfaz as opções de atualização.
+        let merged = patch(r#"{"output_device":"o","auto_update_check":true}"#).apply(&a);
         assert_eq!(merged.output_device.as_deref(), Some("o"));
         assert!(!merged.auto_update_check && merged.auto_update_install);
     }
@@ -224,9 +278,8 @@ mod tests {
         };
         save(&p, &a).unwrap();
         assert_eq!(load(&p), a);
-        // O painel de áudio envia o objeto inteiro, com a aparência antiga ou sem ela.
-        let from_audio: Settings = serde_json::from_str(r#"{"output_device":"o"}"#).unwrap();
-        let merged = from_audio.keep_island(&a);
+        // O painel de áudio não mexe na aparência, mesmo mandando uma antiga.
+        let merged = patch(r#"{"output_device":"o","appearance":{"rest_mode":"line"}}"#).apply(&a);
         assert_eq!(merged.output_device.as_deref(), Some("o"));
         assert_eq!(merged.appearance, a.appearance);
         assert_eq!(merged.mascot_position, a.mascot_position);

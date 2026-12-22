@@ -216,7 +216,7 @@ Tocar Ctrl+Espaço rápido cancela a voz ativa; sem voz, abre ou recolhe o paine
 
 | Evento | Payload |
 |---|---|
-| `spark://voice` | `VoiceStatus` (mudou o estado) |
+| `spark://voice` | `VoiceStatus` (mudou o estado, o detalhe ou `conversation`) |
 | `spark://voice-level` | `{ level: number }`, de 0 a 1, até ~20/s, só durante `listening` |
 | `spark://voice-turn` | `{ turn_id: number, text: string }`: o núcleo transcreveu e já chamou `ask`; a interface adota esse turno como o atual (pergunta = `text`) |
 | `spark://models` | `{ id: string, downloaded: number, total: number \| null, done: boolean }`: download dos modelos (1ª execução) |
@@ -225,9 +225,13 @@ Tocar Ctrl+Espaço rápido cancela a voz ativa; sem voz, abre ou recolhe o paine
 type VoiceStatus = {
   state: "loading" | "idle" | "listening" | "transcribing" | "speaking" | "off" | "error";
   detail: string | null;   // ex.: "Baixando modelos de voz…", "Microfone não encontrado"
+  conversation: boolean;   // há sessão de voz em andamento, mesmo em "idle"
 };
 ```
 `loading` = baixando/carregando modelos; `idle` = esperando "Spark"; `off` = voz desativada/indisponível (o texto continua funcionando).
+`conversation` fica `true` do "Spark"/atalho/botão até o fim da conversa contínua, inclusive em `idle` (esperando o modelo,
+ou na pausa antes de voltar a ouvir): a interface usa para oferecer "parar". Se o download dos modelos falhar, o estado é
+`error` com o motivo em `detail` (o texto continua funcionando).
 
 ### Dispositivos de áudio e configurações
 
@@ -255,15 +259,17 @@ ausente ou corrompido = padrão do Windows):
 `auto_update_check` (padrão `true`) e `auto_update_install` (padrão `false`): ver "Atualizações". Arquivos antigos sem esses
 campos ficam com os padrões. `appearance` é a aparência da ilha (tipo em [INTERFACE.md](INTERFACE.md)) e
 `mascot_position` o centro do mascote em px físicos (`null` = topo central); um valor inválido em um deles vira o padrão
-sem descartar o resto do arquivo. `set_settings` **preserva** as opções de atualização, a aparência e a posição já
-gravadas (o painel de áudio envia o objeto inteiro e não pode desfazê-las): elas só mudam por `set_update_options`,
-`set_appearance` e o arrasto do mascote.
+sem descartar o resto do arquivo. `set_settings` aceita um objeto **parcial** (campo ausente fica como está; `null` em
+dispositivo = padrão do Windows) e **não muda** as opções de atualização, a aparência nem a posição, mesmo se vierem:
+elas só mudam por `set_update_options`, `set_appearance` e o arrasto do mascote.
+
+Gravações do `settings.json` são uma por vez e fora da thread principal; as leituras nunca esperam o disco.
 
 | Comando | Args | Efeito |
 |---|---|---|
 | `audio_devices` | — | `Promise<{ outputs: Dev[], inputs: Dev[] }>`, `Dev = { id: string, label: string, is_default: boolean }` |
 | `get_settings` | — | `Promise<Settings>`: o objeto do `settings.json` acima |
-| `set_settings` | `settings` (mesmo formato; `wake_display` ausente = `true`) | valida os ids (erro legível se não existir), grava e aplica na hora, sem reiniciar |
+| `set_settings` | `settings` (parcial: `output_device`, `input_device`, `wake_display`, `screen_vision`) | valida os ids enviados (erro legível se não existir), grava e aplica na hora, sem reiniciar |
 | `test_output` | — | fala "Teste de som do Spark." na saída atual; erro legível se a voz não carregou |
 | `audio_in_use` | — | `Promise<{ output: string, input: string }>`: rótulos em uso agora (extra; `""` = ainda não aberto) |
 

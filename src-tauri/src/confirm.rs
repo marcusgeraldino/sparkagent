@@ -633,7 +633,8 @@ pub trait Ui: Send + Sync + 'static {
     /// que abre o pedido: nenhuma resolução entra no meio, então um id já resolvido nunca inicia voz.
     /// Não pode chamar o `Hub`.
     fn voice_begin(&self, id: u64, turn_id: u64, titulo: &str);
-    /// A confirmação terminou (por qualquer via): a voz para de falar/ouvir por causa dela.
+    /// A confirmação terminou (por qualquer via): a voz para de falar/ouvir por causa dela, e a ilha em
+    /// segundo plano não volta ao painel.
     /// Chamado depois de soltar o lock do `Hub`; sempre posterior ao `voice_begin` do mesmo id.
     fn voice_ended(&self, id: u64);
     /// O processo `client_pid` (do outro lado do pipe) é descendente de `root_pid` (o `claude` do worker)?
@@ -1154,6 +1155,7 @@ impl Ui for TauriUi {
 
     fn voice_ended(&self, id: u64) {
         crate::voice::confirm_ended(&self.0, id);
+        crate::island::on_confirm_end(&self.0);
     }
 
     fn client_belongs(&self, client_pid: u32, root_pid: u32) -> bool {

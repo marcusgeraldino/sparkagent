@@ -148,6 +148,18 @@ pub struct Layout {
     pub origin_y: OriginY,
 }
 
+/// Resposta de `island_layout`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct LayoutReply {
+    #[serde(flatten)]
+    pub layout: Layout,
+    /// O recorte pedido está em vigor (recusado: pedido de confirmação trocado ou pendente).
+    pub applied: bool,
+    /// Área máxima agora, em px lógicos, já descontada a área útil do monitor.
+    pub max_width: f64,
+    pub max_height: f64,
+}
+
 const TOP_CENTER: Layout = Layout {
     origin_x: OriginX::Center,
     origin_y: OriginY::Top,
@@ -237,6 +249,12 @@ fn window_size(m: &Monitor) -> (i32, i32) {
         physical(WINDOW_W, m.scale).min(m.work.w),
         physical(WINDOW_H, m.scale).min(m.work.h),
     )
+}
+
+/// Área máxima da ilha no monitor, em px lógicos (arredondada para baixo: nada além do que cabe).
+fn max_area(m: &Monitor) -> (f64, f64) {
+    let one = |max: f64, work: i32| (f64::from(work) / m.scale).floor().min(max);
+    (one(WINDOW_W, m.work.w), one(WINDOW_H, m.work.h))
 }
 
 /// Caixa do repouso em px físicos (nunca maior que a área útil).
@@ -446,8 +464,8 @@ fn tap_action(voice_active: bool, panel_open: bool, confirm_pending: bool) -> Ta
     }
 }
 
-/// Perder o foco recolhe? Nunca com confirmação pendente; e só há o que recolher num painel ou espiada
-/// (a própria devolução do foco, ao encolher, também chega aqui). O aviso chega atrasado: se a ilha já
+/// Perder o foco recolhe? Nunca com confirmação pendente; e só há o que recolher num painel (a espiada não
+/// tem foco: o aviso que chega nela é o da própria devolução, e não a fecha). O aviso chega atrasado: se a ilha já
 /// voltou à frente (`still_foreground`), ele é de antes e não fecha o painel recém-aberto.
 fn blur_collapses(
     panel_open: bool,
@@ -455,9 +473,18 @@ fn blur_collapses(
     shape: Shape,
     still_foreground: bool,
 ) -> bool {
-    !still_foreground
-        && !confirm_pending
-        && (panel_open || matches!(shape, Shape::Panel | Shape::Peek))
+    !still_foreground && !confirm_pending && (panel_open || shape == Shape::Panel)
+}
+
+/// Entrar numa forma passiva devolve o foco, se a ilha o tem.
+fn releases_focus(shape: Shape, confirm_pending: bool) -> bool {
+    !confirm_pending && matches!(shape, Shape::Rest | Shape::Active | Shape::Peek)
+}
+
+/// A confirmação terminou com a ilha em segundo plano: o painel que estava aberto não volta por cima do
+/// trabalho, recolhe.
+fn collapses_after_confirm(panel_open: bool, confirm_pending: bool, foreground: bool) -> bool {
+    panel_open && !confirm_pending && !foreground
 }
 
 /// Formas passivas: clicar ou arrastar nelas não ativa a janela.
@@ -483,10 +510,14 @@ fn should_show(
         || (look.rest_mode != RestMode::Hidden && !(look.hide_in_fullscreen && fullscreen))
 }
 
-/// Com confirmação pendente só o `confirm` muda o recorte: qualquer outro pedido (até um `panel` que
-/// estava a caminho) cortaria o cartão.
-fn layout_allowed(shape: Shape, confirm_pending: bool) -> bool {
-    !confirm_pending || shape == Shape::Confirm
+/// Um `confirm` só vale se for do pedido pendente (`confirm_id`; sem pendência, `None`). Com confirmação
+/// pendente, só ele muda o recorte: qualquer outro pedido (até um `panel` que estava a caminho) cortaria o
+/// cartão.
+fn layout_allowed(shape: Shape, pending: Option<u64>, confirm_id: Option<u64>) -> bool {
+    match shape {
+        Shape::Confirm => confirm_id == pending,
+        _ => pending.is_none(),
+    }
 }
 
 /// Janelas do shell: cobrem o monitor sem ser um "app em tela cheia".
@@ -587,6 +618,8 @@ struct Inner {
     /// Geometria das telas, relida nos avisos do Windows (não a cada movimento de janela).
     monitors: Vec<Monitor>,
     drag: Option<Drag>,
+    /// Área máxima que a interface conhece (a última resposta de `island_layout`).
+    told_max: (f64, f64),
     /// Para onde devolver o foco.
     previous: isize,
     blur_closed_at: Option<Instant>,
@@ -611,6 +644,7 @@ impl Inner {
             fullscreen_on: Rect::default(),
             monitors: Vec::new(),
             drag: None,
+            told_max: (WINDOW_W, WINDOW_H),
             previous: 0,
             blur_closed_at: None,
             region: None,
@@ -639,6 +673,23 @@ fn offset(from: Point, (dx, dy): (i32, i32)) -> Point {
         x: from.x.saturating_add(dx),
         y: from.y.saturating_add(dy),
     }
+}
+
+/// Monitor onde a ilha está (no arrasto, o do ponto onde o mascote vai).
+fn current_monitor(s: &Inner) -> Option<Monitor> {
+    match s.drag.as_ref().filter(|d| !d.stopped()) {
+        Some(d) => pick_monitor(&s.monitors, RestMode::Mascot, Some(d.to)),
+        None => pick_monitor(&s.monitors, s.look.rest_mode, s.mascot),
+    }
+}
+
+/// A interface precisa chamar `island_layout` de novo: a origem ou a área máxima deixaram de valer.
+fn needs_relayout(s: &Inner) -> bool {
+    s.ui_ready
+        && current_monitor(s).is_some_and(|m| {
+            let center = mascot_center(&m, s.mascot, s.rest_box);
+            origin_for(s.look.rest_mode, center, m.work) != s.layout || max_area(&m) != s.told_max
+        })
 }
 
 /// Onde o mascote fica ao ser largado em `at`: inteiro na área útil do monitor dali.
@@ -680,7 +731,7 @@ fn interrupt_drag(s: &mut Inner) {
 }
 
 /// Fim do arrasto. `delta`: quanto o mouse andou (`None` = nada). Devolve a posição a gravar e se a
-/// origem mudou.
+/// interface precisa de um layout novo.
 fn finish_drag(s: &mut Inner, delta: Option<(i32, i32)>) -> Option<(Point, bool)> {
     let d = s.drag.take()?;
     // Interrompido: vale onde estava na interrupção, não onde o mouse soltou.
@@ -694,7 +745,9 @@ fn finish_drag(s: &mut Inner, delta: Option<(i32, i32)>) -> Option<(Point, bool)
     }
     let (c, m) = settle(&s.monitors, to, s.rest_box)?;
     s.mascot = Some(c);
-    Some((c, origin_for(RestMode::Mascot, c, m.work) != s.layout))
+    let relayout =
+        origin_for(RestMode::Mascot, c, m.work) != s.layout || max_area(&m) != s.told_max;
+    Some((c, relayout))
 }
 
 /// Forma provisória até a interface chamar `island_layout`; não desfaz o que ela já informou.
@@ -724,14 +777,15 @@ fn provisional_confirm(s: &mut Inner, id: u64) {
     }
 }
 
-/// `island_layout`. Devolve se o foco deve ser devolvido e a origem em vigor.
+/// `island_layout`. Devolve se o foco deve ser devolvido e a resposta.
 fn apply_layout(
     s: &mut Inner,
     shape: Shape,
     width: f64,
     height: f64,
     pending: Option<u64>,
-) -> (bool, Layout) {
+    confirm_id: Option<u64>,
+) -> (bool, LayoutReply) {
     let finite = |v: f64, max: f64| {
         if v.is_finite() {
             v.clamp(0.0, max)
@@ -741,7 +795,7 @@ fn apply_layout(
     };
     let (mut width, mut height) = (finite(width, WINDOW_W), finite(height, WINDOW_H));
     s.ui_ready = true;
-    let allowed = layout_allowed(shape, pending.is_some());
+    let allowed = layout_allowed(shape, pending, confirm_id);
     if allowed {
         if pending.is_some() {
             (width, height) = (width.max(CONFIRM_MIN.0), height.max(CONFIRM_MIN.1));
@@ -765,8 +819,15 @@ fn apply_layout(
         let center = mascot_center(&m, s.mascot, s.rest_box);
         s.layout = origin_for(s.look.rest_mode, center, m.work);
     }
-    let release = allowed && matches!(shape, Shape::Rest | Shape::Active) && pending.is_none();
-    (release, s.layout)
+    s.told_max = current_monitor(s).map_or((WINDOW_W, WINDOW_H), |m| max_area(&m));
+    let reply = LayoutReply {
+        layout: s.layout,
+        applied: allowed,
+        max_width: s.told_max.0,
+        max_height: s.told_max.1,
+    };
+    let release = allowed && releases_focus(shape, pending.is_some());
+    (release, reply)
 }
 
 /// Como a janela deve estar agora.
@@ -901,9 +962,10 @@ fn take_focus(app: &AppHandle) -> bool {
     sys::take_focus(hwnd)
 }
 
-/// Dá o foco; se o Windows recusar (menu aberto), tenta mais uma vez, se `wanted` ainda valer.
+/// Dá o foco enquanto `wanted` valer (conferido antes de cada tentativa); se o Windows recusar (menu
+/// aberto), tenta mais uma vez.
 fn focus_while(app: &AppHandle, wanted: impl Fn(&AppHandle) -> bool + Send + 'static) {
-    if take_focus(app) {
+    if !wanted(app) || take_focus(app) {
         return;
     }
     let app = app.clone();
@@ -943,8 +1005,8 @@ pub fn show(app: &AppHandle, reason: Reason) {
     emit_shown(app, reason);
 }
 
-/// Mostra o cartão do pedido `id` e toma o foco. Tudo é revalidado na thread principal: se o pedido já
-/// foi resolvido no caminho, nada aparece nem é ativado.
+/// Mostra o cartão do pedido `id` e toma o foco. Na thread principal, revalidado antes de cada efeito: o
+/// pedido pode ser resolvido por outra thread a qualquer momento (voz, prazo).
 pub fn show_confirm(app: &AppHandle, id: u64) {
     on_main(app, move |app| {
         let current = move |app: &AppHandle| crate::confirm::pending_id(app) == Some(id);
@@ -955,7 +1017,27 @@ pub fn show_confirm(app: &AppHandle, id: u64) {
         provisional_confirm(&mut st.lock(), id);
         reconcile(app);
         focus_while(app, current);
-        emit_shown(app, Reason::Confirm);
+        if current(app) {
+            emit_shown(app, Reason::Confirm);
+        }
+    });
+}
+
+/// Uma confirmação terminou, por qualquer via: se a ilha não está em primeiro plano, o painel recolhe.
+pub fn on_confirm_end(app: &AppHandle) {
+    on_main(app, |app| {
+        let Some(st) = island(app) else { return };
+        let pending = crate::confirm::has_pending(app);
+        let hwnd = st.lock().hwnd;
+        let foreground = hwnd != 0 && sys::is_foreground(hwnd);
+        {
+            let mut s = st.lock();
+            if !collapses_after_confirm(s.panel_open, pending, foreground) {
+                return;
+            }
+            s.panel_open = false;
+        }
+        emit_rest(app);
     });
 }
 
@@ -1052,6 +1134,9 @@ pub fn on_scale_changed(app: &AppHandle) {
                 st.lock().region = None;
             }
             reconcile(app);
+            if island(app).is_some_and(|st| needs_relayout(&st.lock())) {
+                emit_appearance(app);
+            }
         });
     });
 }
@@ -1059,6 +1144,7 @@ pub fn on_scale_changed(app: &AppHandle) {
 // ───────────────────────── comandos ─────────────────────────
 
 /// Área visível e clicável. Comando síncrono (thread principal): quando responde, o recorte já vale.
+/// `confirm_id`: o pedido a que um `confirm` se refere.
 #[tauri::command]
 pub fn island_layout(
     app: AppHandle,
@@ -1066,25 +1152,28 @@ pub fn island_layout(
     shape: Shape,
     width: f64,
     height: f64,
-) -> Layout {
+    confirm_id: Option<u64>,
+) -> LayoutReply {
     let pending = crate::confirm::pending_id(&app);
     if st.lock().monitors.is_empty() {
         refresh_monitors(&app);
     }
-    let (release, queued, layout) = {
+    let (release, queued, mut reply) = {
         let mut s = st.lock();
-        let (release, layout) = apply_layout(&mut s, shape, width, height, pending);
-        (release, s.queued.take(), layout)
+        let (release, reply) = apply_layout(&mut s, shape, width, height, pending, confirm_id);
+        (release, s.queued.take(), reply)
     };
     if release {
         release_focus(&app);
     }
     reconcile(&app);
+    // `reconcile` esquece o recorte quando o Windows o recusa.
+    reply.applied &= st.lock().region.is_some();
     if let Some(reason) = queued {
         // Depois de a resposta chegar à interface.
         tauri::async_runtime::spawn(async move { show(&app, reason) });
     }
-    layout
+    reply
 }
 
 /// O usuário abriu o painel: marca "em uso" e dá o foco.
@@ -1111,13 +1200,15 @@ pub fn island_open(app: AppHandle, st: State<'_, Island>) {
 /// transparente, passar da borda da tela.
 #[tauri::command]
 pub async fn island_drag(app: AppHandle, st: State<'_, Island>) -> Result<(), String> {
-    let pending = crate::confirm::has_pending(&app);
     refresh_monitors(&app);
     let hwnd = st.lock().hwnd;
     if hwnd == 0 {
         return Ok(());
     }
     let window = sys::window_rect(hwnd);
+    // Conferido por último: um pedido pode ter aberto durante as leituras acima. Depois daqui, o
+    // `reconcile` dele já encontra o arrasto e o encerra.
+    let pending = crate::confirm::has_pending(&app);
     let Some(stop) = start_drag(&mut st.lock(), pending, window) else {
         return Ok(());
     };
@@ -1135,9 +1226,9 @@ pub async fn island_drag(app: AppHandle, st: State<'_, Island>) -> Result<(), St
     let moved = finish_drag(&mut st.lock(), delta);
     on_main(&app, reconcile);
     sys::poke(); // o mascote pode ter mudado de monitor: rever a tela cheia
-    if let Some((center, origin_changed)) = moved {
-        if origin_changed {
-            // A interface reaplica o modo, chama `island_layout` e recebe a nova origem.
+    if let Some((center, relayout)) = moved {
+        if relayout {
+            // A interface reaplica o modo, chama `island_layout` e recebe a nova origem e área máxima.
             emit_appearance(&app);
         }
         let app = app.clone();
@@ -1224,12 +1315,7 @@ fn on_notice(app: &AppHandle, notice: Notice) -> bool {
         if screen {
             s.region = None;
         }
-        let reorigin = screen
-            && s.ui_ready
-            && m.is_some_and(|m| {
-                let c = mascot_center(&m, s.mascot, s.rest_box);
-                origin_for(s.look.rest_mode, c, m.work) != s.layout
-            });
+        let reorigin = screen && needs_relayout(&s);
         (changed, reorigin, follows_fullscreen(s.look))
     };
     if changed || screen {
@@ -2109,7 +2195,8 @@ mod tests {
             assert!(!blur_collapses(true, true, shape, false));
         }
         assert!(blur_collapses(true, false, Shape::Panel, false));
-        assert!(blur_collapses(false, false, Shape::Peek, false));
+        // A espiada devolve o foco ao entrar: o aviso dessa devolução não a fecha.
+        assert!(!blur_collapses(false, false, Shape::Peek, false));
         // Devolver o foco ao encolher para `active` não recolhe a voz.
         assert!(!blur_collapses(false, false, Shape::Active, false));
         assert!(!blur_collapses(false, false, Shape::Rest, false));
@@ -2129,10 +2216,94 @@ mod tests {
         };
         assert!(should_show(false, true, Shape::Rest, hidden, true));
         for shape in [Shape::Rest, Shape::Active, Shape::Peek, Shape::Panel] {
-            assert!(!layout_allowed(shape, true));
-            assert!(layout_allowed(shape, false));
+            assert!(!layout_allowed(shape, ID, None));
+            assert!(!layout_allowed(shape, ID, ID));
+            assert!(layout_allowed(shape, None, None));
         }
-        assert!(layout_allowed(Shape::Confirm, true));
+        assert!(layout_allowed(Shape::Confirm, ID, ID));
+    }
+
+    #[test]
+    fn a_confirm_layout_only_applies_to_the_pending_request() {
+        assert!(!layout_allowed(Shape::Confirm, ID, Some(6)), "do anterior");
+        assert!(!layout_allowed(Shape::Confirm, ID, None));
+        assert!(!layout_allowed(Shape::Confirm, None, ID), "já resolvido");
+        assert!(
+            layout_allowed(Shape::Confirm, None, None),
+            "linha de resultado"
+        );
+
+        let mut s = state(RestMode::Capsule, None);
+        lay(&mut s, Shape::Confirm, 472.0, 300.0, ID);
+        provisional_confirm(&mut s, 8);
+        // O layout do resultado do pedido 7 chega com o 8 já pendente.
+        let (_, reply) = apply_layout(&mut s, Shape::Confirm, 472.0, 128.0, Some(8), ID);
+        assert!(!reply.applied);
+        assert_eq!(s.size, None, "o cartão 8 segue com a janela inteira");
+        let (_, reply) = apply_layout(&mut s, Shape::Confirm, 472.0, 300.0, Some(8), Some(8));
+        assert!(reply.applied);
+        assert_eq!(s.size, Some((472.0, 300.0)));
+    }
+
+    #[test]
+    fn the_reply_carries_the_largest_area_that_fits_the_monitor() {
+        assert_eq!(max_area(&full_hd(1.0)), (WINDOW_W, WINDOW_H));
+        // 1366x768 a 150%: área útil de 1366x696 px = 910x464 lógicos.
+        let small = monitor(0, 0, 1366, 768, 1.5, true);
+        assert_eq!(max_area(&small), (WINDOW_W, 464.0));
+        let narrow = monitor(0, 0, 700, 1000, 1.75, true);
+        assert_eq!(max_area(&narrow), (400.0, 523.0));
+
+        let mut s = state(RestMode::Capsule, None);
+        s.monitors = vec![small];
+        assert!(needs_relayout(&s), "a área máxima mudou");
+        let (_, reply) = apply_layout(&mut s, Shape::Rest, 60.0, 60.0, None, None);
+        assert_eq!((reply.max_width, reply.max_height), (WINDOW_W, 464.0));
+        assert!(!needs_relayout(&s));
+    }
+
+    #[test]
+    fn the_reply_serializes_flat() {
+        let reply = LayoutReply {
+            layout: TOP_CENTER,
+            applied: true,
+            max_width: 480.0,
+            max_height: 464.0,
+        };
+        assert_eq!(
+            serde_json::to_value(reply).unwrap(),
+            serde_json::json!({
+                "origin_x": "center", "origin_y": "top",
+                "applied": true, "max_width": 480.0, "max_height": 464.0
+            })
+        );
+    }
+
+    #[test]
+    fn every_passive_shape_returns_the_focus() {
+        for shape in [Shape::Rest, Shape::Active, Shape::Peek] {
+            assert!(releases_focus(shape, false), "{shape:?}");
+            assert!(!releases_focus(shape, true));
+        }
+        assert!(!releases_focus(Shape::Panel, false));
+        assert!(!releases_focus(Shape::Confirm, false));
+        let mut s = state(RestMode::Capsule, None);
+        assert!(apply_layout(&mut s, Shape::Peek, 372.0, 120.0, None, None).0);
+        assert!(!apply_layout(&mut s, Shape::Panel, 440.0, 400.0, None, None).0);
+    }
+
+    #[test]
+    fn a_confirmation_ending_in_the_background_closes_the_panel() {
+        assert!(collapses_after_confirm(true, false, false));
+        assert!(
+            !collapses_after_confirm(true, false, true),
+            "o usuário está aqui"
+        );
+        assert!(
+            !collapses_after_confirm(true, true, false),
+            "outro pedido na tela"
+        );
+        assert!(!collapses_after_confirm(false, false, false), "nada aberto");
     }
 
     const ID: Option<u64> = Some(7);
@@ -2145,8 +2316,14 @@ mod tests {
         };
         let mut s = Inner::new(1, look, mascot);
         s.monitors = vec![full_hd(1.0)];
-        apply_layout(&mut s, Shape::Rest, 60.0, 60.0, None);
+        lay(&mut s, Shape::Rest, 60.0, 60.0, None);
         s
+    }
+
+    /// `island_layout` de uma interface em dia: um `confirm` leva o id pendente.
+    fn lay(s: &mut Inner, shape: Shape, width: f64, height: f64, pending: Option<u64>) {
+        let id = pending.filter(|_| shape == Shape::Confirm);
+        apply_layout(s, shape, width, height, pending, id);
     }
 
     fn region_on_screen(f: &Frame) -> Rect {
@@ -2157,10 +2334,10 @@ mod tests {
     fn a_late_panel_layout_does_not_cut_the_pending_card() {
         let mut s = state(RestMode::Capsule, None);
         provisional_confirm(&mut s, 7);
-        apply_layout(&mut s, Shape::Confirm, 472.0, 300.0, ID);
+        lay(&mut s, Shape::Confirm, 472.0, 300.0, ID);
         let card = frame(&mut s, true).unwrap().plan.region;
         for shape in [Shape::Panel, Shape::Peek, Shape::Rest, Shape::Active] {
-            apply_layout(&mut s, shape, 380.0, 200.0, ID);
+            lay(&mut s, shape, 380.0, 200.0, ID);
             assert_eq!(frame(&mut s, true).unwrap().plan.region, card, "{shape:?}");
             assert_eq!(s.shape, Shape::Confirm);
         }
@@ -2169,14 +2346,14 @@ mod tests {
     #[test]
     fn the_confirm_clip_is_never_smaller_than_the_card() {
         let mut s = state(RestMode::Capsule, None);
-        apply_layout(&mut s, Shape::Confirm, 120.0, 40.0, ID);
+        lay(&mut s, Shape::Confirm, 120.0, 40.0, ID);
         let r = frame(&mut s, true).unwrap().plan.region;
         assert_eq!((r.w, r.h), (CONFIRM_MIN.0 as i32, CONFIRM_MIN.1 as i32));
-        apply_layout(&mut s, Shape::Confirm, f64::NAN, f64::INFINITY, ID);
+        lay(&mut s, Shape::Confirm, f64::NAN, f64::INFINITY, ID);
         let r = frame(&mut s, true).unwrap().plan.region;
         assert_eq!((r.w, r.h), (CONFIRM_MIN.0 as i32, CONFIRM_MIN.1 as i32));
         // Sem pendência (a linha com o resultado) vale o pedido.
-        apply_layout(&mut s, Shape::Confirm, 120.0, 40.0, None);
+        lay(&mut s, Shape::Confirm, 120.0, 40.0, None);
         let r = frame(&mut s, false).unwrap().plan.region;
         assert_eq!((r.w, r.h), (120, 40));
     }
@@ -2184,7 +2361,7 @@ mod tests {
     #[test]
     fn a_new_request_starts_with_the_whole_window_unless_already_measured() {
         let mut s = state(RestMode::Capsule, None);
-        apply_layout(&mut s, Shape::Confirm, 472.0, 300.0, ID);
+        lay(&mut s, Shape::Confirm, 472.0, 300.0, ID);
         provisional_confirm(&mut s, 7);
         assert_eq!(s.size, Some((472.0, 300.0)), "a interface chegou antes");
         provisional_confirm(&mut s, 8);
@@ -2194,7 +2371,7 @@ mod tests {
     #[test]
     fn opening_the_panel_keeps_the_pending_card() {
         let mut s = state(RestMode::Capsule, None);
-        apply_layout(&mut s, Shape::Confirm, 472.0, 300.0, ID);
+        lay(&mut s, Shape::Confirm, 472.0, 300.0, ID);
         provisional(&mut s, Reason::Text, true);
         assert_eq!(s.shape, Shape::Confirm);
         assert!(s.panel_open);
@@ -2268,7 +2445,7 @@ mod tests {
             };
             let mut s = state(RestMode::Mascot, Some(start));
             s.monitors = monitors.clone();
-            apply_layout(&mut s, Shape::Rest, 60.0, 60.0, None);
+            lay(&mut s, Shape::Rest, 60.0, 60.0, None);
             let window = frame(&mut s, false).unwrap().plan.window;
             start_drag(&mut s, false, Some(window)).unwrap();
             let delta = (3000 - start.x, 700 - start.y);
