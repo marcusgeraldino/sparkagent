@@ -20,6 +20,7 @@ import {
   isIdleOutputError,
   isNewTurn,
   isStaleConfirm,
+  modelName,
   reconcileDeadline,
 } from "./state.js";
 import {
@@ -332,12 +333,12 @@ function render(): void {
   } else {
     downloadEl.hidden = false;
     if (first.total === null || first.total <= 0) {
-      downloadText.textContent = `Baixando voz: ${first.id}`;
+      downloadText.textContent = `Baixando voz: ${modelName(first.id)}`;
       downloadBar.classList.add("indeterminate");
       downloadFill.style.transform = "";
     } else {
       const pct = Math.min(100, Math.floor((first.downloaded / first.total) * 100));
-      downloadText.textContent = `Baixando voz: ${first.id} ${pct}%`;
+      downloadText.textContent = `Baixando voz: ${modelName(first.id)} ${pct}%`;
       downloadBar.classList.remove("indeterminate");
       downloadFill.style.transform = `scaleX(${(pct / 100).toFixed(3)})`;
     }

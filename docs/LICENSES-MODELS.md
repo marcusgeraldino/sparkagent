@@ -17,6 +17,12 @@ Onde a licença não pôde ser confirmada na fonte, está marcado como **a confi
 | `vad` | Silero VAD | MIT | Sim, manter o aviso de copyright da licença MIT |
 | `asr-pt` | NVIDIA parakeet-tdt-0.6b-v3 (int8, sherpa-onnx) | CC-BY-4.0 | **Sim**, com menção à NVIDIA e indicação de modificações |
 | `tts-pt` | Piper `pt_BR-faber-medium` (VITS, sherpa-onnx) | **a confirmar** (ver seção) | **a confirmar** |
+| `tts-pt-cadu` | Piper `pt_BR-cadu-medium` (opcional) | **a confirmar** (dataset CC0) | **a confirmar** |
+| `tts-pt-jeff` | Piper `pt_BR-jeff-medium` (opcional) | **a confirmar** (dataset CC0) | **a confirmar** |
+| `tts-pt-dii` | Piper `pt_BR-dii-high` (opcional) | CC BY-NC-SA 4.0 no pacote: **só uso não comercial** | **Sim** |
+| `tts-pt-miro` | Piper `pt_BR-miro-high` (opcional) | CC BY-NC-SA 4.0 no pacote: **só uso não comercial** | **Sim** |
+
+As opcionais só são baixadas se o usuário as escolher em Configurações → Voz.
 
 ## kws-en: Zipformer KWS zh-en 3M (2025-12-20)
 
@@ -63,6 +69,42 @@ Onde a licença não pôde ser confirmada na fonte, está marcado como **a confi
 - **URL exata baixada:** https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_BR-faber-medium.tar.bz2
 - **sha256 do catálogo (arquivo compactado):** `7add3f923ad6bc25ca8a192805fd1a64d1b3893e4611c4a9719545a825039a83`
 - **Ação recomendada antes de distribuir:** confirmar com o upstream (rhasspy/piper-voices ou OHF-Voice) a licença de `pt_BR-faber-medium.onnx`, e registrar a resposta aqui. Enquanto isso, o aviso no app deve dizer que a licença é **a confirmar**.
+
+## tts-pt-cadu: Piper pt_BR-cadu-medium (VITS, sherpa-onnx)
+
+- **Licença do modelo:** **a confirmar**, como na `tts-pt`: o `MODEL_CARD` só declara a do dataset.
+- **Licença do dataset (declarada no card):** CC0, https://github.com/OHF-Voice/voice-datasets.
+- **Base de treino:** "Finetuned from U.S. English lessac voice (medium quality)"; termos da base **a confirmar**.
+- **URL exata baixada:** https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_BR-cadu-medium.tar.bz2
+- **sha256 do catálogo (arquivo compactado):** `aba78157d4b89acc17ddef15a70f4b2474f4c189d4de6035002ac7fec9d5d303`
+
+## tts-pt-jeff: Piper pt_BR-jeff-medium (VITS, sherpa-onnx)
+
+- **Licença do modelo:** **a confirmar**, como na `tts-pt`: o `MODEL_CARD` só declara a do dataset.
+- **Licença do dataset (declarada no card):** CC0, https://github.com/OHF-Voice/voice-datasets.
+- **Base de treino:** "Finetuned from U.S. English lessac voice (medium quality)"; termos da base **a confirmar**.
+- **URL exata baixada:** https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_BR-jeff-medium.tar.bz2
+- **sha256 do catálogo (arquivo compactado):** `da4c870fc7b20600c74261b3e1dd1c816da2ce063e18c46e1f2cd86dea88f3f0`
+
+## tts-pt-dii: Piper pt_BR-dii-high (VITS, sherpa-onnx)
+
+- **Licença:** **só uso não comercial.** O `README.md` do pacote baixado diz CC BY-NC-SA 4.0; o card de origem,
+  https://huggingface.co/OpenVoiceOS/pipertts_pt-BR_dii, hoje diz CC BY-NC-ND 4.0. As duas proíbem uso comercial, e a
+  interface avisa isso na linha da voz. O Spark não redistribui nem modifica o modelo: baixa do release do sherpa-onnx.
+- **Autor:** TigreGotico Lda (OpenVoiceOS / Phoonnx), segundo o card de origem.
+- **Atribuição exigida:** sim, ao autor, com a licença.
+- **URL exata baixada:** https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_BR-dii-high.tar.bz2
+- **sha256 do catálogo (arquivo compactado):** `76bdf009bb29e69b12336de833d0d219ffa558f4281330eb141e4a0569c108a2`
+
+## tts-pt-miro: Piper pt_BR-miro-high (VITS, sherpa-onnx)
+
+- **Licença:** **só uso não comercial.** O `README.md` do pacote baixado diz CC BY-NC-SA 4.0; o card de origem,
+  https://huggingface.co/OpenVoiceOS/pipertts_pt-BR_miro, hoje diz CC BY-NC-ND 4.0. As duas proíbem uso comercial, e a
+  interface avisa isso na linha da voz. O Spark não redistribui nem modifica o modelo: baixa do release do sherpa-onnx.
+- **Autor:** TigreGotico Lda (OpenVoiceOS / Phoonnx), segundo o card de origem.
+- **Atribuição exigida:** sim, ao autor, com a licença.
+- **URL exata baixada:** https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_BR-miro-high.tar.bz2
+- **sha256 do catálogo (arquivo compactado):** `7f30d1c3421362a60381807543aeafd7e1cd0acbcb92c349a29908526c6f4e6f`
 
 ## Como atualizar
 

@@ -17,7 +17,9 @@ mod test_util;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub use catalog::{CATALOG, Kind, ModelSpec, is_ready, model_dir, spec};
+pub use catalog::{
+    CATALOG, DEFAULT_VOICE, Kind, ModelSpec, VOICES, VoiceInfo, is_ready, model_dir, spec, voice,
+};
 pub use error::ModelError;
 
 use install::PartialGuard;
@@ -25,6 +27,14 @@ use install::PartialGuard;
 /// Lock de um modelo mais antigo que isto é considerado abandonado (processo morto).
 /// Um download legítimo mais longo que isso perderia o lock; ajuste se necessário.
 const LOCK_STALE_AFTER: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Apaga os locks deixados por um download interrompido (o Spark fechou no meio). Só na partida, com a
+/// garantia de que nenhum outro processo está instalando modelos nesta pasta.
+pub fn clear_abandoned_locks(models_dir: &Path) {
+    for spec in CATALOG {
+        let _ = std::fs::remove_file(models_dir.join(format!("{}.lock", spec.id)));
+    }
+}
 
 /// Progresso de um download. Emitido no máximo ~10 vezes por segundo, mais uma vez ao final.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +178,29 @@ mod tests {
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             );
         }
+    }
+
+    #[test]
+    fn every_voice_is_in_the_catalog() {
+        assert_eq!(VOICES[0].id, DEFAULT_VOICE);
+        for (i, v) in VOICES.iter().enumerate() {
+            assert!(spec(v.id).is_some(), "{} fora do catálogo", v.id);
+            assert!(VOICES[..i].iter().all(|o| o.id != v.id), "{}", v.id);
+            assert_eq!(voice(v.id), Some(v));
+        }
+        // Nem todo modelo é uma voz.
+        assert!(voice("vad").is_none());
+    }
+
+    #[test]
+    fn abandoned_locks_are_cleared_without_touching_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = install::acquire_lock(dir.path(), "tts-pt-dii", LOCK_STALE_AFTER).unwrap();
+        std::mem::forget(lock); // o processo morreu no meio
+        std::fs::create_dir(dir.path().join("tts-pt-dii")).unwrap();
+        clear_abandoned_locks(dir.path());
+        assert!(install::acquire_lock(dir.path(), "tts-pt-dii", LOCK_STALE_AFTER).is_ok());
+        assert!(dir.path().join("tts-pt-dii").is_dir());
     }
 
     #[test]

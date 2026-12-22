@@ -219,7 +219,7 @@ Tocar Ctrl+Espaço rápido cancela a voz ativa; sem voz, abre ou recolhe o paine
 | `spark://voice` | `VoiceStatus` (mudou o estado, o detalhe, `conversation` ou `error_source`) |
 | `spark://voice-level` | `{ level: number }`, de 0 a 1, até ~20/s, só durante `listening` |
 | `spark://voice-turn` | `{ turn_id: number, text: string }`: o núcleo transcreveu e já chamou `ask`; a interface adota esse turno como o atual (pergunta = `text`) |
-| `spark://models` | `{ id: string, downloaded: number, total: number \| null, done: boolean }`: download dos modelos (1ª execução) |
+| `spark://models` | `{ id: string, downloaded: number, total: number \| null, done: boolean }`: download dos modelos (1ª execução ou troca de voz) |
 
 ```ts
 type VoiceStatus = {
@@ -251,7 +251,7 @@ Configurações persistentes em `%APPDATA%\com.spark.assistant\settings.json` (s
 ausente ou corrompido = padrão do Windows):
 
 ```json
-{ "output_device": null, "input_device": null, "wake_display": true, "screen_vision": false,
+{ "output_device": null, "input_device": null, "voice": null, "wake_display": true, "screen_vision": false,
   "auto_update_check": true, "auto_update_install": false,
   "appearance": { "rest_mode": "capsule", "mascot_opacity": 0.45, "hide_in_fullscreen": true },
   "mascot_position": null }
@@ -261,8 +261,14 @@ ausente ou corrompido = padrão do Windows):
 campos ficam com os padrões. `appearance` é a aparência da ilha (tipo em [INTERFACE.md](INTERFACE.md)) e
 `mascot_position` o centro do mascote em px físicos (`null` = topo central); um valor inválido em um deles vira o padrão
 sem descartar o resto do arquivo. `set_settings` aceita um objeto **parcial** (campo ausente fica como está; `null` em
-dispositivo = padrão do Windows) e **não muda** as opções de atualização, a aparência nem a posição, mesmo se vierem:
-elas só mudam por `set_update_options`, `set_appearance` e o arrasto do mascote.
+dispositivo = padrão do Windows) e **não muda** a voz, as opções de atualização, a aparência nem a posição, mesmo se
+vierem: elas só mudam por `set_voice`, `set_update_options`, `set_appearance` e o arrasto do mascote.
+
+**Voz do Spark:** `voice` é o id de uma voz de `spark_models::VOICES` (`null` ou desconhecido = a padrão, `tts-pt`). Só a
+escolhida é baixada. `set_voice` baixa e carrega **antes** de gravar, então uma falha deixa a anterior valendo; a troca passa
+pela fila de síntese (`Voice::set_voice`) e as frases já enfileiradas saem na voz antiga. Uma troca por vez, e nenhuma
+enquanto a voz está em `loading`. Todas usam os mesmos dados do espeak-ng, que são globais no processo: ao incluir uma voz,
+confira que o `espeak-ng-data` do pacote é igual ao das outras. Na partida, locks de download que sobraram são apagados.
 
 Gravações do `settings.json` são uma por vez e fora da thread principal; as leituras nunca esperam o disco.
 
@@ -272,6 +278,8 @@ Gravações do `settings.json` são uma por vez e fora da thread principal; as l
 | `get_settings` | — | `Promise<Settings>`: o objeto do `settings.json` acima |
 | `set_settings` | `settings` (parcial: `output_device`, `input_device`, `wake_display`, `screen_vision`) | valida os ids enviados (erro legível se não existir), grava e aplica na hora, sem reiniciar |
 | `test_output` | — | fala "Teste de som do Spark." na saída atual; erro legível se a voz não carregou |
+| `voice_options` | — | `Promise<{ id, name, description, size_mb, installed, current }[]>`: vozes disponíveis |
+| `set_voice` | `id` | baixa a voz se faltar, carrega, grava e aplica na hora; só responde no fim (ver "Voz do Spark") |
 | `audio_in_use` | — | `Promise<{ output: string, input: string }>`: rótulos em uso agora (extra; `""` = ainda não aberto) |
 
 | Evento | Payload |

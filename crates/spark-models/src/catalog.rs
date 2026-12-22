@@ -88,7 +88,96 @@ pub const CATALOG: &[ModelSpec] = &[
         max_extracted_bytes: 97_500_000,
         max_entries: 480,
     },
+    ModelSpec {
+        id: "tts-pt-cadu",
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_BR-cadu-medium.tar.bz2",
+        kind: Kind::TarBz2,
+        size_hint_mb: 67,
+        required_files: &["pt_BR-cadu-medium.onnx", "tokens.txt", "espeak-ng-data/"],
+        sha256: Some("aba78157d4b89acc17ddef15a70f4b2474f4c189d4de6035002ac7fec9d5d303"),
+        max_download_bytes: 80_700_000,
+        max_extracted_bytes: 97_500_000,
+        max_entries: 480,
+    },
+    ModelSpec {
+        id: "tts-pt-jeff",
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_BR-jeff-medium.tar.bz2",
+        kind: Kind::TarBz2,
+        size_hint_mb: 67,
+        required_files: &["pt_BR-jeff-medium.onnx", "tokens.txt", "espeak-ng-data/"],
+        sha256: Some("da4c870fc7b20600c74261b3e1dd1c816da2ce063e18c46e1f2cd86dea88f3f0"),
+        max_download_bytes: 80_700_000,
+        max_extracted_bytes: 97_500_000,
+        max_entries: 480,
+    },
+    ModelSpec {
+        id: "tts-pt-dii",
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_BR-dii-high.tar.bz2",
+        kind: Kind::TarBz2,
+        size_hint_mb: 67,
+        required_files: &["pt_BR-dii-high.onnx", "tokens.txt", "espeak-ng-data/"],
+        sha256: Some("76bdf009bb29e69b12336de833d0d219ffa558f4281330eb141e4a0569c108a2"),
+        max_download_bytes: 80_700_000,
+        max_extracted_bytes: 97_500_000,
+        max_entries: 480,
+    },
+    ModelSpec {
+        id: "tts-pt-miro",
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_BR-miro-high.tar.bz2",
+        kind: Kind::TarBz2,
+        size_hint_mb: 67,
+        required_files: &["pt_BR-miro-high.onnx", "tokens.txt", "espeak-ng-data/"],
+        sha256: Some("7f30d1c3421362a60381807543aeafd7e1cd0acbcb92c349a29908526c6f4e6f"),
+        max_download_bytes: 80_700_000,
+        max_extracted_bytes: 97_500_000,
+        max_entries: 480,
+    },
 ];
+
+/// Uma voz que o usuário pode escolher. `id` é o do modelo no [`CATALOG`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoiceInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+/// Voz de quem não escolheu nenhuma: a única baixada na primeira execução.
+pub const DEFAULT_VOICE: &str = "tts-pt";
+
+/// Vozes oferecidas, na ordem da interface. Só a escolhida é baixada (licenças em `docs/LICENSES-MODELS.md`).
+pub const VOICES: &[VoiceInfo] = &[
+    VoiceInfo {
+        id: DEFAULT_VOICE,
+        name: "Faber",
+        description: "Masculina. A voz padrão do Spark.",
+    },
+    VoiceInfo {
+        id: "tts-pt-cadu",
+        name: "Cadu",
+        description: "Masculina.",
+    },
+    VoiceInfo {
+        id: "tts-pt-jeff",
+        name: "Jeff",
+        description: "Masculina.",
+    },
+    VoiceInfo {
+        id: "tts-pt-dii",
+        name: "Dii",
+        description: "Feminina. Licença só para uso não comercial.",
+    },
+    VoiceInfo {
+        id: "tts-pt-miro",
+        name: "Miro",
+        description: "Masculina. Licença só para uso não comercial.",
+    },
+];
+
+/// Procura uma voz pelo id do modelo.
+pub fn voice(id: &str) -> Option<&'static VoiceInfo> {
+    VOICES.iter().find(|v| v.id == id)
+}
 
 /// Procura um modelo pelo id.
 pub fn spec(id: &str) -> Option<&'static ModelSpec> {

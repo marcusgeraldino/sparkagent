@@ -424,6 +424,8 @@ pub fn run() {
             voice::set_settings,
             voice::test_output,
             voice::audio_in_use,
+            voice::voice_options,
+            voice::set_voice,
             updater::update_status,
             updater::update_check,
             updater::update_install,

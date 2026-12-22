@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { hideFeedback, saveFinished, saveStarted, showFeedback } from "./feedback.js";
 import { isFreshRead, queueWrite, withPending, type Write } from "./state.js";
+import { initVoices, loadVoices } from "./voices.js";
 import { checkNow, describe, onUpdate, type UpdateStatus } from "./updates.js";
 
 // Menu lateral do painel e as páginas de configurações. Contrato com o núcleo (comandos Tauri e evento
@@ -314,9 +315,9 @@ async function playTest(): Promise<void> {
   }
 }
 
-export type PageId = "appearance" | "audio" | "vision" | "updates";
+export type PageId = "appearance" | "audio" | "voice" | "vision" | "updates";
 type NavId = "chat" | PageId;
-const PAGES: PageId[] = ["appearance", "audio", "vision", "updates"];
+const PAGES: PageId[] = ["appearance", "audio", "voice", "vision", "updates"];
 const NAV: NavId[] = ["chat", ...PAGES];
 
 // Marca o item do menu e o título da página.
@@ -359,6 +360,7 @@ export function openSettings(id: PageId = page): void {
   void loadSettings();
   void loadDevices(false);
   void loadInUse();
+  void loadVoices();
 }
 
 export function closeSettings(): void {
@@ -421,6 +423,7 @@ export function initSettings(options: SettingsDeps): void {
   updateCheckBtn.addEventListener("click", () => void checkForUpdates());
   onUpdate(renderUpdateInfo);
   testBtn.addEventListener("click", () => void playTest());
+  initVoices();
   refreshBtn.addEventListener("click", () => {
     void loadSettings();
     void loadDevices(true);

@@ -5,7 +5,7 @@
 //! | `kws-en` | sherpa-onnx-kws-zipformer-zh-en-3M, fonemas ARPAbet (encoder/decoder/joiner, tokens.txt, en.phone) |
 //! | `vad`    | `silero_vad.onnx`                                               |
 //! | `asr-pt` | NeMo parakeet-tdt-0.6b-v3 int8 (encoder/decoder/joiner `.int8.onnx`, tokens.txt) |
-//! | `tts-pt` | vits-piper-pt_BR-faber-medium (`*.onnx`, tokens.txt, espeak-ng-data/) |
+//! | `tts-pt`, `tts-pt-*` | uma voz Piper pt_BR por pasta (`*.onnx`, tokens.txt, espeak-ng-data/) |
 
 use std::path::{Path, PathBuf};
 
@@ -65,8 +65,11 @@ fn require_file(dir: &Path, name: &str) -> Result<PathBuf, VoiceError> {
     }
 }
 
-/// Confere (barato, sem carregar) que as pastas/arquivos dos quatro modelos existem.
-pub fn preflight(models_dir: &Path) -> Result<(), VoiceError> {
+/// Pasta da voz padrão.
+pub const DEFAULT_TTS: &str = "tts-pt";
+
+/// Confere (barato, sem carregar) que as pastas/arquivos dos quatro modelos existem. `tts`: pasta da voz.
+pub fn preflight(models_dir: &Path, tts: &str) -> Result<(), VoiceError> {
     let kws = require_dir(models_dir, "kws-en")?;
     for p in [KWS_ENCODER, KWS_DECODER, KWS_JOINER] {
         find_onnx(&kws, p)?;
@@ -79,7 +82,7 @@ pub fn preflight(models_dir: &Path) -> Result<(), VoiceError> {
         find_onnx(&asr, p)?;
     }
     require_file(&asr, "tokens.txt")?;
-    let tts = require_dir(models_dir, "tts-pt")?;
+    let tts = require_dir(models_dir, tts)?;
     find_onnx(&tts, "")?;
     require_file(&tts, "tokens.txt")?;
     Ok(())
@@ -244,8 +247,14 @@ pub struct Synthesizer {
 }
 
 impl Synthesizer {
+    /// Carrega a voz padrão.
     pub fn load(models_dir: &Path) -> Result<Self, VoiceError> {
-        let dir = require_dir(models_dir, "tts-pt")?;
+        Self::load_voice(models_dir, DEFAULT_TTS)
+    }
+
+    /// Carrega a voz da pasta `<models_dir>/<id>/`. Leva até alguns segundos.
+    pub fn load_voice(models_dir: &Path, id: &str) -> Result<Self, VoiceError> {
+        let dir = require_dir(models_dir, id)?;
         let mut c = OfflineTtsConfig::default();
         c.model.vits.model = Some(path_str(&find_onnx(&dir, "")?));
         c.model.vits.tokens = Some(path_str(&require_file(&dir, "tokens.txt")?));
@@ -253,7 +262,7 @@ impl Synthesizer {
         c.model.num_threads = 2;
         c.model.provider = Some("cpu".into());
         c.max_num_sentences = 1;
-        let tts = OfflineTts::create(&c).ok_or_else(|| VoiceError::ModelLoad("tts-pt".into()))?;
+        let tts = OfflineTts::create(&c).ok_or_else(|| VoiceError::ModelLoad(id.into()))?;
         let voice = Some(tts.lang()).filter(|v| !v.is_empty());
         Ok(Self {
             tts,

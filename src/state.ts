@@ -14,6 +14,22 @@ export function applyModelEvent(models: Map<string, ModelEvent>, m: ModelEvent):
   models.set(m.id, m);
 }
 
+// O que o usuário lê no lugar do id do modelo.
+const MODEL_NAMES: Record<string, string> = {
+  "kws-en": "ativação",
+  vad: "detecção de fala",
+  "asr-pt": "transcrição",
+  "tts-pt": "Faber",
+  "tts-pt-cadu": "Cadu",
+  "tts-pt-jeff": "Jeff",
+  "tts-pt-dii": "Dii",
+  "tts-pt-miro": "Miro",
+};
+
+export function modelName(id: string): string {
+  return MODEL_NAMES[id] ?? id;
+}
+
 // Um voice-turn só é adotado se for mais novo que tudo o que já foi adotado ou encerrado.
 export function isNewTurn(turnId: number, floorTurnId: number): boolean {
   return turnId > floorTurnId;

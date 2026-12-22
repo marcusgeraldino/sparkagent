@@ -12,6 +12,8 @@ use std::path::Path;
 pub struct Settings {
     pub output_device: Option<String>,
     pub input_device: Option<String>,
+    /// Voz do Spark (id em `spark_models::VOICES`); `null` ou desconhecida = a padrão.
+    pub voice: Option<String>,
     /// Acordar o monitor quando o usuário chama o Spark (o som pode sair pelo monitor, que some do
     /// Windows quando dorme). Padrão: ligado; arquivos antigos sem o campo ficam ligados.
     pub wake_display: bool,
@@ -35,6 +37,7 @@ impl Default for Settings {
         Self {
             output_device: None,
             input_device: None,
+            voice: None,
             wake_display: true,
             screen_vision: false,
             auto_update_check: true,
@@ -55,6 +58,14 @@ impl Settings {
         }
         self
     }
+
+    /// Id do modelo da voz em uso.
+    pub fn voice_id(&self) -> &'static str {
+        self.voice
+            .as_deref()
+            .and_then(spark_models::voice)
+            .map_or(spark_models::DEFAULT_VOICE, |v| v.id)
+    }
 }
 
 /// Campo presente no JSON (mesmo `null`) vira `Some`; ausente fica `None`.
@@ -62,7 +73,7 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<Strin
     Option::<String>::deserialize(d).map(Some)
 }
 
-/// O que `set_settings` recebe: só o que muda. As opções de atualização, a aparência e a posição do
+/// O que `set_settings` recebe: só o que muda. As opções de atualização, a voz, a aparência e a posição do
 /// mascote têm comandos próprios e são ignoradas aqui, mesmo se vierem.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -294,6 +305,26 @@ mod tests {
         assert!(!load(&p).screen_vision, "arquivo antigo: desligada");
         std::fs::write(&p, r#"{"screen_vision":true}"#).unwrap();
         assert!(load(&p).screen_vision);
+    }
+
+    #[test]
+    fn unknown_or_missing_voice_is_the_default() {
+        let p = tmp("voice");
+        for json in [
+            "{}",
+            r#"{"voice":null}"#,
+            r#"{"voice":"vad"}"#,
+            r#"{"voice":"../x"}"#,
+        ] {
+            std::fs::write(&p, json).unwrap();
+            assert_eq!(load(&p).voice_id(), spark_models::DEFAULT_VOICE, "{json}");
+        }
+        std::fs::write(&p, r#"{"voice":"tts-pt-dii"}"#).unwrap();
+        let s = load(&p);
+        assert_eq!(s.voice_id(), "tts-pt-dii");
+        // O painel de áudio não muda a voz: ela tem comando próprio, que baixa antes.
+        let merged = patch(r#"{"wake_display":false,"voice":"tts-pt"}"#).apply(&s);
+        assert_eq!(merged.voice_id(), "tts-pt-dii");
     }
 
     #[test]

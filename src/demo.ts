@@ -48,6 +48,14 @@ let settings = {
   auto_update_install: false,
 };
 
+let voiceOptions = [
+  { id: "tts-pt", name: "Faber", description: "Masculina. A voz padrão do Spark.", size_mb: 67, installed: true, current: true },
+  { id: "tts-pt-cadu", name: "Cadu", description: "Masculina.", size_mb: 67, installed: true, current: false },
+  { id: "tts-pt-jeff", name: "Jeff", description: "Masculina.", size_mb: 67, installed: false, current: false },
+  { id: "tts-pt-dii", name: "Dii", description: "Feminina. Licença só para uso não comercial.", size_mb: 67, installed: false, current: false },
+  { id: "tts-pt-miro", name: "Miro", description: "Masculina. Licença só para uso não comercial.", size_mb: 67, installed: false, current: false },
+];
+
 const withUpdate = params.get("update") === "1";
 const updateStatus = {
   current: "0.1.5",
@@ -153,6 +161,11 @@ const commands: Record<string, Handler> = {
   audio_in_use: () => ({ output: "Alto-falantes (Realtek Audio)", input: "Microfone (Realtek Audio)" }),
   set_update_options: () => null,
   test_output: () => null,
+  voice_options: () => voiceOptions.map((v) => ({ ...v })),
+  set_voice: (a) => {
+    voiceOptions = voiceOptions.map((v) => ({ ...v, current: v.id === a.id, installed: v.installed || v.id === a.id }));
+    return null;
+  },
   update_status: () => updateStatus,
   update_check: () => ({ ...updateStatus, up_to_date: true }),
   update_dismiss: () => ({ ...updateStatus, banner: false }),
@@ -1021,7 +1034,7 @@ async function seqSide(): Promise<void> {
   const size = box();
   check("painel: tamanho fixo e foco no campo", size === "720x430" && document.activeElement === $("prompt"), size);
   w.__layoutLog = [];
-  for (const [id, title] of [["appearance", "Aparência"], ["audio", "Áudio"], ["vision", "Visão"], ["updates", "Atualizações"]]) {
+  for (const [id, title] of [["appearance", "Aparência"], ["audio", "Áudio"], ["voice", "Voz"], ["vision", "Visão"], ["updates", "Atualizações"]]) {
     $(`tab-${id}`).click();
     await sleep(80);
     check(`menu: ${title}`, $("page-title").textContent === title && !$(`page-${id}`).hidden && Boolean($("chat-view").hidden) && box() === size, box());
@@ -1060,6 +1073,36 @@ async function seqSide(): Promise<void> {
   check("botão recolher fecha o painel", shapeNow() !== "panel" && calls("hide_overlay").length === 1, shapeNow());
 }
 
+async function seqVoices(): Promise<void> {
+  const button = (id: string): HTMLButtonElement | null => document.querySelector(`[data-voice="${id}"] button`);
+  emit("spark://overlay-shown", { reason: "text" });
+  await sleep(200);
+  openSettings("voice");
+  await sleep(300);
+  check("vozes: a atual não tem botão", button("tts-pt") === null && document.querySelectorAll("[data-voice]").length === 5);
+  check("vozes: a que falta diz o tamanho", button("tts-pt-dii")?.textContent === "Baixar e usar (67 MB)" && button("tts-pt-cadu")?.textContent === "Usar");
+  hold("set_voice");
+  button("tts-pt-dii")?.focus();
+  button("tts-pt-dii")?.click();
+  await sleep(100);
+  check("troca: mostra o download e mantém o foco", button("tts-pt-dii")?.textContent === "Baixando…" && document.activeElement === button("tts-pt-dii"));
+  button("tts-pt-cadu")?.click();
+  await sleep(50);
+  check("troca: outra não começa junto", calls("set_voice").length === 1, calls("set_voice"));
+  hold("set_settings");
+  $<HTMLInputElement>("screen-vision").click();
+  await sleep(50);
+  check("troca: não segura as outras gravações", calls("set_settings").length === 1);
+  release("set_settings");
+  release("set_voice");
+  await sleep(200);
+  check("troca: a nova fica em uso, com o foco", button("tts-pt-dii") === null && button("tts-pt")?.textContent === "Usar" && document.activeElement?.className === "voice-current", document.activeElement?.className);
+  failures.add("set_voice");
+  button("tts-pt-jeff")?.click();
+  await sleep(200);
+  check("falha: a anterior continua e o motivo aparece", button("tts-pt-dii") === null && button("tts-pt-jeff") !== null && $("settings-feedback").className.includes("error"), $("settings-feedback").textContent);
+}
+
 const SEQUENCES: Record<string, () => Promise<void>> = {
   "seq-download": seqDownload,
   "seq-settings": seqSettings,
@@ -1075,6 +1118,7 @@ const SEQUENCES: Record<string, () => Promise<void>> = {
   "seq-card": seqCard,
   "seq-source": seqSource,
   "seq-side": seqSide,
+  "seq-voices": seqVoices,
 };
 
 export async function start(): Promise<void> {
