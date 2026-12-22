@@ -30,9 +30,10 @@ function paint(text: string, kind: "ok" | "error"): void {
   }
 }
 
-// Retorno de ações que não gravam (teste de som, lista, atualização).
+// Retorno de ações que não gravam (teste de som, lista, atualização). Sucesso não aparece com gravação
+// a caminho nem falha em aberto.
 export function showFeedback(text: string, kind: "ok" | "error"): void {
-  if (kind === "ok" && failed.size > 0) return;
+  if (kind === "ok" && (pending.size > 0 || failed.size > 0)) return;
   paint(text, kind);
 }
 

@@ -196,6 +196,15 @@ eq("sucesso de outra origem não cobre a falha", line.textContent, "a captura co
 saveStarted("screen_vision");
 saveFinished("screen_vision", null);
 eq("a mesma origem limpa e confirma", line.textContent, "Salvo");
+// Retorno de ação (lista, teste de som) também espera a gravação em curso; erro aparece na hora.
+saveStarted("screen_vision");
+showFeedback("Lista atualizada", "ok");
+eq("sucesso de ação não aparece com gravação pendente", line.textContent, "");
+showFeedback("Teste de som falhou", "error");
+eq("erro de ação aparece", line.textContent, "Teste de som falhou");
+saveFinished("screen_vision", null);
+showFeedback("Lista atualizada", "ok");
+eq("sem pendência, a ação confirma", line.textContent, "Lista atualizada");
 
 if (failures > 0) {
   console.error(`${failures} falha(s)`);

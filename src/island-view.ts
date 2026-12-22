@@ -102,8 +102,11 @@ let recomputeQueued = false;
 let shape: Shape = "rest"; // forma já aplicada ao DOM
 let targetKey = "";
 let seq = 0;
+// Um recorte, ou a janela que um cartão ocupa: o pedido (null fora do cartão pendente) e a medida.
+type Cut = Size & { id: number | null };
 let lastWindow: Size | null = null; // último tamanho pedido
-let appliedWindow: Size | null = null; // último tamanho que o núcleo confirmou
+let clipped: Cut | null = null; // o que está recortado: o último recorte que o núcleo aplicou
+let drawn: Cut | null = null; // o cartão pendente que applyVisual pôs na tela (null fora dele)
 let layoutChain: Promise<unknown> = Promise.resolve();
 
 let peekTimer: number | undefined;
@@ -400,56 +403,63 @@ function applyOrigin(l: Layout): void {
 // a recusa de um antigo não apaga o registro de um que já está a caminho.
 function forgetRequest(no: number): void {
   if (no !== requestNo) return;
-  lastWindow = appliedWindow;
+  lastWindow = clipped;
   sentShape = null;
   targetKey = "";
 }
 
 // ---- cartão de confirmação: recorte e apresentação ----
-// Tudo o que decide quando a trava de segurança começa está aqui. O cartão está apresentado quando está
-// desenhado E recortado. As duas coisas acontecem em qualquer ordem (crescer recorta antes de desenhar,
-// encolher desenha antes), então `presentCard` é chamada nas duas: ao desenhar a forma e a cada recorte
-// aplicado. Repetir é inofensivo: a trava só começa uma vez.
+// Tudo o que decide quando a trava de segurança começa está aqui. O cartão do pedido está apresentado
+// quando o que applyVisual desenhou para ELE (`drawn`) cabe no recorte aplicado para ELE (`clipped`). As
+// duas coisas acontecem em qualquer ordem (crescer recorta antes de desenhar, encolher desenha antes),
+// então `presentCard` é chamada nas duas. Repetir é inofensivo: a trava só começa uma vez.
+//
+// Recorte maior recusado a um cartão que já tinha o seu: ele continua desenhado na medida recortada (o
+// texto rola, os botões ficam à vista) até o núcleo aceitar. Nada aparece fora do recorte, então um
+// cartão já destravado segue utilizável.
 
 // Recorte recusado ou com falha: novas tentativas, com este intervalo entre elas.
 const CARD_RETRY_MS = [150, 400, 900];
-let cardApplied: number | null = null; // pedido cujo cartão o núcleo já recortou
-let cardTries = 0; // pedidos de recorte do cartão atual
+let cardFails = 0; // recusas seguidas do recorte do cartão
 let cardTimer: number | undefined;
 
 function resetCardTries(): void {
-  cardTries = 0;
+  cardFails = 0;
   clearTimeout(cardTimer);
   cardTimer = undefined;
 }
 
-function cardOnScreen(id: number): boolean {
-  return id === confirmId && shape === "confirm" && cardApplied === id;
+// Este cartão, nesta medida, ainda é o do pedido pendente e está todo dentro do recorte.
+function cardOnScreen(card: Cut): boolean {
+  if (card.id !== confirmId || drawn?.id !== card.id || drawn.w !== card.w || drawn.h !== card.h) return false;
+  return clipped?.id === card.id && clipped.w >= card.w && clipped.h >= card.h;
 }
 
-// Espera o fim da entrada do cartão e confere de novo antes de avisar.
+// Espera o fim da entrada do cartão e confere de novo o desenhado e o recortado antes de avisar.
 async function presentCard(): Promise<void> {
-  const id = confirmId;
-  if (id === null || !cardOnScreen(id)) return;
+  const card = drawn;
+  if (card === null || card.id === null || !cardOnScreen(card)) return;
   await settled(layers.confirm, ["opacity"], PRESENT_MS);
   await settled(islandEl, SIZE_PROPS, PRESENT_MS);
-  if (cardOnScreen(id)) hooks.onConfirmShown?.(id);
+  if (cardOnScreen(card)) hooks.onConfirmShown?.(card.id);
 }
 
-// Tentativas esgotadas: os botões seguem travados (Esc continua recusando) e não se insiste a cada atualização.
+// Tentativas esgotadas: não se insiste a cada atualização. O cartão que nunca foi recortado segue travado
+// (Esc continua recusando).
 function cardGaveUp(): boolean {
-  return cardApplied !== confirmId && cardTries > CARD_RETRY_MS.length;
+  return cardFails > CARD_RETRY_MS.length;
 }
 
-function retryCard(): void {
-  if (cardTimer !== undefined || cardTries > CARD_RETRY_MS.length) return;
+function cardRefused(): void {
+  cardFails++;
+  if (cardTimer !== undefined || cardGaveUp()) return;
   cardTimer = window.setTimeout(() => {
     cardTimer = undefined;
-    if (!confirmOn || confirmId === null || cardApplied === confirmId) return;
+    if (!confirmOn || confirmId === null) return;
     forceLayout = true;
     targetKey = "";
     recompute();
-  }, CARD_RETRY_MS[Math.max(0, cardTries - 1)]);
+  }, CARD_RETRY_MS[cardFails - 1]);
 }
 
 // ---- recorte ----
@@ -457,10 +467,7 @@ function retryCard(): void {
 // Pede o tamanho ao núcleo. As chamadas saem em fila, então a última a ser pedida é a última a chegar.
 function callLayout(s: Shape, size: Size): Promise<unknown> {
   const id = s === "confirm" ? confirmId : null;
-  if (id !== null) {
-    if (cardGaveUp()) return layoutChain;
-    cardTries++;
-  }
+  if (id !== null && cardGaveUp()) return layoutChain;
   lastWindow = size;
   sentShape = s;
   const no = ++requestNo;
@@ -468,7 +475,7 @@ function callLayout(s: Shape, size: Size): Promise<unknown> {
   zoneEl.style.height = `${size.h}px`;
   const failed = (): void => {
     forgetRequest(no);
-    if (id !== null) retryCard();
+    if (id !== null && id === confirmId) cardRefused();
   };
   layoutChain = layoutChain
     .then(() => invoke<Layout>("island_layout", { shape: s, width: size.w, height: size.h, confirmId: id }))
@@ -479,9 +486,9 @@ function callLayout(s: Shape, size: Size): Promise<unknown> {
         applyOrigin(n);
         applyArea(n);
         if (n.applied === false) return failed();
-        appliedWindow = size;
+        clipped = { id, w: size.w, h: size.h };
         if (id !== null) {
-          cardApplied = id;
+          if (id === confirmId) resetCardTries();
           void presentCard();
         }
       },
@@ -504,6 +511,8 @@ function applyVisual(s: Shape, g: Geometry, signal: Signal | null): void {
   islandEl.style.width = `${g.w}px`;
   islandEl.style.height = `${g.h}px`;
   islandEl.style.borderRadius = `${g.radius}px`;
+  drawn = s === "confirm" && confirmId !== null ? { id: confirmId, ...windowSize(g, s, restMode) } : null;
+  if (s === "confirm") layers.confirm.style.maxHeight = `${g.h}px`;
   zoneEl.style.setProperty("--padx", `${g.padX}px`);
   zoneEl.style.setProperty("--near", `${g.near}px`);
   zoneEl.style.setProperty("--far", `${g.far}px`);
@@ -579,8 +588,11 @@ async function transition(): Promise<void> {
   const space = area();
   const wide = fitArea(geometry(s, restMode, signal, 0, undefined, textW), space);
   const maxH = Math.max(0, Math.min(MAX_H, Math.floor(space.h - wide.near - wide.far)));
+  // O cartão à vista só muda de medida quando o recorte novo for respondido: medir não pode mexer nele.
+  const held = s === "confirm" && drawn !== null && drawn.id === confirmId ? layers.confirm.style.maxHeight : null;
   showLayer(s, wide, maxH);
   const contentH = s === "peek" || s === "panel" || s === "confirm" ? layers[s].offsetHeight : 0;
+  if (held !== null) layers.confirm.style.maxHeight = held;
   const g = fitArea(geometry(s, restMode, signal, contentH, maxH, textW), space);
   const win = windowSize(g, s, restMode);
   const key = `${s}|${restMode}|${signal}|${confirmId}|${g.w}x${g.h}|${win.w}x${win.h}`;
@@ -599,11 +611,14 @@ async function transition(): Promise<void> {
   // Espera também um crescimento pedido por uma sequência anterior e ainda em voo.
   await layoutChain;
   if (mine !== seq) return;
-  applyVisual(s, g, signal);
+  // Cartão que já tinha recorte e teve o maior recusado: fica na medida recortada.
+  const shown = s === "confirm" && confirmId !== null && clipped?.id === confirmId ? fitArea(g, clipped) : g;
+  applyVisual(s, shown, signal);
   if (s === "panel") focusPanel();
   await settled(islandEl, SIZE_PROPS, SIZE_MS + 80);
   if (mine !== seq) return;
-  if (plan.shrink !== null) {
+  // Com o cartão contido não há o que encolher: a nova tentativa pede a medida inteira.
+  if (plan.shrink !== null && shown.w === g.w && shown.h === g.h) {
     await callLayout(s, plan.shrink);
     if (mine !== seq) return;
   }

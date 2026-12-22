@@ -66,6 +66,9 @@ const held = new Map<string, (() => void)[]>(); // comandos segurados: a respost
 const delays = new Map<string, number>(); // atraso, em ms, da resposta de um comando
 const failures = new Set<string>(); // comandos que falham
 let refusals = 0; // próximos recortes de cartão recusados (applied=false)
+let areaH: number | null = null; // área útil informada no lugar de `maxh`
+let tallLimit = Infinity; // recorte de cartão mais alto que isto é recusado...
+let tallRefusals = 0; // ...este número de vezes
 
 function hold(cmd: string): void {
   held.set(cmd, []);
@@ -99,6 +102,10 @@ const commands: Record<string, Handler> = {
       refusals--;
       applied = false; // como o Windows recusando o recorte
     }
+    if (a.shape === "confirm" && Number(a.height) > tallLimit && tallRefusals > 0) {
+      tallRefusals--;
+      applied = false;
+    }
     (w.__layoutLog ??= []).push({
       shape: String(a.shape),
       width: Number(a.width),
@@ -112,7 +119,7 @@ const commands: Record<string, Handler> = {
       origin_y: params.get("oy") ?? "top",
       applied,
       max_width: Number(params.get("maxw") ?? "480"),
-      max_height: Number(params.get("maxh") ?? "640"),
+      max_height: areaH ?? Number(params.get("maxh") ?? "640"),
     };
   },
   island_open: () => null,
@@ -780,6 +787,100 @@ async function seqCard(): Promise<void> {
     delays.delete("island_layout");
     emit("spark://confirm-end", { id, aprovado: false, motivo: "cancelado" });
     await sleep(400);
+  }
+
+  // B chega com a linha de resultado de A na tela e o painel é pedido 100 ms depois: os 700 ms contam do
+  // cartão de B desenhado por inteiro.
+  const islandH = (): number => $("island").getBoundingClientRect().height;
+  voice("idle");
+  island.collapse();
+  await sleep(500);
+  emit("spark://confirm", confirmRequest(++id));
+  await sleep(1500);
+  emit("spark://confirm-end", { id, aprovado: true, motivo: "usuario" });
+  await sleep(600);
+  const resultH = Math.round(islandH());
+  delays.set("island_layout", 450);
+  // Instantes exatos, por evento: a altura posta no DOM, o fim da transição dela e o desbloqueio.
+  const heights: { t: number; h: number }[] = [];
+  let grownAt = 0;
+  let unlockedAt = -Infinity;
+  const box = $("island");
+  const t0 = performance.now();
+  const onGrown = (e: TransitionEvent): void => {
+    if (e.target === box && e.propertyName === "height") grownAt = performance.now() - t0;
+  };
+  emit("spark://confirm", confirmRequest(++id, { detalhe: "linha\n".repeat(8) }));
+  const styled = new MutationObserver(() => heights.push({ t: performance.now() - t0, h: parseFloat(box.style.height) }));
+  styled.observe(box, { attributes: true, attributeFilter: ["style"] });
+  const unlocked = new MutationObserver(() => {
+    if (!no.disabled && unlockedAt < 0) unlockedAt = performance.now() - t0;
+  });
+  unlocked.observe(no, { attributes: true, attributeFilter: ["disabled"] });
+  box.addEventListener("transitionend", onGrown);
+  window.setTimeout(() => emit("spark://overlay-shown", { reason: "text" }), 100);
+  await sleep(4000);
+  styled.disconnect();
+  unlocked.disconnect();
+  box.removeEventListener("transitionend", onGrown);
+  delays.delete("island_layout");
+  const fullH = last(heights)?.h ?? 0;
+  const styledAt = heights[heights.map((x) => x.h !== fullH).lastIndexOf(true) + 1]?.t ?? Infinity;
+  const drawnAt = Math.max(styledAt, grownAt);
+  check(
+    "resultado de A → B: nunca destrava antes de 700 ms do cartão inteiro",
+    resultH < fullH && unlockedAt - drawnAt >= 700,
+    `resultado ${resultH} px, cartão ${Math.round(fullH)} px desenhado aos ${Math.round(drawnAt)} ms, destravou aos ${Math.round(unlockedAt)} ms: ${Math.round(unlockedAt - drawnAt)} ms`,
+  );
+  emit("spark://confirm-end", { id, aprovado: false, motivo: "cancelado" });
+  await sleep(2600);
+
+  // O cartão recortado cresce (a área útil aumentou) e o núcleo recusa o recorte maior.
+  const long = { detalhe: "linha\n".repeat(30) };
+  const inside = (): boolean => {
+    const box = $("island").getBoundingClientRect();
+    return [no, $("confirm-ok")].every((b) => b.getBoundingClientRect().bottom <= box.bottom + 1);
+  };
+  const applied = (): number => last((w.__layoutLog ?? []).filter((l) => l.confirmId === id && l.applied))?.height ?? 0;
+  for (const times of [2, Infinity]) {
+    const name = times === Infinity ? "recorte maior sempre recusado" : "recorte maior recusado duas vezes";
+    voice("idle");
+    island.collapse();
+    areaH = 300;
+    emit("spark://overlay-shown", { reason: "text" }); // o recorte do painel leva a área nova
+    await sleep(700);
+    emit("spark://confirm", confirmRequest(++id, long));
+    await sleep(2200);
+    const clip = applied();
+    const small = islandH();
+    check(`${name}: antes, cartão destravado na área baixa`, !no.disabled && small <= 300 && inside(), `${small} px, recorte ${clip}`);
+    w.__layoutLog = w.__layoutLog?.slice(-1);
+    tallLimit = clip;
+    tallRefusals = times;
+    areaH = 640;
+    let overflow = 0; // quanto a ilha passou do recorte aplicado
+    let hidden = 0; // amostras com botão fora da ilha enquanto o recorte maior não foi aceito
+    let relocked = 0;
+    emit("spark://appearance", appearance);
+    for (let k = 0; k < 150; k++) {
+      await sleep(20);
+      overflow = Math.max(overflow, islandH() + 32 - Math.max(clip, applied()));
+      if (applied() <= clip && !inside()) hidden++; // depois de aceito, a ilha cresce animando
+      if (no.disabled) relocked++;
+    }
+    const refused = (w.__layoutLog ?? []).filter((l) => l.confirmId === id && !l.applied).length;
+    check(`${name}: nada é desenhado fora do recorte`, overflow <= 1 && hidden === 0, `excesso ${Math.round(overflow)} px, ${hidden} amostras cortadas`);
+    check(`${name}: o cartão destravado continua utilizável`, relocked === 0 && inside(), `${relocked} amostras travado`);
+    if (times === Infinity) check(`${name}: tentou de novo e parou`, refused >= 4 && refused <= 6 && islandH() <= small + 1, `${refused} recusas, ${islandH()} px`);
+    else check(`${name}: as tentativas seguem até crescer`, refused === 2 && islandH() > small + 50 && applied() > clip, `${refused} recusas, ${small} → ${islandH()} px`);
+    tallLimit = Infinity;
+    tallRefusals = 0;
+    emit("spark://appearance", appearance);
+    await sleep(900);
+    check(`${name}: aceito de novo, o cartão cresce`, islandH() > small + 50 && !no.disabled && inside(), `${islandH()} px`);
+    areaH = null;
+    emit("spark://confirm-end", { id, aprovado: false, motivo: "cancelado" });
+    await sleep(2600);
   }
 }
 
