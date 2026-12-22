@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 /// Instantes (s, no arquivo) em que a palavra dispara, alimentando em blocos de 100 ms como o microfone.
 fn hits(kws: &sherpa_onnx::KeywordSpotter, audio: &[f32], rate: i32) -> Vec<f32> {
-    let st = kws.create_stream();
+    let mut st = kws.create_stream();
     let block = rate as usize / 10;
     let pad = vec![0.0f32; block * 10];
     let mut out = Vec::new();
@@ -21,7 +21,8 @@ fn hits(kws: &sherpa_onnx::KeywordSpotter, audio: &[f32], rate: i32) -> Vec<f32>
             kws.decode(&st);
             if kws.get_result(&st).is_some_and(|r| !r.keyword.is_empty()) {
                 out.push((i + 1) as f32 * 0.1 - 1.0);
-                kws.reset(&st);
+                st = kws.create_stream(); // como o motor: `reset` guardaria o estado do encoder
+                break;
             }
         }
     }
