@@ -8,6 +8,9 @@
 //! (`SW_SHOWNOACTIVATE`), nunca por `show()`/`hide()` do Tauri (que ativam a janela e, para o tao,
 //! fariam a janela "continuar escondida"). Só `panel` e `confirm` tomam o foco.
 //!
+//! **Sem área não cliente:** o tao mantém `WS_CAPTION` mesmo sem decorações, e numa janela recortada o
+//! Windows desenha a barra de título clássica nas pontas transparentes. Ver `sys::remove_frame`.
+//!
 //! O arquivo tem três partes: geometria e regras (puras, testadas), o estado com os comandos, e a Win32.
 
 use serde::{Deserialize, Serialize};
@@ -885,6 +888,9 @@ pub fn setup(app: &AppHandle) {
         .map_or(0, |h| h.0 as isize);
     if hwnd == 0 {
         log::warn!("ilha: janela indisponível");
+    } else if !sys::remove_frame(hwnd) {
+        // `setup` roda na thread principal, a dona da janela: a subclasse só entra por ela.
+        log::warn!("ilha: a barra de título pode aparecer atrás da ilha");
     }
     app.manage(Island(Mutex::new(Inner::new(hwnd, look, mascot))));
     refresh_monitors(app);
@@ -1348,16 +1354,18 @@ mod sys {
         GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
         KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VK_LBUTTON, VK_LMENU, VK_RBUTTON,
     };
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE,
         EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos,
         GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW,
         GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, IsWindowVisible, IsZoomed,
         KillTimer, MSG, OBJID_WINDOW, PostMessageW, RegisterClassW, SM_SWAPBUTTON, SPI_SETWORKAREA,
-        SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
-        SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
-        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
-        WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+        STYLESTRUCT, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT, WM_SETTINGCHANGE,
+        WM_STYLECHANGING, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::{BOOL, w};
@@ -1389,6 +1397,60 @@ mod sys {
     pub fn is_foreground(hwnd: isize) -> bool {
         // SAFETY: consulta sem ponteiros.
         unsafe { GetForegroundWindow() == h(hwnd) }
+    }
+
+    const FRAMELESS: usize = 1;
+    /// Pedidos não documentados de desenho da moldura feitos pelo tema (uxtheme).
+    const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
+    const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
+
+    /// A janela nunca desenha área não cliente: perde o `WS_CAPTION` (e não o recupera quando o tao
+    /// reescreve os estilos) e não repinta moldura ao ser ativada. Antes da primeira vez que ela aparece,
+    /// na thread dona dela. `false`: o Windows recusou.
+    pub fn remove_frame(hwnd: isize) -> bool {
+        // SAFETY: HWND da própria janela; o callback é uma função estática, sem dados.
+        unsafe {
+            if !SetWindowSubclass(h(hwnd), Some(frameless_proc), FRAMELESS, 0).as_bool() {
+                return false;
+            }
+            // A subclasse tira o `WS_CAPTION` de qualquer estilo gravado, inclusive deste.
+            let style = GetWindowLongPtrW(h(hwnd), GWL_STYLE);
+            SetWindowLongPtrW(h(hwnd), GWL_STYLE, style);
+            let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+            if let Err(e) = SetWindowPos(h(hwnd), None, 0, 0, 0, 0, flags) {
+                log::warn!("ilha: moldura não atualizada: {e}");
+            }
+        }
+        true
+    }
+
+    unsafe extern "system" fn frameless_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        // SAFETY: repassa a mensagem recebida; `lparam` de `WM_STYLECHANGING` é um `STYLESTRUCT` válido.
+        unsafe {
+            match msg {
+                WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => LRESULT(0),
+                // O tao acompanha o foco por esta mensagem e a passa ao `DefWindowProc`, que com -1
+                // troca o estado de ativação sem repintar.
+                WM_NCACTIVATE => DefSubclassProc(hwnd, msg, wparam, LPARAM(-1)),
+                WM_STYLECHANGING if wparam.0 as i32 == GWL_STYLE.0 => {
+                    let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    (*(lparam.0 as *mut STYLESTRUCT)).styleNew &= !WS_CAPTION.0;
+                    result
+                }
+                WM_NCDESTROY => {
+                    let _ = RemoveWindowSubclass(hwnd, Some(frameless_proc), id);
+                    DefSubclassProc(hwnd, msg, wparam, lparam)
+                }
+                _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+            }
+        }
     }
 
     /// Clicar na janela (ou nos filhos do WebView2) deixa de ativá-la.
@@ -1819,6 +1881,9 @@ mod sys {
 
     pub fn poke() {}
     pub fn watch(_: Box<dyn FnMut(Notice) -> bool>) {}
+    pub fn remove_frame(_: isize) -> bool {
+        true
+    }
 
     pub fn monitors() -> Vec<Monitor> {
         Vec::new()
@@ -2615,5 +2680,74 @@ mod tests {
             w: 1920,
             h: 1080
         }));
+    }
+
+    /// Numa janela Win32 de verdade (nunca mostrada), com um procedimento que faz o papel do tao.
+    #[cfg(windows)]
+    #[test]
+    fn the_island_window_never_has_a_non_client_area_to_paint() {
+        use std::sync::Mutex;
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetWindowLongPtrW,
+            RegisterClassW, SendMessageW, SetWindowLongPtrW, WINDOW_EX_STYLE, WM_NCACTIVATE,
+            WM_NCPAINT, WNDCLASSW, WS_CAPTION, WS_SYSMENU,
+        };
+        use windows::core::w;
+
+        static SEEN: Mutex<Vec<(u32, isize)>> = Mutex::new(Vec::new());
+        unsafe extern "system" fn inner(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if m == WM_NCACTIVATE || m == WM_NCPAINT {
+                SEEN.lock().unwrap().push((m, l.0));
+            }
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+
+        // SAFETY: classe e janela próprias deste teste, usadas e destruídas na mesma thread.
+        unsafe {
+            let class = w!("SparkFramelessTest");
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(inner),
+                lpszClassName: class,
+                ..Default::default()
+            });
+            let win = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                class,
+                WS_CAPTION | WS_SYSMENU,
+                0,
+                0,
+                200,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let caption =
+                || GetWindowLongPtrW(win, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
+            assert!(caption());
+            assert!(sys::remove_frame(win.0 as isize));
+            assert!(!caption());
+            // o tao regrava o estilo inteiro quando muda uma opção da janela
+            let tao = (WS_CAPTION | WS_SYSMENU).0 as isize;
+            SetWindowLongPtrW(win, GWL_STYLE, tao);
+            assert!(!caption());
+            let style = GetWindowLongPtrW(win, GWL_STYLE) as u32;
+            assert_eq!(style & WS_SYSMENU.0, WS_SYSMENU.0, "o resto do estilo fica");
+
+            SEEN.lock().unwrap().clear();
+            SendMessageW(win, WM_NCPAINT, Some(WPARAM(1)), None);
+            SendMessageW(win, WM_NCACTIVATE, Some(WPARAM(0)), None);
+            SendMessageW(win, WM_NCACTIVATE, Some(WPARAM(1)), None);
+            // o desenho não passa adiante; a ativação passa (o tao acompanha o foco), sem repintar
+            assert_eq!(
+                *SEEN.lock().unwrap(),
+                [(WM_NCACTIVATE, -1), (WM_NCACTIVATE, -1)]
+            );
+            DestroyWindow(win).unwrap();
+        }
     }
 }
