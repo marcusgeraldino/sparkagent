@@ -14,6 +14,8 @@ pub struct Settings {
     pub input_device: Option<String>,
     /// Voz do Spark (id em `spark_models::VOICES`); `null` ou desconhecida = a padrão.
     pub voice: Option<String>,
+    /// Atalho global ("control+Space"); `null` ou inválido = Ctrl+Espaço (ver `shortcut.rs`).
+    pub hotkey: Option<String>,
     /// Acordar o monitor quando o usuário chama o Spark (o som pode sair pelo monitor, que some do
     /// Windows quando dorme). Padrão: ligado; arquivos antigos sem o campo ficam ligados.
     pub wake_display: bool,
@@ -38,6 +40,7 @@ impl Default for Settings {
             output_device: None,
             input_device: None,
             voice: None,
+            hotkey: None,
             wake_display: true,
             screen_vision: false,
             auto_update_check: true,
@@ -73,8 +76,8 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<Strin
     Option::<String>::deserialize(d).map(Some)
 }
 
-/// O que `set_settings` recebe: só o que muda. As opções de atualização, a voz, a aparência e a posição do
-/// mascote têm comandos próprios e são ignoradas aqui, mesmo se vierem.
+/// O que `set_settings` recebe: só o que muda. As opções de atualização, a voz, o atalho, a aparência e a posição
+/// do mascote têm comandos próprios e são ignoradas aqui, mesmo se vierem.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct SettingsPatch {
@@ -326,6 +329,21 @@ mod tests {
         // O painel de áudio não muda a voz: ela tem comando próprio, que baixa antes.
         let merged = patch(r#"{"wake_display":false,"voice":"tts-pt"}"#).apply(&s);
         assert_eq!(merged.voice_id(), "tts-pt-jeff");
+    }
+
+    #[test]
+    fn hotkey_roundtrips_and_is_kept_by_audio_saves() {
+        let p = tmp("hotkey");
+        std::fs::write(&p, "{}").unwrap();
+        assert_eq!(load(&p).hotkey, None, "arquivo antigo: o padrão");
+        let a = Settings {
+            hotkey: Some("alt+KeyS".into()),
+            ..Settings::default()
+        };
+        save(&p, &a).unwrap();
+        assert_eq!(load(&p), a);
+        let merged = patch(r#"{"wake_display":false,"hotkey":"F9"}"#).apply(&a);
+        assert_eq!(merged.hotkey, a.hotkey);
     }
 
     #[test]

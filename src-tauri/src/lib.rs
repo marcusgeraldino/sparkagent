@@ -6,6 +6,7 @@ mod display;
 mod engine;
 mod island;
 mod settings;
+mod shortcut;
 mod updater;
 mod vision;
 mod voice;
@@ -17,7 +18,7 @@ use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::ShortcutState;
 
 const OVERLAY: &str = "overlay";
 /// Segurar o atalho por mais que isso = falar; menos = toque (ver [`island::tap`]).
@@ -181,6 +182,16 @@ impl Hotkey {
         self.phase = Phase::Idle;
         self.ignore_release = self.down;
     }
+
+    /// O atalho mudou: o Released do antigo não chega mais. `true` = havia uma captura aberta por ele.
+    fn reset(&mut self) -> bool {
+        let talking = self.phase == Phase::Talking;
+        *self = Self {
+            generation: self.generation + 1,
+            ..Self::new()
+        };
+        talking
+    }
 }
 
 fn hotkey() -> std::sync::MutexGuard<'static, Hotkey> {
@@ -191,22 +202,11 @@ pub(crate) fn hotkey_invalidate() {
     hotkey().invalidate();
 }
 
-/// Ctrl e Espaço realmente pressionados agora? (fora do Windows: assume que sim).
-#[cfg(windows)]
-fn physically_held() -> bool {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetAsyncKeyState(vkey: i32) -> i16;
+pub(crate) fn hotkey_reset(app: &AppHandle) {
+    let talking = hotkey().reset();
+    if talking {
+        voice::cancel(app);
     }
-    const VK_CONTROL: i32 = 0x11;
-    const VK_SPACE: i32 = 0x20;
-    // SAFETY: função Win32 sem ponteiros; só lê o estado do teclado.
-    unsafe { GetAsyncKeyState(VK_CONTROL) < 0 && GetAsyncKeyState(VK_SPACE) < 0 }
-}
-
-#[cfg(not(windows))]
-fn physically_held() -> bool {
-    true
 }
 
 fn overlay(app: &AppHandle) -> Option<WebviewWindow> {
@@ -224,7 +224,8 @@ fn run_act(app: &AppHandle, act: Act) {
 fn on_hotkey(app: &AppHandle, state: ShortcutState) {
     match state {
         ShortcutState::Pressed => {
-            let (recovered, generation) = hotkey().press(Instant::now(), physically_held());
+            let (recovered, generation) =
+                hotkey().press(Instant::now(), shortcut::physically_held());
             run_act(app, recovered);
             let Some(generation) = generation else { return };
             if !voice::available(app) {
@@ -240,7 +241,7 @@ fn on_hotkey(app: &AppHandle, state: ShortcutState) {
                     return;
                 }
                 // Um Released perdido deixaria a captura abrir com a tecla já solta.
-                if !physically_held() {
+                if !shortcut::physically_held() {
                     hotkey().abort_start(generation);
                     return;
                 }
@@ -286,13 +287,8 @@ fn hide_overlay(app: AppHandle) {
 }
 
 fn build_tray(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
-    let open = MenuItem::with_id(
-        app,
-        "open",
-        "Abrir Spark  (Ctrl+Espaço)",
-        true,
-        None::<&str>,
-    )?;
+    let open = MenuItem::with_id(app, "open", shortcut::tray_text(), true, None::<&str>)?;
+    app.manage(shortcut::TrayOpen(open.clone()));
     let reset = MenuItem::with_id(app, "reset", "Nova conversa", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Sair", true, None::<&str>)?;
@@ -356,8 +352,6 @@ fn log_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let hotkey = Shortcut::new(Some(Modifiers::CONTROL), Code::Space);
-
     tauri::Builder::default()
         .plugin(log_plugin())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -367,19 +361,16 @@ pub fn run() {
         }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(move |app, shortcut, event| {
-                    if shortcut == &hotkey {
-                        on_hotkey(app, event.state());
+                .with_handler(|app, pressed, event| {
+                    let state = event.state();
+                    if *pressed == shortcut::current() && !shortcut::intercepted(app, state) {
+                        on_hotkey(app, state);
                     }
                 })
                 .build(),
         )
         .setup(move |app| {
             let tray_menu = build_tray(app.handle())?;
-            if let Err(e) = app.global_shortcut().register(hotkey) {
-                // Outro programa pode já usar o atalho; a bandeja continua funcionando.
-                log::warn!("não foi possível registrar Ctrl+Espaço: {e}");
-            }
             // Perder o foco recolhe a ilha, como um launcher (nunca com confirmação pendente).
             if let Some(win) = overlay(app.handle()) {
                 let w = win.clone();
@@ -398,7 +389,8 @@ pub fn run() {
             }
             engine::setup(app.handle())?;
             voice::setup(app.handle());
-            island::setup(app.handle()); // depois da voz, que carrega o settings.json
+            shortcut::setup(app.handle()); // depois da voz, que carrega o settings.json
+            island::setup(app.handle()); // idem
             display::setup(app.handle());
             vision::setup(app.handle(), voice::screen_vision_enabled(app.handle()));
             updater::setup(app.handle());
@@ -426,6 +418,9 @@ pub fn run() {
             voice::audio_in_use,
             voice::voice_options,
             voice::set_voice,
+            shortcut::hotkey_status,
+            shortcut::set_hotkey,
+            shortcut::hotkey_capture,
             updater::update_status,
             updater::update_check,
             updater::update_install,
@@ -462,6 +457,20 @@ mod hotkey_tests {
         let (_, g) = h.press(t0(), true);
         assert!(g.is_some());
         assert_eq!(h.release(), Act::Toggle);
+    }
+
+    #[test]
+    fn changing_the_hotkey_forgets_the_old_cycle() {
+        let mut h = Hotkey::new();
+        let now = t0();
+        let g = h.press(now, true).1.unwrap();
+        assert!(!h.reset(), "só apertado: nada a cancelar");
+        assert!(!h.hold_elapsed(g), "o segurar antigo não abre a captura");
+        assert_eq!(h.release(), Act::None);
+        let g = h.press(now, true).1.expect("o novo atalho vale na hora");
+        assert!(h.hold_elapsed(g));
+        assert_eq!(h.started(g), Started::Keep);
+        assert!(h.reset(), "havia captura aberta");
     }
 
     #[test]

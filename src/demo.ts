@@ -2,7 +2,7 @@
 // Exemplos: /?demo=listening   /?demo=panel&bg=light   /?demo=settings-audio   /?demo=rest&rest=line
 // Sequências com verificação (resultado em window.__seq): /?demo=seq-download, seq-settings, seq-confirm,
 // seq-transition, seq-error, seq-duplicates, seq-idle-error, seq-privacy, seq-persistent, seq-appearance,
-// seq-clip, seq-card, seq-source, seq-side. `maxh=400` simula uma área útil baixa.
+// seq-clip, seq-card, seq-source, seq-side, seq-hotkey. `maxh=400` simula uma área útil baixa.
 // Este módulo só é importado dentro de `if (import.meta.env.DEV)` em main.ts e não entra no build.
 import type { Appearance, RestMode } from "./island.js";
 import * as island from "./island-view.js";
@@ -53,6 +53,8 @@ let voiceOptions = [
   { id: "tts-pt-cadu", name: "Cadu", description: "Masculina.", size_mb: 67, installed: true, current: false },
   { id: "tts-pt-jeff", name: "Jeff", description: "Masculina.", size_mb: 67, installed: false, current: false },
 ];
+
+let hotkey = { label: "Ctrl+Espaço", is_default: true, registered: params.get("hotkey") !== "taken" };
 
 const withUpdate = params.get("update") === "1";
 const updateStatus = {
@@ -163,6 +165,14 @@ const commands: Record<string, Handler> = {
   set_voice: (a) => {
     voiceOptions = voiceOptions.map((v) => ({ ...v, current: v.id === a.id, installed: v.installed || v.id === a.id }));
     return null;
+  },
+  hotkey_status: () => ({ ...hotkey }),
+  hotkey_capture: () => null,
+  set_hotkey: (a) => {
+    const text = a.hotkey as string | null;
+    if (text === "control+KeyC") throw "Ctrl+C já tem uso em quase todos os programas. Escolha outra."; // como o núcleo
+    hotkey = { label: text ?? "Ctrl+Espaço", is_default: text === null, registered: true };
+    return { ...hotkey };
   },
   update_status: () => updateStatus,
   update_check: () => ({ ...updateStatus, up_to_date: true }),
@@ -344,6 +354,42 @@ async function seqSettings(): Promise<void> {
   release("get_settings");
   await sleep(200);
   check("leitura antiga descartada após gravação", box.checked && settings.screen_vision);
+}
+
+async function seqHotkey(): Promise<void> {
+  emit("spark://overlay-shown", { reason: "text" });
+  await sleep(200);
+  openSettings("shortcuts");
+  await sleep(200);
+  const btn = $<HTMLButtonElement>("hotkey-change");
+  const key = (type: string, init: KeyboardEventInit): boolean =>
+    btn.dispatchEvent(new KeyboardEvent(type, { bubbles: true, cancelable: true, ...init }));
+  const press = async (init: KeyboardEventInit): Promise<void> => {
+    btn.focus();
+    btn.click();
+    key("keydown", { key: "Control", ctrlKey: true });
+    key("keydown", init);
+    key("keyup", init);
+    await sleep(100);
+  };
+  await press({ key: "k", code: "KeyK", keyCode: 75, ctrlKey: true, altKey: true } as KeyboardEventInit);
+  check("atalho: envia a combinação", last(calls("set_hotkey"))?.hotkey === "control+alt+KeyK", calls("set_hotkey"));
+  check("atalho: a dica da conversa acompanha", document.querySelector("[data-hotkey]")?.textContent === hotkey.label);
+  check("atalho: a captura termina", last(calls("hotkey_capture"))?.active === false);
+  await press({ key: "c", code: "KeyC", keyCode: 67, ctrlKey: true } as KeyboardEventInit);
+  check("atalho recusado: mostra o motivo e mantém o atual", !$("hotkey-row-status").hidden && btn.textContent === hotkey.label, btn.textContent);
+  const sent = calls("set_hotkey").length;
+  btn.click();
+  key("keydown", { key: "Escape", code: "Escape" });
+  await sleep(100);
+  check("atalho: Esc cancela sem fechar a página", calls("set_hotkey").length === sent && !$("page-shortcuts").hidden && !$("settings").hidden);
+  btn.click();
+  emit("spark://hotkey-pressed", null);
+  await sleep(100);
+  check("atalho: apertar o atual mantém", calls("set_hotkey").length === sent && btn.textContent === hotkey.label);
+  $("hotkey-reset").click();
+  await sleep(100);
+  check("atalho: restaura o padrão", hotkey.is_default && $<HTMLButtonElement>("hotkey-reset").disabled);
 }
 
 async function seqConfirm(): Promise<void> {
@@ -1116,6 +1162,7 @@ const SEQUENCES: Record<string, () => Promise<void>> = {
   "seq-card": seqCard,
   "seq-source": seqSource,
   "seq-side": seqSide,
+  "seq-hotkey": seqHotkey,
   "seq-voices": seqVoices,
 };
 

@@ -78,6 +78,9 @@
               <button type="button" role="tab" class="nav-item" id="tab-vision" title="Visão" aria-label="Visão" aria-controls="page-vision" aria-selected="false" tabindex="-1">
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 10s3-5 8-5 8 5 8 5-3 5-8 5-8-5-8-5z"/><circle cx="10" cy="10" r="2.300"/></svg><span>Visão</span>
               </button>
+              <button type="button" role="tab" class="nav-item" id="tab-shortcuts" title="Atalhos" aria-label="Atalhos" aria-controls="page-shortcuts" aria-selected="false" tabindex="-1">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="5" width="16" height="10" rx="2"/><path d="M5.500 8.500h.01M8.500 8.500h.01M11.500 8.500h.01M14.500 8.500h.01M6.500 12h7"/></svg><span>Atalhos</span>
+              </button>
               <button type="button" role="tab" class="nav-item" id="tab-updates" title="Atualizações" aria-label="Atualizações" aria-controls="page-updates" aria-selected="false" tabindex="-1">
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16 8a6.300 6.300 0 0 0-11.500-1.500M4 12a6.300 6.300 0 0 0 11.500 1.500M4.500 3v3.500H8M15.500 17v-3.500H12"/></svg><span>Atualizações</span>
               </button>
@@ -102,7 +105,7 @@
               <section class="answer" id="answer" tabindex="0" aria-label="Conversa">
                 <div class="empty" id="empty">
                   <p class="empty-title">Como posso ajudar?</p>
-                  <p class="empty-sub">Digite ou segure Ctrl+Espaço para falar.</p>
+                  <p class="empty-sub">Digite ou segure <span data-hotkey>Ctrl+Espaço</span> para falar.</p>
                 </div>
                 <div class="turn" id="turn" hidden>
                   <div class="question" id="question"></div>
@@ -212,6 +215,23 @@
                       <p class="row-status" id="screen-vision-status" role="status" hidden></p>
                     </div>
                     <div class="row-control"><input type="checkbox" role="switch" class="switch" id="screen-vision" aria-describedby="screen-vision-help" /></div>
+                  </div>
+                </section>
+
+                <section class="page" role="tabpanel" id="page-shortcuts" aria-labelledby="tab-shortcuts" tabindex="-1" hidden>
+                  <div class="card row">
+                    <div class="row-text">
+                      <h3 class="row-title" id="hotkey-title">Chamar o Spark</h3>
+                      <p class="row-help" id="hotkey-help">Toque para abrir ou fechar. Segure para falar. Funciona em qualquer programa.</p>
+                      <p class="row-status" id="hotkey-row-status" role="status" hidden></p>
+                    </div>
+                    <div class="row-control">
+                      <button type="button" class="btn hotkey" id="hotkey-change" aria-describedby="hotkey-help" title="Trocar o atalho">Ctrl+Espaço</button>
+                    </div>
+                  </div>
+                  <div class="page-foot">
+                    <p class="inuse">Clique no atalho e aperte a nova combinação, com Ctrl ou Alt, ou uma tecla de F1 a F24. Esc cancela.</p>
+                    <button type="button" class="btn" id="hotkey-reset">Restaurar padrão</button>
                   </div>
                 </section>
 

@@ -1323,6 +1323,13 @@ input[type="range"]:disabled {
 .voice-list .voice-current:focus {
   outline: none;
 }
+.btn.hotkey {
+  min-width: 120px;
+}
+.btn.hotkey.capturing {
+  border-color: var(--accent);
+  color: var(--accent-2);
+}
 .page-foot {
   display: flex;
   align-items: center;

@@ -11,7 +11,7 @@ acento azul e o mascote Nodal.
 | `rest` | nada acontecendo | conforme `rest_mode` | nunca |
 | `active` | ouvindo, transcrevendo, pensando, ferramenta, falando, baixando voz, erro | mascote + sinal visual do estado; sem transcrição | nunca |
 | `peek` | mouse parado sobre a ilha (~250 ms) | última pergunta e resposta, botão parar | nunca |
-| `panel` | clique, toque em Ctrl+Espaço, bandeja | menu lateral fixo (Conversa, Aparência, Áudio, Visão, Atualizações) e a página escolhida | sim |
+| `panel` | clique, toque em Ctrl+Espaço, bandeja | menu lateral fixo (Conversa, Aparência, Áudio, Voz, Visão, Atalhos, Atualizações) e a página escolhida | sim |
 | `confirm` | `spark://confirm` | cartão de confirmação; tem prioridade sobre todas as outras. Se o painel já estava aberto, aparece dentro dele; abrir o painel depois não move o cartão | sim |
 
 - A transcrição da fala e a resposta **não** aparecem sozinhas: só em `peek` e `panel`. Exceções que sempre aparecem:
@@ -105,7 +105,7 @@ então chama. Assim nada é cortado e fora da ilha os cliques passam para o app 
 - Só `panel` e `confirm` tomam o foco. `rest`, `active` e `peek` aparecem sem ativar a janela nem tirar o foco do app
   atual; clicar ou arrastar neles também não ativa (`WS_EX_NOACTIVATE`). Para abrir o painel a partir deles, chame
   `island_open`. Entrar em qualquer um deles sem confirmação pendente devolve o foco, se a ilha o tem.
-- Atalho Ctrl+Espaço, toque: com voz ativa, cancela a voz; com painel aberto, recolhe; senão abre o painel. Segurar
+- Atalho (Ctrl+Espaço por padrão; muda na página Atalhos), toque: com voz ativa, cancela a voz; com painel aberto, recolhe; senão abre o painel. Segurar
   continua sendo falar. (Sem foco, o Esc não chega à ilha; o atalho e o botão parar fazem esse papel.)
 - Perder o foco recolhe o painel para `rest`, exceto com confirmação pendente. Um aviso atrasado, que chega com a ilha já de volta
   à frente, é ignorado.

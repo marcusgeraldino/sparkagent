@@ -88,6 +88,7 @@ enquanto isso. Se o download falhar, ele tenta de novo na próxima abertura.
 | Falar | **Segure Ctrl+Espaço** e solte ao terminar, ou diga **"Spark"** e depois a pergunta, ou clique no microfone |
 | Cancelar a escuta/fala | Diga "Spark" de novo, ou **Esc** |
 | Confirmar uma ação | Botões do overlay / teclado, ou diga "sim", "pode", "confirma"… Qualquer outra resposta nega |
+| Trocar o atalho | *Atalhos*, no menu do painel: clique no atalho e aperte a nova combinação |
 | Encerrar a conversa | Diga "tchau" ou "pode parar" |
 
 O ícone na bandeja do sistema mantém o Spark rodando em segundo plano.
@@ -104,8 +105,8 @@ desligar a proteção.
 Tudo em `%APPDATA%\com.spark.assistant` (normalmente `C:\Users\<você>\AppData\Roaming\com.spark.assistant`):
 
 - `config.json` (opcional): modelo (`"model": "haiku"`), caminho do Claude (`"claude_path"`), `confirmar_acoes`, etc.
-- `settings.json`: dispositivos de áudio e atualizações (`{ "output_device": null, "input_device": null, "voice": null, "wake_display": true, "screen_vision": false, "auto_update_check": true, "auto_update_install": false }`;
-  `null` = acompanhar o padrão do Windows; `wake_display` = acordar o monitor quando você chama o Spark, útil quando o som sai
+- `settings.json`: dispositivos de áudio, atalho e atualizações (`{ "output_device": null, "input_device": null, "voice": null, "hotkey": null, "wake_display": true, "screen_vision": false, "auto_update_check": true, "auto_update_install": false }`;
+  `null` = o padrão (nos dispositivos, o do Windows; no atalho, Ctrl+Espaço); `wake_display` = acordar o monitor quando você chama o Spark, útil quando o som sai
   pelo monitor e ele desliga sozinho; `auto_update_check`/`auto_update_install` = as duas opções de *Atualizações*). Normalmente mudado pela interface; apague o arquivo para voltar ao padrão.
 - `models\`: modelos de voz (~740 MB, mais ~80 MB por voz extra, em `tts-pt-*`). **Para liberar o espaço, apague essa pasta**; o Spark baixa de novo se precisar.
 

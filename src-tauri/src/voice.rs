@@ -1048,6 +1048,15 @@ pub fn island_settings(app: &AppHandle) -> (Appearance, Option<Point>) {
     })
 }
 
+/// O atalho global salvo (`null` = o padrão).
+pub fn saved_hotkey(app: &AppHandle) -> Option<String> {
+    hub(app).and_then(|h| lock(&h.settings).hotkey.clone())
+}
+
+pub fn save_hotkey(app: &AppHandle, hotkey: Option<String>) -> Result<(), String> {
+    change_settings(app, |s| s.hotkey = hotkey)
+}
+
 pub fn save_appearance(app: &AppHandle, appearance: Appearance) -> Result<(), String> {
     change_settings(app, |s| s.appearance = appearance)
 }
