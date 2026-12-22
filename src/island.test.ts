@@ -14,7 +14,22 @@ import {
   type ShapeInputs,
   type Size,
 } from "./island.ts";
-import { applyModelEvent, errorKey, isIdleVoiceError, isNewTurn, reconcileDeadline, type ModelEvent } from "./state.ts";
+import {
+  applyModelEvent,
+  errorKey,
+  indicator,
+  indicatorReason,
+  initialRead,
+  isFreshRead,
+  isIdleOutputError,
+  isNewTurn,
+  isStaleConfirm,
+  queueWrite,
+  reconcileDeadline,
+  withPending,
+  type IndicatorInput,
+  type ModelEvent,
+} from "./state.ts";
 
 let failures = 0;
 function eq(name: string, got: unknown, want: unknown): void {
@@ -102,11 +117,60 @@ eq("turno repetido ou encerrado", isNewTurn(7, 7), false);
 eq("reenvio não amplia o prazo", reconcileDeadline(1000, 500, 30000), 1000);
 eq("reenvio pode encurtar", reconcileDeadline(1000, 500, 200), 700);
 
-// Erro de voz sem ninguém usando (saída de áudio some com o monitor em descanso)
-eq("erro parado não abre a cápsula", isIdleVoiceError("idle", false), true);
-eq("erro durante o uso aparece", isIdleVoiceError("speaking", true), false);
-eq("erro na carga (download) aparece", isIdleVoiceError("loading", false), false);
-eq("erro já presente ao abrir aparece", isIdleVoiceError(undefined, false), false);
+// Só a perda da saída de áudio sem uso fica quieta (N3)
+eq("saída perdida em repouso não abre a cápsula", isIdleOutputError("output", "idle", false), true);
+eq("saída perdida durante o uso aparece", isIdleOutputError("output", "speaking", true), false);
+eq("saída perdida na carga aparece", isIdleOutputError("output", "loading", false), false);
+eq("microfone em repouso aparece", isIdleOutputError("input", "idle", false), false);
+eq("origem desconhecida aparece", isIdleOutputError(undefined, "idle", false), false);
+
+// N1: desligar a Visão passa na frente; a tela mostra o confirmado mais o que está a caminho
+type S = { wake: boolean; vision: boolean };
+const wake = { field: "wake" as const, patch: { wake: false } };
+const off = { field: "vision" as const, patch: { vision: false } };
+const on = { field: "vision" as const, patch: { vision: true } };
+eq("desligar passa na frente", queueWrite<S, typeof wake | typeof off>([wake], off, true).map((w) => w.field), ["vision", "wake"]);
+eq("ligar espera a vez", queueWrite<S, typeof wake | typeof on>([wake], on, false).map((w) => w.field), ["wake", "vision"]);
+eq("o mesmo campo só espera uma vez", queueWrite<S, typeof off | typeof on>([on], off, true), [off]);
+eq("pendências por cima do confirmado", withPending<S>({ wake: true, vision: true }, [off, wake]), { wake: false, vision: false });
+eq("sem pendência, o confirmado", withPending<S>({ wake: true, vision: true }, []), { wake: true, vision: true });
+
+// N2: gravação feita durante a espera ou a leitura invalida a resposta
+eq("leitura sem gravação no meio vale", isFreshRead(3, 3), true);
+eq("gravação no meio invalida", isFreshRead(3, 4), false);
+
+// N4 e N5: prioridade do indicador
+const calm: IndicatorInput = {
+  errorMsg: null,
+  confirm: false,
+  engine: { state: "ready", model: "m", detail: null },
+  voice: { state: "error", detail: "sem microfone" },
+  turnActive: false,
+  tool: null,
+  voiceNotice: false,
+};
+eq("erro persistente de voz aparece parado", indicator(calm).title, "sem microfone");
+eq("não esconde o turno", indicator({ ...calm, turnActive: true }).kind, "thinking");
+eq("não esconde a ferramenta", indicator({ ...calm, turnActive: true, tool: "WebSearch" }).kind, "tool");
+eq("aviso novo aparece mesmo com turno", indicator({ ...calm, turnActive: true, voiceNotice: true }).kind, "error");
+eq("sem o erro de voz sobra o estado normal", indicator(calm, true).kind, "ready");
+eq(
+  "motor indisponível leva o motivo",
+  indicatorReason(indicator({ ...calm, engine: { state: "unavailable", model: "", detail: "claude não encontrado" } })),
+  "claude não encontrado",
+);
+eq("aviso de ferramentas leva o texto", indicatorReason(indicator({ ...calm, voice: { state: "idle", detail: null }, engine: { state: "ready", model: "m", detail: null, warning: "sem spark-mcp" } })), "sem spark-mcp");
+
+// N6: leitura inicial da aparência contra uma edição
+eq("sem edição, aplica", initialRead(false, false, false), "apply");
+eq("edição gravando: só guarda", initialRead(true, false, true), "remember");
+eq("edição que falhou: volta ao real", initialRead(true, false, false), "apply");
+eq("edição já salva: descarta", initialRead(true, true, false), "ignore");
+
+// R2: duplicata atrasada de um pedido anterior
+eq("id menor que o encerrado é descartado", isStaleConfirm(4, 7), true);
+eq("o próprio encerrado também", isStaleConfirm(7, 7), true);
+eq("pedido novo passa", isStaleConfirm(8, 7), false);
 
 // Erro repetido (achado 6)
 eq("mesma mensagem, nova ocorrência", errorKey(1, "x") !== errorKey(2, "x"), true);

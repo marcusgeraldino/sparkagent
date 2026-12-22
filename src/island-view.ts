@@ -26,6 +26,8 @@ import {
 } from "./island.js";
 
 const SIZE_MS = 300; // igual a --t-size no CSS
+// Recorte do cartão recusado ou com falha: novas tentativas, com este intervalo entre elas.
+const CARD_RETRY_MS = [150, 400, 900];
 const PRESENT_MS = 500; // teto para a entrada do cartão (atraso + esmaecimento do CSS)
 const FADE_MS = 160; // tempo até esconder a camada que saiu
 
@@ -82,6 +84,10 @@ let panelOpen = false;
 let confirmOn = false;
 let confirmId: number | null = null; // pedido pendente no cartão (null na linha de resultado)
 let presentingId: number | null = null;
+let cardApplied: number | null = null; // pedido cujo cartão o núcleo já recortou
+let cardTries = 0; // pedidos de recorte do cartão atual
+let cardTimer: number | undefined;
+let requestNo = 0; // número do último island_layout pedido
 let savedFocus: HTMLElement | null = null; // foco do painel antes do cartão
 let restoreFocus = false;
 let hoverOn = false;
@@ -139,7 +145,8 @@ export function setSignal(signal: Signal | null, key = ""): void {
       schedule("error", errorUntil);
     }
   } else {
-    errorKey = null;
+    // Outra atividade no meio não renova o mesmo erro; só a volta ao normal.
+    if (signal === null) errorKey = null;
   }
   rawSignal = signal;
   recompute();
@@ -162,6 +169,9 @@ export function setConfirm(on: boolean, id: number | null = null): void {
     hoverOn = false;
   }
   if (id !== confirmId) {
+    cardTries = 0;
+    clearTimeout(cardTimer);
+    cardTimer = undefined;
     forceLayout = true;
     targetKey = "";
   }
@@ -216,6 +226,7 @@ export function collapse(): void {
 export function setRestMode(a: Appearance): void {
   restMode = a.rest_mode;
   rootEl.style.setProperty("--mascot-opacity", String(a.mascot_opacity));
+  cardTries = 0; // origem ou área novas: o cartão ganha outras tentativas
   forceLayout = true;
   targetKey = "";
   recompute();
@@ -393,8 +404,10 @@ function applyOrigin(l: Layout): void {
   islandEl.style.transition = "";
 }
 
-// O pedido falhou ou não foi aplicado: a próxima atualização tenta de novo (sem temporizador).
-function forgetRequest(): void {
+// O pedido falhou ou não foi aplicado: a próxima atualização tenta de novo. Só vale para o último pedido:
+// a recusa de um antigo não apaga o registro de um que já está a caminho.
+function forgetRequest(no: number): void {
+  if (no !== requestNo) return;
   lastWindow = appliedWindow;
   sentShape = null;
   targetKey = "";
@@ -405,6 +418,8 @@ function callLayout(s: Shape, size: Size): Promise<void> {
   lastWindow = size;
   sentShape = s;
   const id = s === "confirm" ? confirmId : null;
+  if (id !== null) cardTries++;
+  const no = ++requestNo;
   zoneEl.style.width = `${size.w}px`;
   zoneEl.style.height = `${size.h}px`;
   const p = layoutChain
@@ -412,19 +427,39 @@ function callLayout(s: Shape, size: Size): Promise<void> {
     .then(
       (l) => {
         const n = normalizeLayout(l);
-        if (n === null) return;
+        if (n === null) {
+          forgetRequest(no);
+          return;
+        }
         applyOrigin(n);
         applyArea(n);
-        if (n.applied === false) forgetRequest();
-        else appliedWindow = size;
+        if (n.applied === false) {
+          forgetRequest(no);
+          return;
+        }
+        appliedWindow = size;
+        if (id !== null) cardApplied = id;
       },
       (err: unknown) => {
         console.error("island_layout falhou:", err);
-        forgetRequest();
+        forgetRequest(no);
       },
     );
   layoutChain = p;
   return p;
+}
+
+// O cartão pendente ainda não foi recortado: tenta de novo um número limitado de vezes. Enquanto isso os
+// botões seguem travados; Esc continua recusando.
+function retryCard(): void {
+  if (cardTimer !== undefined || cardTries > CARD_RETRY_MS.length) return;
+  cardTimer = window.setTimeout(() => {
+    cardTimer = undefined;
+    if (!confirmOn || confirmId === null || cardApplied === confirmId) return;
+    forceLayout = true;
+    targetKey = "";
+    recompute();
+  }, CARD_RETRY_MS[Math.max(0, cardTries - 1)]);
 }
 
 function applyVisual(s: Shape, g: Geometry, signal: Signal | null): void {
@@ -466,7 +501,7 @@ function applyVisual(s: Shape, g: Geometry, signal: Signal | null): void {
 async function present(id: number): Promise<void> {
   await settled(layers.confirm, ["opacity"], PRESENT_MS);
   await settled(islandEl, SIZE_PROPS, PRESENT_MS);
-  if (confirmId === id && shape === "confirm") hooks.onConfirmShown?.(id);
+  if (confirmId === id && shape === "confirm" && cardApplied === id) hooks.onConfirmShown?.(id);
 }
 
 function focusPanel(): void {
@@ -535,19 +570,24 @@ async function transition(): Promise<void> {
   // Mesmo tamanho, mas forma ou pedido novo: o núcleo precisa saber.
   if (plan.grow === null && plan.shrink === null && (forceLayout || s !== sentShape)) plan.grow = win;
   forceLayout = false;
-  if (plan.grow !== null) void callLayout(s, plan.grow);
+  // Cartão recusado até o fim das tentativas: não insiste a cada atualização.
+  const gaveUp = s === "confirm" && confirmId !== null && cardApplied !== confirmId && cardTries > CARD_RETRY_MS.length;
+  if (plan.grow !== null && !gaveUp) void callLayout(s, plan.grow);
   // Espera também um crescimento pedido por uma sequência anterior e ainda em voo.
   await layoutChain;
   if (mine !== seq) return;
   applyVisual(s, g, signal);
   if (s === "panel") focusPanel();
-  if (s === "confirm" && confirmId !== null && presentingId !== confirmId) {
-    presentingId = confirmId;
-    void present(confirmId);
+  if (s === "confirm" && confirmId !== null) {
+    if (cardApplied !== confirmId) retryCard();
+    else if (presentingId !== confirmId) {
+      presentingId = confirmId;
+      void present(confirmId);
+    }
   }
   await settled(islandEl, SIZE_PROPS, SIZE_MS + 80);
   if (mine !== seq) return;
-  if (plan.shrink !== null) {
+  if (plan.shrink !== null && !gaveUp) {
     await callLayout(s, plan.shrink);
     if (mine !== seq) return;
   }

@@ -19,20 +19,136 @@ export function isNewTurn(turnId: number, floorTurnId: number): boolean {
   return turnId > floorTurnId;
 }
 
+// ---- confirmação ----
+
+// Os ids crescem: um pedido até o maior já encerrado é duplicata atrasada.
+export function isStaleConfirm(id: number, maxEndedId: number): boolean {
+  return id <= maxEndedId;
+}
+
 // Reenvio do mesmo pedido de confirmação: o prazo pode encurtar, nunca aumentar.
 export function reconcileDeadline(deadline: number, now: number, expiraMs: number): number {
   return Math.min(deadline, now + expiraMs);
 }
 
-// Chave do erro transitório: a mesma mensagem numa nova ocorrência ganha outros 6 s.
-/**
- * Erro de voz sem ninguém usando o Spark (ex.: a saída de áudio some quando o monitor descansa): não abre
- * a cápsula, fica no peek e no painel. Na carga (`loading`: download, inicialização) sempre aparece.
- */
-export function isIdleVoiceError(previous: string | undefined, inUse: boolean): boolean {
-  return previous !== undefined && previous !== "loading" && !inUse;
+// ---- indicador ----
+
+export type EngineState = "starting" | "ready" | "busy" | "error" | "unavailable";
+export type EngineStatus = { state: EngineState; model: string; detail: string | null; warning?: string | null };
+
+export type VoiceState = "loading" | "idle" | "listening" | "transcribing" | "speaking" | "off" | "error";
+// `conversation`: há sessão de voz em andamento, mesmo em "idle" (esperando o modelo ou na pausa).
+// `error_source`: com `state: "error"`, de onde veio ("output" = saída de áudio, "input" = microfone).
+export type VoiceStatus = {
+  state: VoiceState;
+  detail: string | null;
+  conversation?: boolean;
+  error_source?: "input" | "output" | null;
+};
+
+export type Kind =
+  | "starting"
+  | "ready"
+  | "thinking"
+  | "tool"
+  | "error"
+  | "unavailable"
+  | "listening"
+  | "transcribing"
+  | "speaking"
+  | "confirm";
+
+export interface Indicator {
+  kind: Kind;
+  label: string;
+  title: string;
 }
 
+export interface IndicatorInput {
+  errorMsg: string | null;
+  confirm: boolean;
+  engine: EngineStatus | null;
+  voice: VoiceStatus;
+  turnActive: boolean;
+  tool: string | null;
+  voiceNotice: boolean; // o erro de voz ainda é um aviso novo (senão é só indisponibilidade)
+}
+
+function ind(kind: Kind, label: string, title = ""): Indicator {
+  return { kind, label, title };
+}
+
+// Prioridade: erro novo > ouvindo > transcrevendo > motor fora > aviso de voz > confirmação > ferramenta >
+// pensando > falando > voz indisponível > pronto. `skipVoiceError`: o que se veria sem o erro de voz.
+export function indicator(s: IndicatorInput, skipVoiceError = false): Indicator {
+  const e = s.engine;
+  const v = s.voice;
+  const voiceError = v.state === "error" && !skipVoiceError ? ind("error", "erro", v.detail ?? "") : null;
+  if (s.errorMsg !== null) return ind("error", "erro", s.errorMsg);
+  if (!s.confirm && v.state === "listening") return ind("listening", "ouvindo");
+  if (!s.confirm && v.state === "transcribing") return ind("transcribing", "transcrevendo");
+  if (e?.state === "unavailable") return ind("unavailable", e.detail ?? "indisponível", e.detail ?? "");
+  if (e?.state === "error") return ind("error", "erro", e.detail ?? "");
+  if (voiceError !== null && s.voiceNotice) return voiceError;
+  if (s.confirm) return ind("confirm", "aguardando confirmação");
+  if (s.turnActive) {
+    if (s.tool !== null) return ind("tool", s.tool === "ver_tela" ? "vendo a sua tela" : `usando ferramenta ${s.tool}`);
+    return ind("thinking", "pensando");
+  }
+  if (v.state === "speaking") return ind("speaking", "falando");
+  if (e?.state === "busy") return ind("thinking", "pensando");
+  if (voiceError !== null) return voiceError;
+  if (e?.state === "ready" && e.warning) return ind("unavailable", "sem ferramentas", e.warning);
+  if (e?.state === "ready") return ind("ready", "pronto");
+  return ind("starting", "iniciando");
+}
+
+// O motivo escrito na cápsula e no peek.
+export function indicatorReason(i: Indicator): string {
+  return i.kind === "error" || i.kind === "unavailable" ? i.title || i.label : "";
+}
+
+/**
+ * Perda da saída de áudio sem ninguém usando o Spark (o monitor descansou): não abre a cápsula. Qualquer
+ * outro erro aparece, inclusive microfone e origem desconhecida, e os da carga.
+ */
+export function isIdleOutputError(
+  source: VoiceStatus["error_source"],
+  previous: VoiceState | undefined,
+  inUse: boolean,
+): boolean {
+  return source === "output" && previous !== undefined && previous !== "loading" && !inUse;
+}
+
+// Chave do erro transitório: a mesma mensagem numa nova ocorrência ganha outros 6 s.
 export function errorKey(seq: number, text: string): string {
   return `${seq}:${text}`;
+}
+
+// ---- gravações das configurações ----
+
+export type Write<S> = { field: keyof S; patch: Partial<S> };
+
+// Uma gravação nova do mesmo campo substitui a que ainda esperava. `first`: passa na frente das outras.
+export function queueWrite<S, W extends Write<S>>(queue: W[], write: W, first: boolean): W[] {
+  const rest = queue.filter((w) => w.field !== write.field);
+  return first ? [write, ...rest] : [...rest, write];
+}
+
+// O que a tela mostra: o confirmado pelo núcleo mais o que ainda está a caminho, em ordem.
+export function withPending<S>(confirmed: S, writes: Write<S>[]): S {
+  return writes.reduce<S>((s, w) => ({ ...s, ...w.patch }), confirmed);
+}
+
+// Uma leitura só vale se nada foi gravado desde que ela foi pedida (inclusive durante a espera da fila).
+export function isFreshRead(genAtRequest: number, genNow: number): boolean {
+  return genAtRequest === genNow;
+}
+
+// ---- aparência ----
+
+// O que fazer com a leitura inicial: aplicar, só guardar como valor do núcleo, ou descartar.
+export function initialRead(edited: boolean, saved: boolean, saving: boolean): "apply" | "remember" | "ignore" {
+  if (saved) return "ignore";
+  return edited && saving ? "remember" : "apply";
 }

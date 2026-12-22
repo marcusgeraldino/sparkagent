@@ -4,9 +4,24 @@ import { listen } from "@tauri-apps/api/event";
 import { initNodal } from "./nodal-renderer.js";
 import nodalSvg from "./nodal.svg?raw";
 import { initAppearance } from "./appearance.js";
-import { signalFromKind } from "./island.js";
+import { ERROR_MS, signalFromKind } from "./island.js";
 import * as island from "./island-view.js";
-import { type ModelEvent, applyModelEvent, errorKey, isIdleVoiceError, isNewTurn, reconcileDeadline } from "./state.js";
+import {
+  type EngineStatus,
+  type Indicator,
+  type Kind,
+  type ModelEvent,
+  type VoiceState,
+  type VoiceStatus,
+  applyModelEvent,
+  errorKey,
+  indicator,
+  indicatorReason,
+  isIdleOutputError,
+  isNewTurn,
+  isStaleConfirm,
+  reconcileDeadline,
+} from "./state.js";
 import {
   type AudioInUse,
   closeSettings,
@@ -17,14 +32,7 @@ import {
 } from "./settings.js";
 import { initUpdates } from "./updates.js";
 
-// Contrato com o núcleo: ver docs/ARCHITECTURE.md.
-type EngineState = "starting" | "ready" | "busy" | "error" | "unavailable";
-type EngineStatus = { state: EngineState; model: string; detail: string | null; warning?: string | null };
-
-type VoiceState = "loading" | "idle" | "listening" | "transcribing" | "speaking" | "off" | "error";
-// `conversation`: há sessão de voz em andamento, mesmo em "idle" (esperando o modelo ou na pausa).
-type VoiceStatus = { state: VoiceState; detail: string | null; conversation?: boolean };
-
+// Contrato com o núcleo: ver docs/ARCHITECTURE.md (EngineStatus e VoiceStatus estão em state.ts).
 type DeltaEvent = { turn_id: number; text: string };
 type ToolEvent = { turn_id: number; name: string };
 type DoneEvent = { turn_id: number; text: string; duration_ms: number };
@@ -47,23 +55,6 @@ type ConfirmEndEvent = {
   aprovado: boolean;
   motivo: "usuario" | "voz" | "tempo" | "cancelado";
 };
-
-type Kind =
-  | "starting"
-  | "ready"
-  | "thinking"
-  | "tool"
-  | "error"
-  | "unavailable"
-  | "listening"
-  | "transcribing"
-  | "speaking"
-  | "confirm";
-interface Indicator {
-  kind: Kind;
-  label: string;
-  title: string;
-}
 
 const TOOL_PREFIX_RE = /^mcp__spark__/;
 const MAX_BUFFERED = 200;
@@ -132,17 +123,19 @@ const confirmBarEl = el<HTMLElement>("confirm-bar");
 const confirmTimeEl = el<HTMLElement>("confirm-time");
 const confirmNoBtn = el<HTMLButtonElement>("confirm-no");
 const confirmOkBtn = el<HTMLButtonElement>("confirm-ok");
+const confirmBlockedEl = el<HTMLElement>("confirm-blocked");
 const confirmResultEl = el<HTMLElement>("confirm-result");
 const appearanceQuickEl = el<HTMLElement>("appearance-quick");
 
 const CONFIRM_LOCK_MS = 700; // Enter e os botões só depois disso (evita confirmar digitando em outro app)
 const CONFIRM_RESULT_MS = 2000; // tempo em que a linha de resultado fica visível
+const BLOCKED_HELD = "Solte o Enter para liberar Confirmar.";
+const BLOCKED_AWAY = "Confirmar bloqueado: pressione Shift+Tab e depois Enter.";
 
 interface Session {
   engine: EngineStatus | null;
   voice: VoiceStatus | null;
   voiceRejected: string | null; // comando de voz rejeitado: voz mostrada como indisponível
-  quietVoiceError: boolean; // erro de voz que chegou sem uso: não abre a cápsula
   models: Map<string, ModelEvent>; // downloads de modelos em andamento (done = false)
   turnActive: boolean; // true desde o envio (ou voice-turn) até done/error
   turnId: number | null; // null enquanto o turno é desconhecido
@@ -171,7 +164,6 @@ const session: Session = {
   engine: null,
   voice: null,
   voiceRejected: null,
-  quietVoiceError: false,
   models: new Map(),
   turnActive: false,
   turnId: null,
@@ -214,10 +206,6 @@ function errorText(err: unknown): string {
   return String(err);
 }
 
-function ind(kind: Kind, label: string, title = ""): Indicator {
-  return { kind, label, title };
-}
-
 // Estado de voz efetivo: uma rejeição de comando de voz vale como "off" até chegar outro evento.
 function voiceView(): VoiceStatus {
   if (session.voiceRejected !== null) return { state: "off", detail: session.voiceRejected };
@@ -228,7 +216,7 @@ function isVoiceBusy(state: VoiceState): boolean {
   return state === "listening" || state === "transcribing" || state === "speaking";
 }
 
-// Uma ação da pessoa conta como uso por alguns segundos (ver isIdleVoiceError).
+// Uma ação da pessoa conta como uso por alguns segundos (ver isIdleOutputError).
 const RECENT_ACTION_MS = 10_000;
 let lastActionAt = -RECENT_ACTION_MS;
 const markAction = (): void => {
@@ -236,28 +224,59 @@ const markAction = (): void => {
 };
 for (const type of ["pointerdown", "keydown"]) document.addEventListener(type, markAction, { capture: true });
 
-// Prioridade: erro novo > confirmação > ouvindo > transcrevendo > erro persistente > ferramenta > pensando >
-// falando > pronto. Um erro de turno antigo é descartado quando uma escuta começa.
-// `skipVoiceError`: o que a cápsula mostraria sem o erro de voz (para o erro que chegou sem uso).
-function indicator(skipVoiceError = false): Indicator {
-  const e = session.engine;
-  const v = voiceView();
-  if (session.errorMsg !== null) return ind("error", "erro", session.errorMsg);
-  if (session.confirm === null && v.state === "listening") return ind("listening", "ouvindo");
-  if (session.confirm === null && v.state === "transcribing") return ind("transcribing", "transcrevendo");
-  if (e?.state === "unavailable") return ind("unavailable", e.detail ?? "indisponível", e.detail ?? "");
-  if (e?.state === "error") return ind("error", "erro", e.detail ?? "");
-  if (v.state === "error" && !skipVoiceError) return ind("error", "erro", v.detail ?? "");
-  if (session.confirm !== null) return ind("confirm", "aguardando confirmação");
-  if (session.turnActive) {
-    if (session.tool !== null) return ind("tool", session.tool === "ver_tela" ? "vendo a sua tela" : `usando ferramenta ${session.tool}`);
-    return ind("thinking", "pensando");
+// Aviso de erro de voz: ocupa a cápsula por ERROR_MS a partir da chegada. Depois é só indisponibilidade,
+// que aparece no peek e no painel sem cobrir turno, ferramenta ou resposta.
+let voiceNoticeUntil = 0;
+let voiceNoticeTimer: number | undefined;
+
+function endVoiceNotice(): void {
+  voiceNoticeUntil = 0;
+  clearTimeout(voiceNoticeTimer);
+}
+
+function startVoiceNotice(): void {
+  endVoiceNotice();
+  session.errorSeq++; // nova ocorrência, mesmo com o mesmo texto
+  session.errorMsg = null; // um erro de turno antigo não toma o lugar do aviso
+  voiceNoticeUntil = Date.now() + ERROR_MS;
+  voiceNoticeTimer = window.setTimeout(render, ERROR_MS + 20);
+}
+
+// Todo status de voz passa por aqui (evento ou leitura inicial).
+function takeVoiceStatus(next: VoiceStatus): void {
+  const previous = session.voice;
+  const before = previous?.state;
+  if (next.state !== "error") {
+    endVoiceNotice();
+  } else if (before !== "error" || previous?.detail !== next.detail) {
+    const inUse =
+      previous?.conversation === true ||
+      next.conversation === true ||
+      (before !== undefined && isVoiceBusy(before)) ||
+      session.turnActive ||
+      session.confirm !== null ||
+      island.isPanelOpen() ||
+      performance.now() - lastActionAt < RECENT_ACTION_MS;
+    if (isIdleOutputError(next.error_source, before, inUse)) endVoiceNotice();
+    else startVoiceNotice();
   }
-  if (v.state === "speaking") return ind("speaking", "falando");
-  if (e?.state === "busy") return ind("thinking", "pensando");
-  if (e?.state === "ready" && e.warning) return ind("unavailable", "sem ferramentas", e.warning);
-  if (e?.state === "ready") return ind("ready", "pronto");
-  return ind("starting", "iniciando");
+  session.voice = next;
+  session.voiceRejected = null;
+}
+
+function currentIndicator(skipVoiceError = false): Indicator {
+  return indicator(
+    {
+      errorMsg: session.errorMsg,
+      confirm: session.confirm !== null,
+      engine: session.engine,
+      voice: voiceView(),
+      turnActive: session.turnActive,
+      tool: session.tool,
+      voiceNotice: Date.now() < voiceNoticeUntil,
+    },
+    skipVoiceError,
+  );
 }
 
 // "Parar" encerra a voz (inclusive a conversa contínua em espera); não interrompe o turno do motor.
@@ -269,9 +288,9 @@ function canStopVoice(): boolean {
 function render(): void {
   const nearBottom = answerEl.scrollHeight - answerEl.scrollTop - answerEl.clientHeight < 48;
 
-  const i = indicator();
-  // Com erro silencioso, a cápsula e o mascote em repouso seguem como se ele não existisse.
-  const calm = session.quietVoiceError ? indicator(true) : i;
+  const i = currentIndicator();
+  // Sem aviso novo, a cápsula e o mascote em repouso seguem como se o erro de voz não existisse.
+  const calm = Date.now() < voiceNoticeUntil ? i : currentIndicator(true);
   renderNodal(i.kind, calm.kind, session.tool);
   statusEl.className = `status kind-${i.kind}`;
   statusEl.title = i.title;
@@ -335,7 +354,7 @@ function render(): void {
 // Entrega à ilha o que ela mostra em `active` e `peek` e o que decide a forma.
 function syncIsland(i: Indicator, calm: Indicator, download: ModelEvent | undefined): void {
   const signal = signalFromKind(calm.kind, download !== undefined);
-  const errorText = i.kind === "error" ? i.title || i.label : "";
+  const errorText = indicatorReason(i);
   let downloadPct: number | null = null;
   if (download !== undefined && download.total !== null && download.total > 0) {
     downloadPct = Math.min(100, Math.floor((download.downloaded / download.total) * 100));
@@ -397,6 +416,7 @@ async function sendQuestion(): Promise<void> {
   session.turnActive = true;
   session.turnId = null;
   session.errorMsg = null;
+  endVoiceNotice(); // o turno novo vence um aviso antigo de voz
   render();
   answerEl.scrollTop = 0;
 
@@ -435,6 +455,7 @@ function adoptVoiceTurn(turnId: number, text: string): void {
   session.answer = "";
   session.tool = null;
   session.errorMsg = null;
+  endVoiceNotice();
   answerEl.scrollTop = 0;
   buffered = pendingEvents;
   drainBuffer(turnId);
@@ -497,7 +518,7 @@ let confirmUnlockTimer: number | undefined;
 let confirmResultTimer: number | undefined;
 let confirmTickTimer: number | undefined;
 let shownConfirmId: number | null = null; // id cujos textos já estão no cartão
-let endedConfirmId: number | null = null; // um reenvio atrasado de pedido encerrado é ignorado
+let maxEndedConfirmId = 0; // duplicata atrasada de pedido encerrado é ignorada
 
 function confirmResultText(aprovado: boolean, motivo: ConfirmEndEvent["motivo"]): string | null {
   if (aprovado) return motivo === "voz" ? "Confirmado por voz" : "Confirmado";
@@ -549,6 +570,11 @@ function updateCountdown(): void {
 // Sincroniza o cartão com session.confirm. Os textos só são trocados quando o id muda.
 function renderConfirm(): void {
   const c = session.confirm;
+  // Confirmar travado por falta de uma pressão nova de Enter: diz o que fazer (perder o foco não libera).
+  const blocked = c !== null && c.unlocked && !c.approveArmed && !c.sent;
+  const hint = !blocked ? "" : enterHeld ? BLOCKED_HELD : BLOCKED_AWAY;
+  if (confirmBlockedEl.textContent !== hint) confirmBlockedEl.textContent = hint;
+  confirmBlockedEl.hidden = hint === "";
   if (c === null) {
     confirmCardEl.hidden = true;
     shownConfirmId = null;
@@ -567,7 +593,7 @@ function renderConfirm(): void {
 }
 
 function openConfirm(req: ConfirmRequest): void {
-  if (req.id === endedConfirmId) return;
+  if (isStaleConfirm(req.id, maxEndedConfirmId)) return;
   const current = session.confirm;
   if (current !== null && current.req.id === req.id) {
     // Reenvio do mesmo pedido: preserva decisão, trava e foco; o prazo não aumenta.
@@ -605,11 +631,11 @@ function startConfirmLock(id: number): void {
 
 // Confirm-end com o mesmo id esconde o cartão; id diferente é ignorado.
 function closeConfirm(id: number, aprovado: boolean, motivo: ConfirmEndEvent["motivo"]): void {
+  maxEndedConfirmId = Math.max(maxEndedConfirmId, id);
   const c = session.confirm;
   if (c === null || c.req.id !== id) return;
   stopConfirmTimers();
   session.confirm = null;
-  endedConfirmId = id;
   const text = confirmResultText(aprovado, motivo);
   if (text !== null) showConfirmResult(text);
   render();
@@ -670,12 +696,12 @@ function bindConfirmKeys(): void {
   });
   // Sem foco o keyup de Enter nunca chega: zera o estado para o próximo cartão não nascer travado.
   // (Não reabre aprovação por repetição: `e.repeat` continua ignorado.)
-  window.addEventListener("blur", () => {
+  const forgetEnter = (): void => {
     enterHeld = false;
-  });
-  document.addEventListener("visibilitychange", () => {
-    enterHeld = false;
-  });
+    if (session.confirm !== null) renderConfirm();
+  };
+  window.addEventListener("blur", forgetEnter);
+  document.addEventListener("visibilitychange", forgetEnter);
   confirmNoBtn.addEventListener("click", () => void sendConfirm(false));
   confirmOkBtn.addEventListener("click", () => void sendConfirm(true));
 }
@@ -772,24 +798,9 @@ async function subscribe(): Promise<void> {
     }),
 
     listen<VoiceStatus>("spark://voice", (e) => {
-      const previous = session.voice;
-      const before = previous?.state;
+      const before = session.voice?.state;
       const state = e.payload.state;
-      if (state !== "error") {
-        session.quietVoiceError = false;
-      } else if (before !== "error" || previous?.detail !== e.payload.detail) {
-        const inUse =
-          previous?.conversation === true ||
-          e.payload.conversation === true ||
-          (before !== undefined && isVoiceBusy(before)) ||
-          session.turnActive ||
-          session.confirm !== null ||
-          island.isPanelOpen() ||
-          performance.now() - lastActionAt < RECENT_ACTION_MS;
-        session.quietVoiceError = isIdleVoiceError(before, inUse);
-      }
-      session.voice = e.payload;
-      session.voiceRejected = null;
+      takeVoiceStatus(e.payload);
       // Só a entrada na captura mostra a conversa: "Testar som" fala sem fechar as configurações, e um
       // evento que só muda `conversation` não mexe em nada.
       if (state !== before && (state === "listening" || state === "transcribing")) closeSettings();
@@ -842,8 +853,8 @@ async function subscribe(): Promise<void> {
       if (reason !== "confirm") markAction();
       if (reason === "text") island.setPanelOpen(true, true);
       else if (reason === "voice") {
-        // Chamaram o Spark por voz: um erro que estava quieto passa a aparecer.
-        session.quietVoiceError = false;
+        // Chamaram o Spark por voz: a voz indisponível volta a ser avisada.
+        if (voiceView().state === "error") startVoiceNotice();
         island.pulse();
         render();
       }
@@ -889,7 +900,7 @@ async function init(): Promise<void> {
     }
     try {
       const voice = await invoke<VoiceStatus>("voice_status");
-      if (session.voice === null) session.voice = voice;
+      if (session.voice === null) takeVoiceStatus(voice);
     } catch (err) {
       session.voiceRejected = errorText(err);
     }

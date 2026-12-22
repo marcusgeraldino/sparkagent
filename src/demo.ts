@@ -1,11 +1,12 @@
 // Só desenvolvimento (import.meta.env.DEV): simula o núcleo e abre cada forma pela URL.
 // Exemplos: /?demo=listening   /?demo=panel&bg=light   /?demo=settings-audio   /?demo=rest&rest=line
 // Sequências com verificação (resultado em window.__seq): /?demo=seq-download, seq-settings, seq-confirm,
-// seq-transition, seq-error, seq-duplicates, seq-idle-error. `maxh=400` simula uma área útil baixa.
+// seq-transition, seq-error, seq-duplicates, seq-idle-error, seq-privacy, seq-persistent, seq-appearance,
+// seq-clip. `maxh=400` simula uma área útil baixa.
 // Este módulo só é importado dentro de `if (import.meta.env.DEV)` em main.ts e não entra no build.
 import type { Appearance, RestMode } from "./island.js";
 import * as island from "./island-view.js";
-import { openSettings, type PageId } from "./settings.js";
+import { closeSettings, openSettings, selectPage, type PageId } from "./settings.js";
 
 type Handler = (args: Record<string, unknown>) => unknown;
 type Win = Window & {
@@ -64,6 +65,7 @@ let pendingConfirm: number | null = null; // como o núcleo: só aplica o cartã
 const held = new Map<string, (() => void)[]>(); // comandos segurados: a resposta só sai em release()
 const delays = new Map<string, number>(); // atraso, em ms, da resposta de um comando
 const failures = new Set<string>(); // comandos que falham
+let refusals = 0; // próximos recortes de cartão recusados (applied=false)
 
 function hold(cmd: string): void {
   held.set(cmd, []);
@@ -92,7 +94,11 @@ const commands: Record<string, Handler> = {
   },
   island_layout: (a) => {
     // Regra do núcleo (layout_allowed): o cartão só vale para o pedido pendente; o resto, sem pendência.
-    const applied = a.shape === "confirm" ? (a.confirmId ?? null) === pendingConfirm : pendingConfirm === null;
+    let applied = a.shape === "confirm" ? (a.confirmId ?? null) === pendingConfirm : pendingConfirm === null;
+    if (a.shape === "confirm" && a.confirmId !== null && refusals > 0) {
+      refusals--;
+      applied = false; // como o Windows recusando o recorte
+    }
     (w.__layoutLog ??= []).push({
       shape: String(a.shape),
       width: Number(a.width),
@@ -184,6 +190,7 @@ export function installMock(): void {
     },
   };
   w.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener(): void {} };
+  if (params.get("demo") === "seq-appearance") hold("get_appearance");
   w.__emit = emit; // para testar eventos do núcleo pelo console
   installBackdrop();
 }
@@ -260,8 +267,8 @@ function calls(cmd: string): Record<string, unknown>[] {
   return (w.__calls ?? []).filter((c) => c.cmd === cmd).map((c) => c.args as Record<string, unknown>);
 }
 
-const voice = (state: string, conversation = false, detail: string | null = null): void =>
-  emit("spark://voice", { state, detail, conversation });
+const voice = (state: string, conversation = false, detail: string | null = null, source: string | null = null): void =>
+  emit("spark://voice", { state, detail, conversation, error_source: source });
 
 async function seqDownload(): Promise<void> {
   const model = (id: string, downloaded: number, done = false): void =>
@@ -275,7 +282,7 @@ async function seqDownload(): Promise<void> {
     await sleep(100);
     check(`download (${end}): mostra o modelo atual`, $("download-text").textContent?.includes("whisper 10%") === true, $("download-text").textContent);
     model("", 0, true); // fim do lote: id vazio
-    if (failed) voice("off", false, "Voz indisponível: sem conexão");
+    if (failed) voice("error", false, "Voz indisponível: sem conexão");
     else voice("idle");
     await sleep(2200);
     check(`download (${end}): a faixa some`, Boolean($("download").hidden));
@@ -437,7 +444,7 @@ async function seqIdleError(): Promise<void> {
   const signalNow = (): string => $("signal").dataset.signal ?? "";
   voice("idle");
   await sleep(200);
-  voice("error", false, lost); // monitor em descanso, ninguém usando
+  voice("error", false, lost, "output"); // monitor em descanso, ninguém usando
   await sleep(900);
   const restState = document.querySelector<HTMLElement>(".nodal-rest")?.dataset.state;
   check("erro sem uso: a cápsula não abre", shapeNow() === "rest" && restState !== "error", `${shapeNow()} ${restState}`);
@@ -455,7 +462,7 @@ async function seqIdleError(): Promise<void> {
   await sleep(2500);
   voice("speaking", true);
   await sleep(300);
-  voice("error", false, lost);
+  voice("error", false, lost, "output");
   await sleep(700);
   check("erro durante o uso aparece", shapeNow() === "active" && signalNow() === "error", `${shapeNow()} ${signalNow()}`);
   voice("idle");
@@ -467,6 +474,204 @@ async function seqIdleError(): Promise<void> {
   check("falha de download aparece", shapeNow() === "active" && signalNow() === "error", `${shapeNow()} ${signalNow()}`);
 }
 
+const vision = (): { box: HTMLInputElement; status: HTMLElement; header: HTMLElement } => ({
+  box: $<HTMLInputElement>("screen-vision"),
+  status: $("screen-vision-status"),
+  header: $("settings-feedback"),
+});
+
+// N1 e N2: o que a tela diz sobre gravações em fila.
+async function seqPrivacy(): Promise<void> {
+  settings.screen_vision = true;
+  emit("spark://overlay-shown", { reason: "text" });
+  await sleep(300);
+  openSettings("vision");
+  await sleep(400);
+  const { box, status, header } = vision();
+  w.__calls = [];
+  hold("set_settings");
+  $<HTMLInputElement>("wake-display").click(); // A, lenta
+  $<HTMLInputElement>("audio-output").value = "o2";
+  $("audio-output").dispatchEvent(new Event("change")); // B, na fila
+  box.click(); // desligar a Visão
+  await sleep(100);
+  check("Visão pendente diz que está desligando", status.textContent === "Desligando…" && !box.checked, status.textContent);
+  release("set_settings"); // só a primeira
+  hold("set_settings");
+  await sleep(100);
+  const second = calls("set_settings")[1]?.settings;
+  check("desligar passa na frente da fila", JSON.stringify(second) === '{"screen_vision":false}', calls("set_settings"));
+  check("outro campo salvo não diz Salvo com a Visão pendente", header.textContent !== "Salvo" && status.textContent === "Desligando…", header.textContent);
+  failures.add("set_settings"); // B (dispositivo) já está na fila: a próxima chamada falha
+  release("set_settings");
+  await sleep(100);
+  failures.delete("set_settings");
+  await sleep(300);
+  check("Visão confirmada: sem pendência e desligada", status.hidden === true && !box.checked, status.textContent);
+  check("falha de outro campo fica escrita", header.classList.contains("error") && header.textContent !== "", header.textContent);
+  $<HTMLInputElement>("wake-display").click();
+  await sleep(200);
+  check("o sucesso de um campo não cobre a falha de outro", header.classList.contains("error"), header.textContent);
+
+  // falha ao desligar
+  box.click(); // liga
+  await sleep(200);
+  failures.add("set_settings");
+  box.click(); // desliga, e falha
+  await sleep(200);
+  failures.delete("set_settings");
+  check("falha ao desligar: o interruptor volta", box.checked, box.checked);
+  check("falha ao desligar: diz que continua ligada", status.textContent?.includes("continua ligada") === true, status.textContent);
+  $<HTMLInputElement>("wake-display").click();
+  selectPage("audio");
+  selectPage("vision");
+  await sleep(200);
+  check("a falha da Visão sobrevive a outro sucesso e à troca de página", header.textContent?.includes("continua ligada") === true && status.textContent?.includes("continua ligada") === true, header.textContent);
+  box.click();
+  await sleep(200);
+  check("desligar de novo limpa a falha", !box.checked && status.hidden === true && !header.textContent?.includes("continua"), header.textContent);
+
+  // N2: gravação feita enquanto a leitura espera a fila
+  closeSettings();
+  await sleep(200);
+  openSettings("updates");
+  await sleep(400);
+  hold("set_update_options");
+  $<HTMLInputElement>("update-auto-check").click(); // A, lenta
+  $("audio-refresh").click(); // leitura que espera a fila
+  await sleep(100);
+  $<HTMLInputElement>("update-auto-install").click(); // B, durante a espera
+  release("set_update_options");
+  hold("set_update_options");
+  await sleep(200);
+  check("leitura durante a fila não repõe o valor antigo", $<HTMLInputElement>("update-auto-install").checked, "");
+  release("set_update_options");
+  await sleep(200);
+  w.__calls = [];
+  $<HTMLInputElement>("update-auto-check").click();
+  await sleep(200);
+  const sent = last(calls("set_update_options"));
+  check("Verificar não reenvia Instalar velho", sent?.autoInstall === true && sent.autoCheck === true, sent);
+}
+
+// N4 e N5: erro de voz persistente e motor indisponível.
+async function seqPersistent(): Promise<void> {
+  const signalNow = (): string => $("signal").dataset.signal ?? "";
+  voice("loading");
+  await sleep(100);
+  voice("error", false, "Voz indisponível: falha ao baixar os modelos (sem rede)");
+  await sleep(6600);
+  check("depois do aviso a cápsula recolhe", shapeNow() === "rest", shapeNow());
+  emit("spark://voice-turn", { turn_id: 1, text: QUESTION });
+  await sleep(600);
+  check("erro persistente não esconde o turno", shapeNow() === "active" && signalNow() === "thinking", `${shapeNow()} ${signalNow()}`);
+  emit("spark://tool", { turn_id: 1, name: "mcp__spark__abrir_url" });
+  await sleep(600);
+  check("nem a ferramenta", signalNow() === "tool", signalNow());
+  emit("spark://delta", { turn_id: 1, text: ANSWER });
+  emit("spark://done", { turn_id: 1, text: ANSWER, duration_ms: 10 });
+  await sleep(2500);
+  check("depois do turno não avisa de novo", shapeNow() === "rest", `${shapeNow()} ${signalNow()}`);
+  check("a indisponibilidade segue escrita no peek", $("peek-error").textContent?.includes("falha ao baixar") === true, $("peek-error").textContent);
+
+  voice("idle");
+  await sleep(200);
+  voice("error", false, "Não consegui abrir o microfone.", "input"); // como na partida, sem microfone
+  await sleep(700);
+  check("microfone indisponível em repouso avisa", shapeNow() === "active" && signalNow() === "error", `${shapeNow()} ${signalNow()}`);
+  await sleep(6000);
+  check("e avisa uma vez só", shapeNow() === "rest", shapeNow());
+
+  voice("idle");
+  await sleep(200);
+  emit("spark://error", { turn_id: null, message: "Falha antiga do turno." });
+  await sleep(6500);
+  voice("error", false, "O microfone foi desconectado.", "input");
+  await sleep(700);
+  check("erro antigo de turno não esconde o aviso do microfone", $("sig-error").textContent === "O microfone foi desconectado.", $("sig-error").textContent);
+
+  voice("idle");
+  await sleep(2500);
+  emit("spark://status", { state: "ready", model: "claude-sonnet", detail: null, warning: "Sem ferramentas: spark-mcp.exe não encontrado" });
+  await sleep(800);
+  check("aviso de ferramentas: cápsula com o texto", shapeNow() === "active" && $("sig-error").textContent?.includes("spark-mcp") === true, $("sig-error").textContent);
+  await sleep(6000);
+  emit("spark://voice-turn", { turn_id: 2, text: QUESTION });
+  await sleep(300);
+  emit("spark://done", { turn_id: 2, text: ANSWER, duration_ms: 10 });
+  await sleep(2500);
+  check("o mesmo aviso não reabre a cápsula depois de um turno", shapeNow() === "rest", `${shapeNow()} ${signalNow()}`);
+
+  emit("spark://status", { state: "unavailable", model: "", detail: "Claude Code não encontrado" });
+  await sleep(800);
+  check("motor indisponível: motivo na cápsula", shapeNow() === "active" && $("sig-error").textContent === "Claude Code não encontrado", $("sig-error").textContent);
+  check("motor indisponível: motivo no peek", $("peek-error").textContent === "Claude Code não encontrado" && !$("peek-error").hidden, $("peek-error").textContent);
+}
+
+// N6: a leitura inicial da aparência chega depois de uma edição.
+async function seqAppearance(): Promise<void> {
+  emit("spark://overlay-shown", { reason: "text" });
+  await sleep(400);
+  delays.set("set_appearance", 900);
+  document.querySelector<HTMLInputElement>('input[name="rest-quick"][value="mascot"]')?.click();
+  await sleep(100);
+  release("get_appearance"); // a leitura antiga (Cápsula) chega durante a gravação
+  await sleep(1400);
+  delays.delete("set_appearance");
+  const checked = document.querySelector<HTMLInputElement>('input[name="rest-quick"]:checked')?.value;
+  check("leitura inicial atrasada não vence a edição", checked === "mascot" && $("island").dataset.rest === "mascot", `${checked} ${$("island").dataset.rest}`);
+}
+
+// R1 e R2: recorte recusado, falha do IPC e duplicata antiga.
+async function seqClip(): Promise<void> {
+  const ok = $<HTMLButtonElement>("confirm-ok");
+  const no = $<HTMLButtonElement>("confirm-no");
+  const tries = (id: number): number => (w.__layoutLog ?? []).filter((l) => l.confirmId === id).length;
+
+  w.__layoutLog = [];
+  refusals = 2;
+  emit("spark://confirm", confirmRequest(51));
+  await sleep(350);
+  check("recorte recusado: a trava não começa", no.disabled && ok.disabled, tries(51));
+  await sleep(2000);
+  check("tenta de novo e, aplicado, destrava", !no.disabled && tries(51) >= 3 && document.activeElement === no, tries(51));
+  emit("spark://confirm-end", { id: 51, aprovado: false, motivo: "cancelado" });
+  await sleep(700);
+
+  w.__layoutLog = [];
+  w.__calls = [];
+  refusals = 99;
+  emit("spark://confirm", confirmRequest(52));
+  await sleep(3500);
+  const n = tries(52);
+  await sleep(1000);
+  check("recusa permanente: tentativas limitadas", n >= 2 && n <= 4 && tries(52) === n, `${n} → ${tries(52)}`);
+  check("sem recorte os botões não destravam", no.disabled && ok.disabled);
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  await sleep(300);
+  const sent = calls("confirm_action");
+  check("Esc recusa mesmo sem recorte", sent.length === 1 && sent[0].aprovado === false, sent);
+  refusals = 0;
+  await sleep(2600);
+
+  failures.add("island_layout");
+  emit("spark://confirm", confirmRequest(53));
+  await sleep(300);
+  failures.delete("island_layout");
+  await sleep(2000);
+  check("falha do IPC: tenta de novo e destrava", !no.disabled, no.disabled);
+  emit("spark://confirm-end", { id: 53, aprovado: false, motivo: "cancelado" });
+  await sleep(300);
+
+  emit("spark://confirm", confirmRequest(54));
+  await sleep(200);
+  emit("spark://confirm-end", { id: 54, aprovado: false, motivo: "cancelado" });
+  await sleep(200);
+  emit("spark://confirm", confirmRequest(52)); // duplicata bem antiga
+  await sleep(300);
+  check("duplicata de pedido antigo é descartada", Boolean($("confirm-card").hidden));
+}
+
 const SEQUENCES: Record<string, () => Promise<void>> = {
   "seq-download": seqDownload,
   "seq-settings": seqSettings,
@@ -475,6 +680,10 @@ const SEQUENCES: Record<string, () => Promise<void>> = {
   "seq-error": seqError,
   "seq-duplicates": seqDuplicates,
   "seq-idle-error": seqIdleError,
+  "seq-privacy": seqPrivacy,
+  "seq-persistent": seqPersistent,
+  "seq-appearance": seqAppearance,
+  "seq-clip": seqClip,
 };
 
 export async function start(): Promise<void> {
@@ -537,6 +746,23 @@ export async function start(): Promise<void> {
       break;
     case "panel-empty":
       emit("spark://overlay-shown", { reason: "text" });
+      break;
+    case "vision-pending":
+    case "vision-error":
+      settings.screen_vision = true;
+      emit("spark://overlay-shown", { reason: "text" });
+      await sleep(300);
+      openSettings("vision");
+      await sleep(400);
+      if (name === "vision-pending") hold("set_settings");
+      else failures.add("set_settings");
+      $("screen-vision").click();
+      break;
+    case "confirm-blocked":
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); // Enter de antes
+      emit("spark://confirm", confirmRequest(8));
+      await sleep(1500);
+      window.dispatchEvent(new Event("blur")); // soltou fora: o keyup não chega
       break;
     case "panel":
       await conversation();

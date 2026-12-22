@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { type Appearance, DEFAULT_APPEARANCE, type RestMode, clampOpacity, normalizeAppearance } from "./island.js";
-import { showFeedback } from "./feedback.js";
+import { holdError, releaseError, showFeedback } from "./feedback.js";
+import { initialRead } from "./state.js";
 
 // Aparência em repouso: seletor rápido do painel, página Aparência das configurações e sincronia com o núcleo
 // (get_appearance, set_appearance, evento spark://appearance).
@@ -34,6 +35,8 @@ let onChange: (a: Appearance) => void = () => undefined;
 let confirmed: Appearance = { ...DEFAULT_APPEARANCE }; // último valor que o núcleo aceitou
 let queued: Appearance | null = null; // ajuste esperando a gravação em curso terminar
 let saving = false;
+let edited = false; // já houve um ajuste nesta execução
+let saved = false; // o núcleo já aceitou um ajuste
 
 const rootEl = document.documentElement;
 
@@ -99,11 +102,13 @@ function showSaveError(text: string): void {
   const quick = byId<HTMLElement>("aq-error");
   quick.textContent = text;
   quick.hidden = text === "";
-  if (text !== "") showFeedback(text, "error");
+  if (text !== "") holdError("appearance", text);
+  else releaseError("appearance");
 }
 
 // Aplica na hora e grava em seguida; ajustes feitos durante a gravação são agrupados e o último sempre vai.
 function change(next: Appearance): void {
+  edited = true;
   apply(next);
   showSaveError("");
   queued = appearance;
@@ -119,6 +124,7 @@ async function flush(): Promise<void> {
     try {
       await invoke("set_appearance", { appearance: target });
       confirmed = target;
+      saved = true;
       if (queued === null) showFeedback("Salvo", "ok");
     } catch (err) {
       if (queued !== null) continue; // há um valor mais novo para tentar
@@ -164,8 +170,10 @@ export async function initAppearance(cb: (a: Appearance) => void): Promise<void>
     apply(confirmed);
   });
   try {
-    confirmed = normalizeAppearance(await invoke<Appearance>("get_appearance"));
-    apply(confirmed);
+    const read = normalizeAppearance(await invoke<Appearance>("get_appearance"));
+    const what = initialRead(edited, saved, saving); // a leitura lenta não vence um ajuste
+    if (what !== "ignore") confirmed = read;
+    if (what === "apply") apply(read);
   } catch (err) {
     console.error("get_appearance falhou:", errorText(err));
   }

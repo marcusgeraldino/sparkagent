@@ -189,6 +189,7 @@
                     <p class="row-help" id="screen-vision-help">
                       Guarda os últimos 10 s só na memória. As imagens vão para a Anthropic apenas quando o Spark olha a tela para responder.
                     </p>
+                    <p class="row-status" id="screen-vision-status" role="status" hidden></p>
                   </div>
                   <div class="row-control"><input type="checkbox" role="switch" class="switch" id="screen-vision" aria-describedby="screen-vision-help" /></div>
                 </div>
@@ -255,6 +256,7 @@
               <span class="confirm-bar"><i id="confirm-bar"></i></span>
               <span id="confirm-time"></span>
             </div>
+            <p class="confirm-note confirm-blocked" id="confirm-blocked" role="status" hidden></p>
             <div class="confirm-actions">
               <button type="button" class="btn" id="confirm-no" disabled>Cancelar <kbd>Esc</kbd></button>
               <button type="button" class="btn primary" id="confirm-ok" disabled>Confirmar</button>

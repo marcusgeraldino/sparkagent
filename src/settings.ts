@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import { hideFeedback, showFeedback } from "./feedback.js";
+import { hideFeedback, holdError, releaseError, showFeedback } from "./feedback.js";
+import { isFreshRead, queueWrite, withPending, type Write } from "./state.js";
 import { checkNow, describe, onUpdate, type UpdateStatus } from "./updates.js";
 
 // Painel de configurações do overlay. Contrato com o núcleo (comandos Tauri e evento spark://audio-device).
@@ -46,6 +47,7 @@ const autoCheckBox = byId<HTMLInputElement>("update-auto-check");
 const autoInstallBox = byId<HTMLInputElement>("update-auto-install");
 const updateInfoEl = byId<HTMLElement>("update-info");
 const updateCheckBtn = byId<HTMLButtonElement>("update-check");
+const visionStatusEl = byId<HTMLElement>("screen-vision-status");
 const testBtn = byId<HTMLButtonElement>("audio-test");
 const refreshBtn = byId<HTMLButtonElement>("audio-refresh");
 const inUseEl = byId<HTMLElement>("audio-inuse");
@@ -70,14 +72,21 @@ let inUseSeq = 0; // o evento de dispositivo em uso é mais novo que uma consult
 let loading = false;
 let devicesKnown = false;
 let writeGen = 0; // uma leitura iniciada antes de uma gravação é descartada
-let pendingWrites = 0;
-let writes: Promise<void> = Promise.resolve();
+type SettingsWrite = Write<AudioSettings> & { send: () => Promise<unknown> };
+let queue: SettingsWrite[] = [];
+let sending: SettingsWrite | null = null;
+let idleWaiters: (() => void)[] = [];
+let visionError = "";
 let testing = false;
 let checking = false;
 let page: PageId = "appearance";
 
 export function isSettingsOpen(): boolean {
   return isOpen;
+}
+
+function pendingWrites(): SettingsWrite[] {
+  return sending === null ? queue : [sending, ...queue];
 }
 
 // Os controles não são desabilitados durante a gravação (tiraria o foco): as gravações entram em fila.
@@ -116,26 +125,40 @@ function fillSelect(
 }
 
 function renderSelects(): void {
-  fillSelect(outputSelect, devices.outputs, settings.output_device);
-  fillSelect(inputSelect, devices.inputs, settings.input_device);
+  const shown = withPending(settings, pendingWrites());
+  fillSelect(outputSelect, devices.outputs, shown.output_device);
+  fillSelect(inputSelect, devices.inputs, shown.input_device);
+}
+
+// A Visão só conta como mudada com a resposta do próprio comando; até lá, diz o que está acontecendo.
+function renderVisionStatus(): void {
+  const pending = pendingWrites().filter((w) => w.field === "screen_vision");
+  const last = pending[pending.length - 1];
+  const text = last === undefined ? visionError : last.patch.screen_vision === true ? "Ligando…" : "Desligando…";
+  visionStatusEl.textContent = text;
+  visionStatusEl.hidden = text === "";
+  visionStatusEl.classList.toggle("error", last === undefined);
+  screenVisionBox.setAttribute("aria-busy", String(last !== undefined));
 }
 
 function renderControls(): void {
   renderSelects();
-  wakeDisplayBox.checked = settings.wake_display;
-  screenVisionBox.checked = settings.screen_vision;
-  autoCheckBox.checked = settings.auto_update_check;
-  autoInstallBox.checked = settings.auto_update_install;
+  const shown = withPending(settings, pendingWrites());
+  wakeDisplayBox.checked = shown.wake_display;
+  screenVisionBox.checked = shown.screen_vision;
+  autoCheckBox.checked = shown.auto_update_check;
+  autoInstallBox.checked = shown.auto_update_install;
+  renderVisionStatus();
 }
 
 // Preferências e dispositivos são lidos separadamente: a enumeração de áudio pode demorar.
 async function loadSettings(): Promise<void> {
   const seq = ++prefsSeq;
-  await writes;
-  const gen = writeGen;
+  const gen = writeGen; // antes de esperar: uma gravação feita durante a espera também invalida
+  await whenIdle();
   try {
     const current = await invoke<AudioSettings>("get_settings");
-    if (seq !== prefsSeq || gen !== writeGen) return; // uma gravação venceu: vale o que está na tela
+    if (seq !== prefsSeq || !isFreshRead(gen, writeGen)) return; // uma gravação venceu
     settings = current;
     loaded = true;
     renderControls();
@@ -178,39 +201,77 @@ async function loadInUse(): Promise<void> {
   }
 }
 
-// Grava só o que mudou, em fila.
-function write(patch: Partial<AudioSettings>, send: () => Promise<unknown>): void {
-  writeGen++;
-  pendingWrites++;
-  hideFeedback();
-  writes = writes.then(async () => {
-    try {
-      await send();
-      settings = { ...settings, ...patch };
-      showFeedback("Salvo", "ok");
-    } catch (err) {
-      showFeedback(errorText(err), "error");
-    } finally {
-      // Na última da fila a tela volta a refletir o que o núcleo aceitou (desfaz o que falhou).
-      if (--pendingWrites === 0) renderControls();
-    }
-  });
+function whenIdle(): Promise<void> {
+  if (sending === null && queue.length === 0) return Promise.resolve();
+  return new Promise((resolve) => idleWaiters.push(resolve));
 }
 
-function savePatch(patch: Partial<AudioSettings>): void {
-  write(patch, () => invoke("set_settings", { settings: patch }));
+// Grava só o que mudou, em fila. `first`: passa na frente (desligar a Visão).
+function write(field: keyof AudioSettings, patch: Partial<AudioSettings>, send: () => Promise<unknown>, first = false): void {
+  writeGen++;
+  queue = queueWrite<AudioSettings, SettingsWrite>(queue, { field, patch, send }, first);
+  if (field === "screen_vision") visionError = "";
+  releaseError(field);
+  hideFeedback();
+  renderControls();
+  void drain();
+}
+
+function saveFailed(w: SettingsWrite, err: unknown): void {
+  if (queue.some((next) => next.field === w.field)) return; // há um valor mais novo para este campo
+  let message = errorText(err);
+  if (w.field === "screen_vision") {
+    const still = `A captura de tela continua ${settings.screen_vision ? "ligada" : "desligada"}`;
+    visionError = `Não foi possível ${w.patch.screen_vision === true ? "ligar" : "desligar"}. ${still}. (${message})`;
+    message = still; // no cabeçalho cabe pouco: o motivo fica no cartão da Visão
+  }
+  holdError(w.field, message);
+}
+
+async function drain(): Promise<void> {
+  if (sending !== null) return;
+  while (queue.length > 0) {
+    const w = queue[0];
+    queue = queue.slice(1);
+    sending = w;
+    let ok = false;
+    try {
+      await w.send();
+      settings = { ...settings, ...w.patch };
+      ok = true;
+    } catch (err) {
+      saveFailed(w, err);
+    }
+    sending = null;
+    renderControls(); // o que falhou volta ao estado real
+    if (ok) {
+      releaseError(w.field);
+      // Só com a fila vazia: antes disso "Salvo" poderia parecer da alteração que ainda não foi.
+      if (queue.length === 0) showFeedback("Salvo", "ok");
+    }
+  }
+  for (const resolve of idleWaiters.splice(0)) resolve();
+}
+
+function savePatch(field: keyof AudioSettings, patch: Partial<AudioSettings>): void {
+  const first = field === "screen_vision" && patch.screen_vision === false;
+  write(field, patch, () => invoke("set_settings", { settings: patch }), first);
 }
 
 function changeDevice(kind: "output" | "input"): void {
   const select = kind === "output" ? outputSelect : inputSelect;
   const value = select.value === "" ? null : select.value;
   select.title = select.selectedOptions[0]?.text ?? "";
-  savePatch(kind === "output" ? { output_device: value } : { input_device: value });
+  if (kind === "output") savePatch("output_device", { output_device: value });
+  else savePatch("input_device", { input_device: value });
 }
 
-function changeUpdateOptions(patch: Partial<Pick<AudioSettings, "auto_update_check" | "auto_update_install">>): void {
+function changeUpdateOptions(
+  field: "auto_update_check" | "auto_update_install",
+  patch: Partial<Pick<AudioSettings, "auto_update_check" | "auto_update_install">>,
+): void {
   // O comando pede os dois: o que não mudou vem do último valor aceito, no momento do envio.
-  write(patch, () =>
+  write(field, patch, () =>
     invoke("set_update_options", {
       autoCheck: patch.auto_update_check ?? settings.auto_update_check,
       autoInstall: patch.auto_update_install ?? settings.auto_update_install,
@@ -341,10 +402,14 @@ export function initSettings(options: SettingsDeps): void {
   }
   outputSelect.addEventListener("change", () => changeDevice("output"));
   inputSelect.addEventListener("change", () => changeDevice("input"));
-  wakeDisplayBox.addEventListener("change", () => savePatch({ wake_display: wakeDisplayBox.checked }));
-  screenVisionBox.addEventListener("change", () => savePatch({ screen_vision: screenVisionBox.checked }));
-  autoCheckBox.addEventListener("change", () => changeUpdateOptions({ auto_update_check: autoCheckBox.checked }));
-  autoInstallBox.addEventListener("change", () => changeUpdateOptions({ auto_update_install: autoInstallBox.checked }));
+  wakeDisplayBox.addEventListener("change", () => savePatch("wake_display", { wake_display: wakeDisplayBox.checked }));
+  screenVisionBox.addEventListener("change", () => savePatch("screen_vision", { screen_vision: screenVisionBox.checked }));
+  autoCheckBox.addEventListener("change", () =>
+    changeUpdateOptions("auto_update_check", { auto_update_check: autoCheckBox.checked }),
+  );
+  autoInstallBox.addEventListener("change", () =>
+    changeUpdateOptions("auto_update_install", { auto_update_install: autoInstallBox.checked }),
+  );
   updateCheckBtn.addEventListener("click", () => void checkForUpdates());
   onUpdate(renderUpdateInfo);
   testBtn.addEventListener("click", () => void playTest());

@@ -9,7 +9,10 @@ function node(): HTMLElement {
   return el;
 }
 
-export function showFeedback(text: string, kind: "ok" | "error"): void {
+// Falhas de gravação ficam até o mesmo campo ser mudado de novo: o sucesso de outro não as cobre.
+const held = new Map<string, string>();
+
+function paint(text: string, kind: "ok" | "error"): void {
   if (timer !== undefined) clearTimeout(timer);
   timer = undefined;
   const el = node();
@@ -24,8 +27,25 @@ export function showFeedback(text: string, kind: "ok" | "error"): void {
   }
 }
 
+export function showFeedback(text: string, kind: "ok" | "error"): void {
+  if (kind === "ok" && held.size > 0) return;
+  paint(text, kind);
+}
+
+export function holdError(key: string, text: string): void {
+  held.delete(key);
+  held.set(key, text);
+  paint(text, "error");
+}
+
+export function releaseError(key: string): void {
+  if (held.delete(key)) hideFeedback();
+}
+
 export function hideFeedback(): void {
   if (timer !== undefined) clearTimeout(timer);
   timer = undefined;
   node().textContent = "";
+  const last = Array.from(held.values()).pop();
+  if (last !== undefined) paint(last, "error");
 }
