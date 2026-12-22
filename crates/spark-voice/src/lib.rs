@@ -14,6 +14,7 @@ mod devices;
 pub mod display;
 mod engine;
 pub mod models;
+mod phonemize;
 mod ring;
 pub mod text;
 

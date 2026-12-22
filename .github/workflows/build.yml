@@ -53,9 +53,10 @@ jobs:
 
       # O rust-cache pode restaurar o build do sherpa-onnx-sys sem as libs nativas que o build.rs dele
       # baixa ("could not find native static library"). Limpar só esse pacote força o build.rs a rodar de novo.
+      # O piper-phonemize-sys funciona do mesmo jeito (pasta target/piper-phonemize-prebuilt).
       - name: Libs nativas do sherpa-onnx
         shell: bash
-        run: rm -rf target/sherpa-onnx-prebuilt && cargo clean -p sherpa-onnx-sys
+        run: rm -rf target/sherpa-onnx-prebuilt target/piper-phonemize-prebuilt && cargo clean -p sherpa-onnx-sys -p piper-phonemize-sys
 
       - name: cargo fmt
         run: cargo fmt --all --check
@@ -148,7 +149,7 @@ jobs:
       # `tauri build` com createUpdaterArtifacts só falharia no fim da compilação).
       - name: Libs nativas do sherpa-onnx (ver job check)
         shell: bash
-        run: rm -rf target/sherpa-onnx-prebuilt && cargo clean -p sherpa-onnx-sys --release
+        run: rm -rf target/sherpa-onnx-prebuilt target/piper-phonemize-prebuilt && cargo clean -p sherpa-onnx-sys -p piper-phonemize-sys --release
 
       - name: Conferir a chave do atualizador
         shell: bash
