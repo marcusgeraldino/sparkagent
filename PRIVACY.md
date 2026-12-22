@@ -8,11 +8,13 @@ download of the voice models from GitHub; (4) a periodic check for new versions 
 Settings → Updates); (5) screenshots, sent to Anthropic the same way as your questions, only when Spark looks at the
 screen to answer you. To allow "what just appeared?", the last 10 seconds of the screen are kept in memory only, never on
 disk (off by default; enabled in Settings → Vision). Microphone audio is processed locally (wake word, speech recognition and
-speech synthesis are offline) and is never recorded to disk or sent anywhere.
+speech synthesis are offline) and is never recorded to disk or sent anywhere. Spark keeps short facts about you (name,
+preferences, projects) in a file on your computer and sends them to Anthropic at the start of each conversation; you can
+view, delete or turn this off in Settings → Memory. Conversation transcripts are not stored.
 
 ---
 
-Última atualização: 21/12/2026. Aplica-se ao Spark (https://github.com/marcusgeraldino/sparkagent).
+Última atualização: 22/12/2026. Aplica-se ao Spark (https://github.com/marcusgeraldino/sparkagent).
 
 ## O que o Spark NÃO faz
 
@@ -53,7 +55,20 @@ Os dados só saem por uma ação sua, e sempre por um destes caminhos:
    antecederam a pergunta, até o fim da resposta), nunca em disco. Ao desligar a opção, a captura para e os
    quadros são apagados na hora.
 
+6. **O que o Spark lembra de você, para a Anthropic (ligado por padrão).** Os fatos guardados na memória seguem junto com
+   a primeira pergunta de cada conversa, pelo mesmo caminho das perguntas (item 1). Veja "Memória", abaixo.
+
 Nenhum outro acesso à rede é feito pelo Spark.
+
+## Memória
+
+Quando você pede, ou conta algo que parece útil em outras conversas (nome, preferências, projetos, rotina), o Spark guarda
+uma frase curta em `memory.json`, na pasta de dados do seu computador, sem criptografia. A conversa mostra o que foi
+guardado. O Claude é orientado a não guardar senhas, documentos, dados bancários ou de saúde, mas isso não é uma
+garantia: confira a lista. Se a conversa leu a web ou a tela, guardar ou apagar pede a sua confirmação.
+
+Em Configurações → Memória você vê tudo, apaga item por item ou de uma vez, e desliga. Desligada, nada é guardado nem
+enviado, e a lista fica no computador até você apagá-la. O que já foi enviado numa conversa segue a política da Anthropic.
 
 ## Log local
 
@@ -72,9 +87,10 @@ transcrição segue para o Claude (caminho 1).
 Em `%APPDATA%\com.spark.assistant` (`C:\Users\<você>\AppData\Roaming\com.spark.assistant`):
 
 - `config.json`: suas preferências (opcional);
+- `memory.json`: os fatos que o Spark guardou sobre você;
 - `models\`: os modelos de voz baixados.
 
-O Spark não guarda o histórico das conversas (o Claude é iniciado sem persistência de sessão). Arquivos temporários da
+O Spark não guarda a transcrição das conversas, só os fatos da memória (o Claude é iniciado sem persistência de sessão). Arquivos temporários da
 integração com o Claude (configuração do `spark-mcp`, com um token aleatório de uso único) ficam na pasta temporária do
 usuário e são apagados ao encerrar. A desinstalação não remove a pasta de dados; apague-a manualmente se quiser.
 

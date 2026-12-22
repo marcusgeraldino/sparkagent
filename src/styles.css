@@ -1323,6 +1323,20 @@ input[type="range"]:disabled {
 .voice-list .voice-current:focus {
   outline: none;
 }
+.memory-list .memory-text {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.memory-note {
+  align-self: flex-start;
+  max-width: 92%;
+  margin-top: 6px;
+  padding: 0 12px;
+  font-size: 12px;
+  color: var(--faint);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
 .btn.hotkey {
   min-width: 120px;
 }

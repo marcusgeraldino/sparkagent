@@ -5,6 +5,7 @@ mod confirm;
 mod display;
 mod engine;
 mod island;
+mod memory;
 mod settings;
 mod shortcut;
 mod updater;
@@ -387,6 +388,7 @@ pub fn run() {
                     _ => {}
                 });
             }
+            memory::setup(app.handle()); // antes do motor, que a consulta
             engine::setup(app.handle())?;
             voice::setup(app.handle());
             shortcut::setup(app.handle()); // depois da voz, que carrega o settings.json
@@ -421,6 +423,9 @@ pub fn run() {
             shortcut::hotkey_status,
             shortcut::set_hotkey,
             shortcut::hotkey_capture,
+            memory::memory_list,
+            memory::memory_forget,
+            memory::memory_clear,
             updater::update_status,
             updater::update_check,
             updater::update_install,

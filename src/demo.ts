@@ -2,7 +2,7 @@
 // Exemplos: /?demo=listening   /?demo=panel&bg=light   /?demo=settings-audio   /?demo=rest&rest=line
 // Sequências com verificação (resultado em window.__seq): /?demo=seq-download, seq-settings, seq-confirm,
 // seq-transition, seq-error, seq-duplicates, seq-idle-error, seq-privacy, seq-persistent, seq-appearance,
-// seq-clip, seq-card, seq-source, seq-side, seq-hotkey. `maxh=400` simula uma área útil baixa.
+// seq-clip, seq-card, seq-source, seq-side, seq-hotkey, seq-memory. `maxh=400` simula uma área útil baixa.
 // Este módulo só é importado dentro de `if (import.meta.env.DEV)` em main.ts e não entra no build.
 import type { Appearance, RestMode } from "./island.js";
 import * as island from "./island-view.js";
@@ -44,6 +44,7 @@ let settings = {
   input_device: null as string | null,
   wake_display: true,
   screen_vision: false,
+  memory: true,
   auto_update_check: true,
   auto_update_install: false,
 };
@@ -52,6 +53,12 @@ let voiceOptions = [
   { id: "tts-pt", name: "Faber", description: "Masculina. A voz padrão do Spark.", size_mb: 67, installed: true, current: true },
   { id: "tts-pt-cadu", name: "Cadu", description: "Masculina.", size_mb: 67, installed: true, current: false },
   { id: "tts-pt-jeff", name: "Jeff", description: "Masculina.", size_mb: 67, installed: false, current: false },
+];
+
+let facts = [
+  { id: 1, text: "Prefere respostas curtas e diretas.", created: "20/12/2026" },
+  { id: 2, text: "Trabalha num assistente de voz em Rust chamado Spark.", created: "21/12/2026" },
+  { id: 4, text: "Faz reunião de equipe toda segunda-feira às nove.", created: "22/12/2026" },
 ];
 
 let hotkey = { label: "Ctrl+Espaço", is_default: true, registered: params.get("hotkey") !== "taken" };
@@ -164,6 +171,15 @@ const commands: Record<string, Handler> = {
   voice_options: () => voiceOptions.map((v) => ({ ...v })),
   set_voice: (a) => {
     voiceOptions = voiceOptions.map((v) => ({ ...v, current: v.id === a.id, installed: v.installed || v.id === a.id }));
+    return null;
+  },
+  memory_list: () => facts.map((f) => ({ ...f })),
+  memory_forget: (a) => {
+    facts = facts.filter((f) => f.id !== a.id);
+    return null;
+  },
+  memory_clear: () => {
+    facts = [];
     return null;
   },
   hotkey_status: () => ({ ...hotkey }),
@@ -354,6 +370,52 @@ async function seqSettings(): Promise<void> {
   release("get_settings");
   await sleep(200);
   check("leitura antiga descartada após gravação", box.checked && settings.screen_vision);
+}
+
+async function seqMemory(): Promise<void> {
+  emit("spark://overlay-shown", { reason: "text" });
+  await sleep(200);
+  openSettings("memory");
+  await sleep(200);
+  const rows = (): HTMLButtonElement[] => Array.from($("memory-list").querySelectorAll("button"));
+  const clear = $<HTMLButtonElement>("memory-clear");
+  check("memória: lista os fatos", rows().length === 3 && $("memory-empty").hidden === true, rows().length);
+  rows()[1].focus();
+  rows()[1].click();
+  await sleep(150);
+  check("memória: apaga só o escolhido e mantém o foco", rows().length === 2 && facts.every((f) => f.id !== 2) && document.activeElement === rows()[1]);
+  failures.add("memory_forget");
+  rows()[0].click();
+  await sleep(150);
+  check("memória: falha aparece e a linha fica", rows().length === 2 && $("settings-feedback").className.includes("error"));
+  failures.delete("memory_forget");
+  clear.focus();
+  clear.click();
+  await sleep(50);
+  check("memória: apagar tudo pede um segundo clique", rows().length === 2 && clear.textContent === "Apagar tudo mesmo?", clear.textContent);
+  clear.blur();
+  check("memória: sair do botão desiste", clear.textContent === "Apagar tudo", clear.textContent);
+  clear.focus();
+  clear.click();
+  clear.click();
+  await sleep(150);
+  check("memória: vazia", rows().length === 0 && $("memory-empty").hidden === false && clear.disabled);
+  const box = $<HTMLInputElement>("memory-on");
+  box.click();
+  await sleep(100);
+  check("memória: desligar grava só esse campo", settings.memory === false && JSON.stringify(last(calls("set_settings"))) === '{"settings":{"memory":false}}', last(calls("set_settings")));
+  closeSettings();
+  emit("spark://voice-turn", { turn_id: 1, text: "Lembra que eu moro em Recife" });
+  emit("spark://tool", { turn_id: 1, name: "mcp__spark__lembrar" });
+  await sleep(50);
+  check("memória: o estado diz o que faz", $("status-text").textContent === "guardando na memória", $("status-text").textContent);
+  emit("spark://memory", { kind: "saved", text: "Mora em Recife." });
+  emit("spark://done", { turn_id: 1, text: "Pode deixar.", duration_ms: 900 });
+  await sleep(50);
+  check("memória: a conversa mostra o que foi guardado", $("memory-note").textContent === "Guardado na memória: Mora em Recife.", $("memory-note").textContent);
+  emit("spark://voice-turn", { turn_id: 2, text: "Que horas são?" });
+  await sleep(50);
+  check("memória: o aviso some no turno seguinte", $("memory-note").hidden === true);
 }
 
 async function seqHotkey(): Promise<void> {
@@ -1164,6 +1226,7 @@ const SEQUENCES: Record<string, () => Promise<void>> = {
   "seq-side": seqSide,
   "seq-hotkey": seqHotkey,
   "seq-voices": seqVoices,
+  "seq-memory": seqMemory,
 };
 
 export async function start(): Promise<void> {

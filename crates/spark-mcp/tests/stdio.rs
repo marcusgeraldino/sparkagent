@@ -51,6 +51,8 @@ fn lista_as_ferramentas() {
             "abrir_app",
             "definir_volume",
             "encerrar_conversa",
+            "esquecer",
+            "lembrar",
             "obter_volume",
             "ver_tela"
         ]
@@ -75,6 +77,13 @@ fn lista_as_ferramentas() {
     enviar(
         json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
         "name":"definir_volume","arguments":{"nivel":50}}}),
+    );
+    let r = ler();
+    assert_eq!(r["result"]["isError"], true, "{r}");
+
+    enviar(
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{
+        "name":"lembrar","arguments":{"fato":"Prefere respostas curtas"}}}),
     );
     let r = ler();
     assert_eq!(r["result"]["isError"], true, "{r}");

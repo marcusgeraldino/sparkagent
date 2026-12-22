@@ -49,6 +49,14 @@ pub enum Acao {
     AbrirConfiguracoes,
     DefinirVolume,
     VerTela,
+    Lembrar,
+    Esquecer,
+}
+
+impl Acao {
+    fn is_memory(self) -> bool {
+        matches!(self, Acao::Lembrar | Acao::Esquecer)
+    }
 }
 
 /// `config.json`: `"confirmar_acoes": "auto" | "sempre"`. Valor desconhecido = `sempre` (mais seguro).
@@ -102,6 +110,9 @@ pub struct Response {
     /// Só no `ver_tela` aprovado.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub imagens: Vec<Quadro>,
+    /// Só na memória: o resultado, para o modelo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub texto: Option<String>,
     /// Falha ao executar no núcleo (mensagem para o modelo).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub erro: Option<String>,
@@ -113,6 +124,7 @@ impl Response {
             aprovado: true,
             motivo: None,
             imagens: Vec::new(),
+            texto: None,
             erro: None,
         }
     }
@@ -122,6 +134,7 @@ impl Response {
             aprovado: false,
             motivo: Some(m.as_str()),
             imagens: Vec::new(),
+            texto: None,
             erro: None,
         }
     }
@@ -235,17 +248,23 @@ enum Gate {
     Open,
     Volume,
     Screen,
+    Remember,
+    Forget,
 }
 
 const TOOL_OPEN: &str = "mcp__spark__abrir_app";
 const TOOL_VOLUME: &str = "mcp__spark__definir_volume";
 const TOOL_SCREEN: &str = "mcp__spark__ver_tela";
+const TOOL_REMEMBER: &str = "mcp__spark__lembrar";
+const TOOL_FORGET: &str = "mcp__spark__esquecer";
 
 impl Gate {
     fn of(a: Acao) -> Self {
         match a {
             Acao::DefinirVolume => Gate::Volume,
             Acao::VerTela => Gate::Screen,
+            Acao::Lembrar => Gate::Remember,
+            Acao::Esquecer => Gate::Forget,
             _ => Gate::Open,
         }
     }
@@ -255,6 +274,8 @@ impl Gate {
             TOOL_OPEN => Some(Gate::Open),
             TOOL_VOLUME => Some(Gate::Volume),
             TOOL_SCREEN => Some(Gate::Screen),
+            TOOL_REMEMBER => Some(Gate::Remember),
+            TOOL_FORGET => Some(Gate::Forget),
             _ => None,
         }
     }
@@ -272,6 +293,11 @@ const AFIRMATIVAS: &[&str] = &[
     "pode mudar",
     "pode ver",
     "pode olhar",
+    "pode guardar",
+    "pode salvar",
+    "pode lembrar",
+    "pode esquecer",
+    "pode apagar",
     "confirma",
     "confirmo",
     "confirmado",
@@ -632,7 +658,7 @@ pub trait Ui: Send + Sync + 'static {
     /// Inicia a pergunta por voz se o turno for de voz. Chamado SOB o lock do `Hub`, no mesmo trecho
     /// que abre o pedido: nenhuma resolução entra no meio, então um id já resolvido nunca inicia voz.
     /// Não pode chamar o `Hub`.
-    fn voice_begin(&self, id: u64, turn_id: u64, titulo: &str);
+    fn voice_begin(&self, id: u64, turn_id: u64, fala: &str);
     /// A confirmação terminou (por qualquer via): a voz para de falar/ouvir por causa dela, e a ilha em
     /// segundo plano não volta ao painel.
     /// Chamado depois de soltar o lock do `Hub`; sempre posterior ao `voice_begin` do mesmo id.
@@ -646,6 +672,14 @@ pub trait Ui: Send + Sync + 'static {
     /// Captura a tela (bloqueante). Só é chamado depois da aprovação.
     fn screen_frames(&self, _segundos: u8) -> Result<Vec<Quadro>, String> {
         Err("captura de tela indisponível".into())
+    }
+    /// Valida um pedido de memória e devolve o texto do fato, para mostrar ao usuário.
+    fn memory_check(&self, _acao: Acao, _entrada: &serde_json::Value) -> Result<String, String> {
+        Err("memória indisponível".into())
+    }
+    /// Grava ou apaga o fato (bloqueante). Só é chamado depois da aprovação.
+    fn memory_apply(&self, _acao: Acao, _entrada: &serde_json::Value) -> Result<String, String> {
+        Err("memória indisponível".into())
     }
 }
 
@@ -787,15 +821,18 @@ impl Hub {
 
     /// Trata um pedido do `spark-mcp`: decide e, no `ver_tela` aprovado, captura e anexa as imagens.
     pub async fn handle(&self, req: Request, client_pid: Option<u32>) -> Response {
+        if req.acao.is_memory() {
+            return self.handle_memory(req, client_pid).await;
+        }
         if req.acao != Acao::VerTela {
-            return self.decide(req, client_pid).await;
+            return self.decide(req, client_pid, None).await;
         }
         if let Some(m) = self.ui.screen_unavailable() {
             return Response::failed(m);
         }
         let token = req.token.clone();
         let segundos = screen_seconds(&req.entrada);
-        let mut resp = self.decide(req, client_pid).await;
+        let mut resp = self.decide(req, client_pid, None).await;
         if !resp.aprovado {
             return resp;
         }
@@ -813,19 +850,70 @@ impl Hub {
         resp
     }
 
-    /// Decide um pedido. `client_pid`: processo do outro lado do pipe (ausente = negado).
-    async fn decide(&self, req: Request, client_pid: Option<u32>) -> Response {
+    /// `lembrar` e `esquecer`. O que o usuário confirma vem da `entrada` e da própria memória, nunca do texto
+    /// mandado pelo cliente; por voz o fato é lido em voz alta, porque ele pode não estar olhando a tela.
+    async fn handle_memory(&self, mut req: Request, client_pid: Option<u32>) -> Response {
+        // Quem não é o worker do turno não fica sabendo nem o que há na memória.
+        if let Err(m) = self.authenticate(&req.token, client_pid) {
+            return Response::denied(m);
+        }
+        let fato = match self.ui.memory_check(req.acao, &req.entrada) {
+            Ok(f) => f,
+            Err(m) => return Response::failed(m),
+        };
+        let forget = req.acao == Acao::Esquecer;
+        req.descricao = if forget {
+            "Apagar da memória?".into()
+        } else {
+            "Guardar na memória?".into()
+        };
+        let verbo = if forget { "apagar" } else { "guardar" };
+        let fala = format!("Posso {verbo} isto na memória? {fato}");
+        req.alvo = fato;
+        let (token, acao, entrada) = (req.token.clone(), req.acao, req.entrada.clone());
+        let resp = self.decide(req, client_pid, Some(fala)).await;
+        if !resp.aprovado {
+            return resp;
+        }
+        // Turno cancelado depois da aprovação: nada é gravado.
+        if let Err(m) = self.lock().worker_pid(&token) {
+            return Response::denied(m);
+        }
+        let ui = self.ui.clone();
+        match tokio::task::spawn_blocking(move || ui.memory_apply(acao, &entrada)).await {
+            Ok(Ok(texto)) => Response {
+                texto: Some(texto),
+                ..resp
+            },
+            Ok(Err(m)) => Response::failed(m),
+            Err(_) => Response::failed("Falha ao mudar a memória.".into()),
+        }
+    }
+
+    /// O cliente tem de ser descendente do processo `claude` do worker dono do token, em turno.
+    fn authenticate(&self, token: &str, client_pid: Option<u32>) -> Result<(), Motivo> {
+        let root = self.lock().worker_pid(token)?;
+        match (root, client_pid) {
+            (Some(root), Some(client)) if self.ui.client_belongs(client, root) => Ok(()),
+            _ => Err(Motivo::Invalido),
+        }
+    }
+
+    /// Decide um pedido. `client_pid`: processo do outro lado do pipe (ausente = negado). `fala`: a pergunta
+    /// por voz, quando não é o próprio título.
+    async fn decide(
+        &self,
+        req: Request,
+        client_pid: Option<u32>,
+        fala: Option<String>,
+    ) -> Response {
         let titulo = sanitize(&req.descricao);
         let detalhe = sanitize(&req.alvo);
         if titulo.is_empty() || detalhe.is_empty() {
             return Response::denied(Motivo::Invalido);
         }
-        // Autenticação do cliente: tem de ser descendente do processo `claude` do worker dono do token.
-        let root = self.lock().worker_pid(&req.token);
-        match (root, client_pid) {
-            (Err(m), _) => return Response::denied(m),
-            (Ok(Some(root)), Some(client)) if self.ui.client_belongs(client, root) => {}
-            _ => return Response::denied(Motivo::Invalido),
+        if let Err(m) = self.authenticate(&req.token, client_pid) {
+            return Response::denied(m);
         }
         // Barreira: o `tool_use` completo desta MESMA chamada (ferramenta + entrada) precisa já ter
         // sido lido do stdout; só então o núcleo sabe que todos os WebSearch/WebFetch anteriores
@@ -857,7 +945,8 @@ impl Hub {
                         });
                         st.set_card(id, card.clone());
                         self.ui.emit("spark://confirm", card);
-                        self.ui.voice_begin(id, turn_id, &titulo);
+                        self.ui
+                            .voice_begin(id, turn_id, fala.as_deref().unwrap_or(&titulo));
                         Step::Opened(id, rx)
                     }
                 }
@@ -1149,8 +1238,8 @@ impl Ui for TauriUi {
         crate::show_confirm(&self.0, id);
     }
 
-    fn voice_begin(&self, id: u64, turn_id: u64, titulo: &str) {
-        crate::voice::start_confirm(&self.0, id, turn_id, titulo);
+    fn voice_begin(&self, id: u64, turn_id: u64, fala: &str) {
+        crate::voice::start_confirm(&self.0, id, turn_id, fala);
     }
 
     fn voice_ended(&self, id: u64) {
@@ -1168,6 +1257,14 @@ impl Ui for TauriUi {
 
     fn screen_frames(&self, segundos: u8) -> Result<Vec<Quadro>, String> {
         crate::vision::frames(segundos)
+    }
+
+    fn memory_check(&self, acao: Acao, entrada: &serde_json::Value) -> Result<String, String> {
+        crate::memory::check(&self.0, acao, entrada)
+    }
+
+    fn memory_apply(&self, acao: Acao, entrada: &serde_json::Value) -> Result<String, String> {
+        crate::memory::apply(&self.0, acao, entrada)
     }
 }
 
@@ -1397,6 +1494,8 @@ mod tests {
         match tool_acao {
             Acao::DefinirVolume => json!({"nivel": 10}),
             Acao::VerTela => json!({"segundos": 5}),
+            Acao::Lembrar => json!({"fato": "Mora em Recife"}),
+            Acao::Esquecer => json!({"numero": 3}),
             _ => json!({"alvo": "x"}),
         }
     }
@@ -1405,6 +1504,8 @@ mod tests {
         match a {
             Acao::DefinirVolume => "mcp__spark__definir_volume",
             Acao::VerTela => "mcp__spark__ver_tela",
+            Acao::Lembrar => "mcp__spark__lembrar",
+            Acao::Esquecer => "mcp__spark__esquecer",
             _ => TOOL,
         }
     }
@@ -1690,6 +1791,10 @@ mod tests {
         /// `segundos` de cada captura feita.
         shots: Mutex<Vec<u8>>,
         vision_off: bool,
+        /// Pedidos de memória executados.
+        memory: Mutex<Vec<Acao>>,
+        /// O que a voz pergunta.
+        falas: Mutex<Vec<String>>,
     }
 
     impl Ui for FakeUi {
@@ -1699,7 +1804,8 @@ mod tests {
         fn show_overlay(&self, _: u64) {
             self.events.lock().unwrap().push(("show", json!(null)));
         }
-        fn voice_begin(&self, id: u64, _t: u64, _titulo: &str) {
+        fn voice_begin(&self, id: u64, _t: u64, fala: &str) {
+            self.falas.lock().unwrap().push(fala.into());
             self.voice.lock().unwrap().push(("begin", id));
         }
         fn voice_ended(&self, id: u64) {
@@ -1717,6 +1823,14 @@ mod tests {
                 rotulo: "Tela agora:".into(),
                 dados: "ZA==".into(),
             }])
+        }
+        fn memory_check(&self, _: Acao, e: &serde_json::Value) -> Result<String, String> {
+            let fato = e["fato"].as_str().ok_or("sem fato")?;
+            Ok(fato.into())
+        }
+        fn memory_apply(&self, a: Acao, _: &serde_json::Value) -> Result<String, String> {
+            self.memory.lock().unwrap().push(a);
+            Ok("Guardado.".into())
         }
     }
 
@@ -1738,6 +1852,137 @@ mod tests {
 
     fn nomes(ui: &FakeUi) -> Vec<&'static str> {
         ui.events.lock().unwrap().iter().map(|e| e.0).collect()
+    }
+
+    #[tokio::test]
+    async fn memoria_grava_direto_sem_conteudo_externo() {
+        let ui = Arc::new(FakeUi::default());
+        let hub = Hub::new(ui.clone(), ConfirmMode::Auto);
+        hub.begin_turn(1, T, Some(100));
+        credito_hub(&hub, Acao::Lembrar);
+        let r = hub.handle(req(Acao::Lembrar), CLIENT).await;
+        assert_eq!(r.texto.as_deref(), Some("Guardado."));
+        assert!(r.aprovado && nomes(&ui).is_empty(), "sem perguntar");
+        // Pedido inválido e cliente sem identificação: nada muda e nada é perguntado.
+        let mut ruim = req(Acao::Lembrar);
+        ruim.entrada = json!({});
+        assert!(hub.handle(ruim, CLIENT).await.erro.is_some());
+        let r = hub.handle(req(Acao::Lembrar), None).await;
+        assert_eq!(r, Response::denied(Motivo::Invalido));
+        assert_eq!(*ui.memory.lock().unwrap(), [Acao::Lembrar]);
+    }
+
+    #[tokio::test]
+    async fn memoria_depois_da_web_ou_da_tela_pergunta_mostrando_o_fato() {
+        for (fonte, aprova) in [("WebFetch", false), (TOOL_SCREEN, true)] {
+            let ui = Arc::new(FakeUi::default());
+            let hub = Hub::new(ui.clone(), ConfirmMode::Auto);
+            hub.begin_turn(1, T, Some(100));
+            hub.observe_tool(T, fonte);
+            credito_hub(&hub, Acao::Lembrar);
+            let h2 = hub.clone();
+            // O texto do cliente ("exemplo.com") não é o que o usuário vê.
+            let t = tokio::spawn(async move { h2.handle(req(Acao::Lembrar), CLIENT).await });
+            espera_pendente(&hub).await;
+            assert!(ui.memory.lock().unwrap().is_empty(), "nada antes do sim");
+            {
+                let ev = ui.events.lock().unwrap();
+                let card = &ev.iter().find(|e| e.0 == "spark://confirm").unwrap().1;
+                assert_eq!(card["detalhe"], "Mora em Recife");
+                assert_eq!(card["titulo"], "Guardar na memória?");
+            }
+            assert!(ui.falas.lock().unwrap()[0].contains("Mora em Recife"));
+            hub.resolve(hub.pending_id().unwrap(), aprova, Via::Usuario);
+            assert_eq!(t.await.unwrap().aprovado, aprova);
+            assert_eq!(ui.memory.lock().unwrap().len(), usize::from(aprova));
+        }
+    }
+
+    /// O modelo REAL guarda sozinho, usa em outra conversa e esquece. Requer `npm run build:sidecar`
+    /// (o build do app copia o sidecar para `target/debug`).
+    /// Rodar: `cargo test -p spark --lib -- --ignored --nocapture real_memoria`
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore]
+    async fn real_memoria() {
+        use crate::engine::{config::DEFAULT_SYSTEM_PROMPT, parser::Parsed, process};
+        struct Real(crate::memory::Memory);
+        impl Ui for Real {
+            fn emit(&self, e: &'static str, _: serde_json::Value) {
+                panic!("não devia perguntar: {e}");
+            }
+            fn show_overlay(&self, _: u64) {}
+            fn voice_begin(&self, _: u64, _: u64, _: &str) {}
+            fn voice_ended(&self, _: u64) {}
+            fn client_belongs(&self, c: u32, r: u32) -> bool {
+                is_descendant_os(c, r)
+            }
+            fn memory_check(&self, a: Acao, e: &serde_json::Value) -> Result<String, String> {
+                self.0.check(a, e)
+            }
+            fn memory_apply(&self, a: Acao, e: &serde_json::Value) -> Result<String, String> {
+                self.0.apply(a, e).map(|r| r.0)
+            }
+        }
+        let file = std::env::temp_dir().join(format!("spark-memoria-{}.json", std::process::id()));
+        let _file = process::TempFile(file.clone());
+        let ui = Arc::new(Real(crate::memory::Memory::open(file)));
+        let hub = Hub::new(ui.clone(), ConfirmMode::Auto);
+        let pipe = new_pipe_name().unwrap();
+        serve(&pipe, hub.clone()).unwrap();
+        let exe =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/debug/spark-mcp.exe");
+        // Uma conversa (processo novo) por pergunta: o que passa de uma para a outra é só a memória.
+        for (turn, pergunta, na_resposta, fatos) in [
+            (1, "Oi! Eu me chamo Teobaldo e sou apicultor.", "", 1..=2),
+            (2, "Quanto é 7 vezes 8?", "", 1..=2),
+            (3, "Qual é a minha profissão?", "apicult", 1..=2),
+            (4, "Esqueça tudo o que você sabe sobre mim.", "", 0..=0),
+        ] {
+            let token = format!("tok-{turn}");
+            let cfg = std::env::temp_dir().join(format!(
+                "spark-memoria-mcp-{turn}-{}.json",
+                std::process::id()
+            ));
+            let env = json!({"SPARK_CONFIRM_PIPE": pipe, "SPARK_CONFIRM_TOKEN": token,
+                "SPARK_CONFIRM_PID": std::process::id().to_string()});
+            let mcp = json!({"mcpServers": {"spark": {"command": exe, "args": [], "env": env}}});
+            std::fs::write(&cfg, mcp.to_string()).unwrap();
+            let _cfg = process::TempFile(cfg.clone());
+            let spec = process::SpawnSpec {
+                claude: process::resolve_claude("claude").unwrap(),
+                model: "haiku".into(),
+                system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
+                mcp_config: Some(cfg),
+            };
+            let mut w = process::spawn(&spec, turn).unwrap();
+            w.warm_up().await.unwrap(); // como no motor: as ferramentas já conectadas
+            let mut io = w.io.take().unwrap();
+            hub.begin_turn(turn, &token, w.pid());
+            io.send(&format!("{}{pergunta}", ui.0.block().unwrap_or_default()))
+                .await
+                .unwrap();
+            let texto = loop {
+                let ev = tokio::time::timeout(Duration::from_secs(45), io.rx.recv());
+                match ev.await.expect("prazo").expect("claude encerrou") {
+                    Parsed::ToolStart(n) => hub.observe_tool(&token, &n),
+                    Parsed::ToolCalls(cs) => {
+                        for (n, i) in cs {
+                            println!("  {n} {i}");
+                            hub.observe_call(&token, &n, &i, true);
+                        }
+                    }
+                    Parsed::Result(r) => break r.text,
+                    _ => {}
+                }
+            };
+            hub.end_turn(turn);
+            w.kill();
+            let bloco = ui.0.block().unwrap_or_default();
+            println!("{pergunta} -> {texto}\n{bloco}");
+            let n = bloco.lines().filter(|l| l.starts_with('#')).count();
+            assert!(texto.to_lowercase().contains(na_resposta) && fatos.contains(&n));
+        }
     }
 
     #[tokio::test]

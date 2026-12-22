@@ -22,6 +22,8 @@ pub struct Settings {
     /// Visão da tela: guardar os últimos segundos na memória e permitir o `ver_tela`. Padrão: desligado
     /// (quem só atualiza o Spark não passa a ter a tela capturada sem escolher).
     pub screen_vision: bool,
+    /// Memória entre conversas (`memory.rs`). Padrão: ligada; desligar não apaga os fatos.
+    pub memory: bool,
     /// Verificar atualizações sozinho (ao iniciar e a cada 24 h). Padrão: ligado.
     pub auto_update_check: bool,
     /// Instalar sem perguntar, só com o Spark ocioso e fora de uso. Padrão: desligado.
@@ -43,6 +45,7 @@ impl Default for Settings {
             hotkey: None,
             wake_display: true,
             screen_vision: false,
+            memory: true,
             auto_update_check: true,
             auto_update_install: false,
             appearance: Appearance::default(),
@@ -88,6 +91,7 @@ pub struct SettingsPatch {
     pub input_device: Option<Option<String>>,
     pub wake_display: Option<bool>,
     pub screen_vision: Option<bool>,
+    pub memory: Option<bool>,
 }
 
 impl SettingsPatch {
@@ -114,6 +118,7 @@ impl SettingsPatch {
         }
         new.wake_display = self.wake_display.unwrap_or(new.wake_display);
         new.screen_vision = self.screen_vision.unwrap_or(new.screen_vision);
+        new.memory = self.memory.unwrap_or(new.memory);
         new
     }
 }
@@ -136,12 +141,16 @@ pub fn load(path: &Path) -> Settings {
     }
 }
 
-/// Grava de forma atômica: escreve num temporário na mesma pasta, sincroniza e renomeia por cima.
 pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
-    let dir = path.parent().ok_or("caminho de configurações inválido")?;
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("não foi possível criar a pasta de dados: {e}"))?;
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    write_atomic(path, &json).map_err(|e| format!("não foi possível salvar as configurações: {e}"))
+}
+
+/// Grava de forma atômica: escreve num temporário na mesma pasta, sincroniza e renomeia por cima.
+pub fn write_atomic(path: &Path, json: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let tmp = path.with_extension("json.tmp");
     let write = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
@@ -149,9 +158,8 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
         f.sync_all()?;
         std::fs::rename(&tmp, path)
     };
-    write().map_err(|e| {
+    write().inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
-        format!("não foi possível salvar as configurações: {e}")
     })
 }
 
@@ -308,6 +316,16 @@ mod tests {
         assert!(!load(&p).screen_vision, "arquivo antigo: desligada");
         std::fs::write(&p, r#"{"screen_vision":true}"#).unwrap();
         assert!(load(&p).screen_vision);
+    }
+
+    #[test]
+    fn memory_is_on_until_turned_off() {
+        let p = tmp("memory");
+        std::fs::write(&p, "{}").unwrap();
+        let s = load(&p);
+        assert!(s.memory, "arquivo antigo: ligada");
+        let s = patch(r#"{"memory":false}"#).apply(&s);
+        assert!(!s.memory && !patch("{}").apply(&s).memory);
     }
 
     #[test]

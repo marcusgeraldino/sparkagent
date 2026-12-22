@@ -11,7 +11,7 @@ acento azul e o mascote Nodal.
 | `rest` | nada acontecendo | conforme `rest_mode` | nunca |
 | `active` | ouvindo, transcrevendo, pensando, ferramenta, falando, baixando voz, erro | mascote + sinal visual do estado; sem transcrição | nunca |
 | `peek` | mouse parado sobre a ilha (~250 ms) | última pergunta e resposta, botão parar | nunca |
-| `panel` | clique, toque em Ctrl+Espaço, bandeja | menu lateral fixo (Conversa, Aparência, Áudio, Voz, Visão, Atalhos, Atualizações) e a página escolhida | sim |
+| `panel` | clique, toque em Ctrl+Espaço, bandeja | menu lateral fixo (Conversa, Aparência, Áudio, Voz, Visão, Memória, Atalhos, Atualizações) e a página escolhida | sim |
 | `confirm` | `spark://confirm` | cartão de confirmação; tem prioridade sobre todas as outras. Se o painel já estava aberto, aparece dentro dele; abrir o painel depois não move o cartão | sim |
 
 - A transcrição da fala e a resposta **não** aparecem sozinhas: só em `peek` e `panel`. Exceções que sempre aparecem:
