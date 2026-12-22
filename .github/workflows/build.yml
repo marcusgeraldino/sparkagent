@@ -37,7 +37,7 @@ jobs:
           node-version: 22
           cache: npm
 
-      # Rust stable (com rustfmt e clippy) já vem no runner windows-latest.
+      # O rustup do runner instala a versão do rust-toolchain.toml (com rustfmt e clippy) no primeiro uso.
       # O sherpa-onnx (spark-voice) baixa libs estáticas pré-compiladas no build; não precisa de LLVM/clang.
       # O sherpa-onnx-sys baixa as libs nativas para target/sherpa-onnx-prebuilt, e o rust-cache restaurava
       # essa pasta incompleta ("could not find native static library"). Ver o passo "Libs nativas".
