@@ -195,12 +195,12 @@ mod tests {
     #[test]
     fn abandoned_locks_are_cleared_without_touching_models() {
         let dir = tempfile::tempdir().unwrap();
-        let lock = install::acquire_lock(dir.path(), "tts-pt-dii", LOCK_STALE_AFTER).unwrap();
+        let lock = install::acquire_lock(dir.path(), "tts-pt-jeff", LOCK_STALE_AFTER).unwrap();
         std::mem::forget(lock); // o processo morreu no meio
-        std::fs::create_dir(dir.path().join("tts-pt-dii")).unwrap();
+        std::fs::create_dir(dir.path().join("tts-pt-jeff")).unwrap();
         clear_abandoned_locks(dir.path());
-        assert!(install::acquire_lock(dir.path(), "tts-pt-dii", LOCK_STALE_AFTER).is_ok());
-        assert!(dir.path().join("tts-pt-dii").is_dir());
+        assert!(install::acquire_lock(dir.path(), "tts-pt-jeff", LOCK_STALE_AFTER).is_ok());
+        assert!(dir.path().join("tts-pt-jeff").is_dir());
     }
 
     #[test]

@@ -110,28 +110,6 @@ pub const CATALOG: &[ModelSpec] = &[
         max_extracted_bytes: 97_500_000,
         max_entries: 480,
     },
-    ModelSpec {
-        id: "tts-pt-dii",
-        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_BR-dii-high.tar.bz2",
-        kind: Kind::TarBz2,
-        size_hint_mb: 67,
-        required_files: &["pt_BR-dii-high.onnx", "tokens.txt", "espeak-ng-data/"],
-        sha256: Some("76bdf009bb29e69b12336de833d0d219ffa558f4281330eb141e4a0569c108a2"),
-        max_download_bytes: 80_700_000,
-        max_extracted_bytes: 97_500_000,
-        max_entries: 480,
-    },
-    ModelSpec {
-        id: "tts-pt-miro",
-        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_BR-miro-high.tar.bz2",
-        kind: Kind::TarBz2,
-        size_hint_mb: 67,
-        required_files: &["pt_BR-miro-high.onnx", "tokens.txt", "espeak-ng-data/"],
-        sha256: Some("7f30d1c3421362a60381807543aeafd7e1cd0acbcb92c349a29908526c6f4e6f"),
-        max_download_bytes: 80_700_000,
-        max_extracted_bytes: 97_500_000,
-        max_entries: 480,
-    },
 ];
 
 /// Uma voz que o usuário pode escolher. `id` é o do modelo no [`CATALOG`].
@@ -161,16 +139,6 @@ pub const VOICES: &[VoiceInfo] = &[
         id: "tts-pt-jeff",
         name: "Jeff",
         description: "Masculina.",
-    },
-    VoiceInfo {
-        id: "tts-pt-dii",
-        name: "Dii",
-        description: "Feminina. Licença só para uso não comercial.",
-    },
-    VoiceInfo {
-        id: "tts-pt-miro",
-        name: "Miro",
-        description: "Masculina. Licença só para uso não comercial.",
     },
 ];
 
