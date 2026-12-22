@@ -7,7 +7,7 @@
 use crate::island::{Appearance, Point};
 use crate::settings::{self, Settings, SettingsPatch};
 use serde::{Deserialize, Serialize};
-use spark_voice::{DeviceInUse, Voice, VoiceConfig, VoiceEvent};
+use spark_voice::{DeviceInUse, ErrorSource, Voice, VoiceConfig, VoiceEvent};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Listener, Manager, State};
@@ -38,19 +38,29 @@ pub struct VoiceStatus {
     /// Há sessão de voz em andamento, mesmo em `idle` (esperando o modelo ou na pausa antes de voltar a
     /// ouvir): a interface ainda oferece "parar".
     pub conversation: bool,
+    /// Com `state: error`, o dispositivo que falhou (`"input"` ou `"output"`), vindo de quem emitiu o
+    /// erro; `null` nos demais estados e erros. A interface só silencia `"output"` em repouso.
+    pub error_source: Option<&'static str>,
 }
+
+/// Estado, detalhe e origem do erro a publicar.
+type StatusChange = (VoiceState, Option<String>, Option<ErrorSource>);
 
 /// O status a publicar, se algo mudou. `change`: estado e detalhe novos (`None` = só a conversa).
 fn next_status(
     current: &VoiceStatus,
-    change: Option<(VoiceState, Option<String>)>,
+    change: Option<StatusChange>,
     conversation: bool,
 ) -> Option<VoiceStatus> {
-    let (state, detail) = change.unwrap_or_else(|| (current.state, current.detail.clone()));
+    let (state, detail, error_source) = match change {
+        Some((state, detail, source)) => (state, detail, source.map(ErrorSource::as_str)),
+        None => (current.state, current.detail.clone(), current.error_source),
+    };
     let new = VoiceStatus {
         state,
         detail,
         conversation,
+        error_source,
     };
     (new != *current).then_some(new)
 }
@@ -375,7 +385,12 @@ impl VoiceHub {
                 .then(|| lock(&self.audio).notice())
                 .flatten()
         });
-        self.publish(app, Some((state, detail)));
+        self.publish(app, Some((state, detail, None)));
+    }
+
+    /// `error` com a origem informada pelo motor de voz.
+    fn set_error(&self, app: &AppHandle, detail: String, source: Option<ErrorSource>) {
+        self.publish(app, Some((VoiceState::Error, Some(detail), source)));
     }
 
     /// A conversa contínua pode ter começado ou acabado sem o estado mudar. Chamar sem `conv` travado.
@@ -383,7 +398,7 @@ impl VoiceHub {
         self.publish(app, None);
     }
 
-    fn publish(&self, app: &AppHandle, change: Option<(VoiceState, Option<String>)>) {
+    fn publish(&self, app: &AppHandle, change: Option<StatusChange>) {
         let _order = lock(&self.publishing);
         let conversation = lock(&self.conv).conversation;
         let new = {
@@ -416,6 +431,7 @@ pub fn setup(app: &AppHandle) {
             state: VoiceState::Loading,
             detail: Some("Preparando voz…".into()),
             conversation: false,
+            error_source: None,
         }),
         publishing: Mutex::new(()),
         writing: Mutex::new(()),
@@ -547,7 +563,7 @@ fn on_voice_event(app: &AppHandle, ev: VoiceEvent) {
             ev,
             VoiceEvent::Cancelled
                 | VoiceEvent::Ready
-                | VoiceEvent::Error(_)
+                | VoiceEvent::Error { .. }
                 | VoiceEvent::Level(_)
                 | VoiceEvent::OutputDevice(_)
                 | VoiceEvent::InputDevice(_)
@@ -612,9 +628,9 @@ fn on_voice_event(app: &AppHandle, ev: VoiceEvent) {
         }
         VoiceEvent::OutputDevice(d) => on_audio_device(app, &h, d, false),
         VoiceEvent::InputDevice(d) => on_audio_device(app, &h, d, true),
-        VoiceEvent::Error(msg) => {
-            log::warn!("voz: {msg}");
-            h.set_status(app, VoiceState::Error, Some(msg));
+        VoiceEvent::Error { message, source } => {
+            log::warn!("voz: {message}");
+            h.set_error(app, message, source);
         }
     }
 }
@@ -1264,17 +1280,50 @@ mod tests {
             state: VoiceState::Idle,
             detail: Some("aviso".into()),
             conversation: false,
+            error_source: None,
         };
         assert_eq!(next_status(&idle, None, false), None);
         let talking = next_status(&idle, None, true).unwrap();
         assert!(talking.conversation);
         assert_eq!((talking.state, &talking.detail), (idle.state, &idle.detail));
-        let listening = next_status(&talking, Some((VoiceState::Listening, None)), true).unwrap();
+        let change = Some((VoiceState::Listening, None, None));
+        let listening = next_status(&talking, change.clone(), true).unwrap();
         assert!(listening.conversation && listening.state == VoiceState::Listening);
-        assert_eq!(
-            next_status(&listening, Some((VoiceState::Listening, None)), true),
-            None
+        assert_eq!(next_status(&listening, change, true), None);
+    }
+
+    #[test]
+    fn the_error_source_is_published_with_the_error_and_leaves_with_it() {
+        let idle = VoiceStatus {
+            state: VoiceState::Idle,
+            detail: None,
+            conversation: false,
+            error_source: None,
+        };
+        let failed = |source| Some((VoiceState::Error, Some("falhou".to_string()), source));
+        let mic = next_status(&idle, failed(Some(ErrorSource::Input)), false).unwrap();
+        assert_eq!(mic.error_source, Some("input"));
+        // a conversa mudando não perde a origem
+        let talking = next_status(&mic, None, true).unwrap();
+        assert_eq!(talking.error_source, Some("input"));
+        // mesmo texto, outra origem: publica
+        let out = next_status(&mic, failed(Some(ErrorSource::Output)), false).unwrap();
+        assert_eq!(out.error_source, Some("output"));
+        // erro que não é de dispositivo e saída do erro: null
+        let other = next_status(&out, failed(None), false).unwrap();
+        assert_eq!(other.error_source, None);
+        let back = next_status(&mic, Some((VoiceState::Idle, None, None)), false).unwrap();
+        assert_eq!(back.error_source, None);
+        // o campo vai sempre no payload, como `null` quando não há origem
+        let json = |s: &VoiceStatus| serde_json::to_value(s).unwrap();
+        assert_eq!(json(&mic)["error_source"], "input");
+        assert!(
+            json(&back)
+                .as_object()
+                .unwrap()
+                .contains_key("error_source")
         );
+        assert!(json(&back)["error_source"].is_null());
     }
 
     #[test]

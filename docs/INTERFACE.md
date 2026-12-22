@@ -16,6 +16,9 @@ Windows 11, acento azul e o mascote Nodal.
 
 - A transcrição da fala e a resposta **não** aparecem sozinhas: só em `peek` e `panel`. Exceções que sempre aparecem:
   confirmação de ação e mensagem curta de erro (uma linha em `active`, por ~6 s).
+- **Silêncio em repouso:** só o erro de voz com `error_source: "output"` (perda da saída, como o monitor em descanso) não
+  abre a cápsula, e só sem uso: fora da carga, sem conversa, voz ou turno em andamento, confirmação, painel aberto nem
+  ação recente. Microfone (`"input"`) e erros sem origem (`null`) sempre aparecem.
 - Fim da interação por voz: volta a `rest` após ~1,5 s. `panel` aberto pelo usuário só fecha por Esc, clique fora ou atalho.
 - O painel muda de tamanho conforme a página (conversa, configurações e suas seções), sempre com animação.
 
@@ -62,6 +65,13 @@ type Layout = {                   // onde a ilha se prende dentro da janela, e o
 | `spark://overlay-shown` | `{ reason: "text" \| "voice" \| "confirm" }` | `text`: abre `panel` e foca o campo; `voice`: `active`; `confirm`: espera `spark://confirm` |
 | `spark://island-rest` | `null` | recolhe para `rest` (perda de foco, atalho, bandeja, confirmação encerrada em segundo plano) |
 | `spark://appearance` | `Appearance` | reaplica o modo |
+
+`spark://voice` e `voice_status` levam `error_source: "input" | "output" | null`: com `state: "error"`, o dispositivo que
+falhou (`"input"` = microfone, `"output"` = saída de áudio), definido pelo `spark-voice` onde o erro nasce, nunca pelo
+texto de `detail`. É `null` nos outros estados e nos erros que não são de dispositivo (download, carga, síntese,
+transcrição).
+
+A interface só chama `island_layout` depois de registrar os ouvintes dos eventos do núcleo.
 
 Ao **crescer**, a interface chama `island_layout` com o tamanho novo, espera e só então anima. Ao **encolher**, anima e só
 então chama. Assim nada é cortado e fora da ilha os cliques passam para o app de trás.

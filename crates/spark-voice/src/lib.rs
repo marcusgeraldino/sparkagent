@@ -111,8 +111,30 @@ pub enum VoiceEvent {
     OutputDevice(DeviceInUse),
     /// O microfone em uso mudou (idem).
     InputDevice(DeviceInUse),
-    /// Mensagem legível em português.
-    Error(String),
+    Error {
+        /// Legível em português.
+        message: String,
+        /// O dispositivo de áudio que falhou; `None` quando o erro não é de dispositivo.
+        source: Option<ErrorSource>,
+    },
+}
+
+/// Lado do áudio de um [`VoiceEvent::Error`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorSource {
+    /// Microfone.
+    Input,
+    /// Saída (alto-falante, fone, som do monitor).
+    Output,
+}
+
+impl ErrorSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorSource::Input => "input",
+            ErrorSource::Output => "output",
+        }
+    }
 }
 
 #[derive(Debug)]

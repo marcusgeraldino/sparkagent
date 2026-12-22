@@ -216,7 +216,7 @@ Tocar Ctrl+Espaço rápido cancela a voz ativa; sem voz, abre ou recolhe o paine
 
 | Evento | Payload |
 |---|---|
-| `spark://voice` | `VoiceStatus` (mudou o estado, o detalhe ou `conversation`) |
+| `spark://voice` | `VoiceStatus` (mudou o estado, o detalhe, `conversation` ou `error_source`) |
 | `spark://voice-level` | `{ level: number }`, de 0 a 1, até ~20/s, só durante `listening` |
 | `spark://voice-turn` | `{ turn_id: number, text: string }`: o núcleo transcreveu e já chamou `ask`; a interface adota esse turno como o atual (pergunta = `text`) |
 | `spark://models` | `{ id: string, downloaded: number, total: number \| null, done: boolean }`: download dos modelos (1ª execução) |
@@ -226,6 +226,7 @@ type VoiceStatus = {
   state: "loading" | "idle" | "listening" | "transcribing" | "speaking" | "off" | "error";
   detail: string | null;   // ex.: "Baixando modelos de voz…", "Microfone não encontrado"
   conversation: boolean;   // há sessão de voz em andamento, mesmo em "idle"
+  error_source: "input" | "output" | null; // em "error": microfone ou saída; null se não for de dispositivo
 };
 ```
 `loading` = baixando/carregando modelos; `idle` = esperando "Spark"; `off` = voz desativada/indisponível (o texto continua funcionando).
