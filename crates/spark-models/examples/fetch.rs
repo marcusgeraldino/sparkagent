@@ -1,13 +1,14 @@
 //! Baixa os modelos do catálogo para a pasta do Spark (ou para a pasta passada como argumento)
 //! e lista o conteúdo de cada um.
 //!
-//! cargo run -p spark-models --example fetch [-- <models_dir>]
+//! cargo run -p spark-models --example fetch [-- <models_dir> [id...]]
+//! Sem ids: os modelos da primeira execução (só a voz padrão).
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use spark_models::{CATALOG, ensure_all_report, is_ready, model_dir};
+use spark_models::{CATALOG, DEFAULT_VOICE, ensure_all_report, is_ready, model_dir};
 
 fn default_models_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let appdata = std::env::var_os("APPDATA").ok_or("variável APPDATA não definida")?;
@@ -45,7 +46,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     println!("models_dir = {}", models_dir.display());
 
-    let ids: Vec<&str> = CATALOG.iter().map(|s| s.id).collect();
+    let asked: Vec<String> = std::env::args().skip(2).collect();
+    let ids: Vec<&str> = if asked.is_empty() {
+        CATALOG
+            .iter()
+            .map(|s| s.id)
+            .filter(|id| *id == DEFAULT_VOICE || spark_models::voice(id).is_none())
+            .collect()
+    } else {
+        asked.iter().map(String::as_str).collect()
+    };
     let reports = ensure_all_report(&models_dir, &ids, |p| {
         let total = p
             .total

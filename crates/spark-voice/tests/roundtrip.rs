@@ -41,3 +41,26 @@ fn tts_then_asr_roundtrip() {
         "obtido: {text}"
     );
 }
+
+/// Todas as vozes instaladas: carregam no mesmo processo (o espeak-ng é global) e são entendidas pelo ASR.
+#[test]
+#[ignore = "precisa dos modelos baixados"]
+fn every_installed_voice_is_intelligible() {
+    let asr = Transcriber::load(&dir()).expect("asr");
+    let mut voices: Vec<String> = std::fs::read_dir(dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n == "tts-pt" || (n.starts_with("tts-pt-") && !n.contains('.')))
+        .collect();
+    voices.sort();
+    assert!(!voices.is_empty());
+    for id in voices {
+        let tts = Synthesizer::load_voice(&dir(), &id).expect("tts");
+        let audio = tts
+            .synthesize("Amanhã de manhã vou abrir a calculadora", || true)
+            .expect("síntese");
+        let text = norm(&asr.transcribe(&audio, tts.sample_rate()));
+        println!("{id} ({} Hz): {text}", tts.sample_rate());
+        assert!(text.contains("calculadora"), "{id}: {text}");
+    }
+}

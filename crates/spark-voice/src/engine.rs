@@ -75,9 +75,13 @@ pub enum Msg {
     Shutdown,
 }
 
-pub struct Job {
-    epoch: u64,
-    text: String,
+pub enum Job {
+    Say {
+        epoch: u64,
+        text: String,
+    },
+    /// As próximas frases saem nesta voz.
+    Voice(Box<Synthesizer>),
 }
 
 // ------------------------------------------------------------------ reprodução
@@ -168,7 +172,7 @@ impl Playback {
         let prev = self.state.fetch_add(n, Ordering::SeqCst);
         let epoch = prev >> 32;
         for text in sentences {
-            let _ = jobs.send(Job { epoch, text });
+            let _ = jobs.send(Job::Say { epoch, text });
         }
     }
 
@@ -509,21 +513,25 @@ impl Output {
 
 fn synth_thread(
     rx: Receiver<Job>,
-    tts: Arc<Synthesizer>,
+    mut tts: Synthesizer,
     pb: Arc<Playback>,
     events: Sender<VoiceEvent>,
     output_device: Option<String>,
 ) {
     let mut out = Output::new(output_device);
     let mut resampler: Option<(u32, LinearResampler)> = None;
-    let tts_rate = tts.sample_rate();
 
     // Abre a saída já na partida para o primeiro som sair rápido (e para detectar problemas cedo).
     let _ = out.ensure(&pb, &events);
 
     loop {
-        let job = match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(j) => j,
+        let (epoch, text) = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Job::Say { epoch, text }) => (epoch, text),
+            Ok(Job::Voice(voice)) => {
+                tts = *voice;
+                resampler = None; // a taxa de amostragem pode ser outra
+                continue;
+            }
             Err(RecvTimeoutError::Timeout) => {
                 // Ocioso (ou com áudio travado): acompanha o padrão do Windows, monitora a saída e
                 // tenta reabrir periodicamente.
@@ -540,21 +548,21 @@ fn synth_thread(
         out.sync_selection(&pb, &events);
         out.follow_system(&pb, true);
         out.check_health(&pb, &events);
-        if job.epoch != pb.epoch() {
+        if epoch != pb.epoch() {
             continue;
         }
-        let Some(rate) = out.ensure_waiting(&pb, &events, job.epoch) else {
-            pb.finish_job(job.epoch); // cancelado ou sem saída no prazo: descarta a frase
+        let Some(rate) = out.ensure_waiting(&pb, &events, epoch) else {
+            pb.finish_job(epoch); // cancelado ou sem saída no prazo: descarta a frase
             continue;
         };
-        let epoch = job.epoch;
         let pbk = pb.clone();
-        let samples = tts.synthesize(&job.text, move || pbk.epoch() == epoch);
-        if job.epoch != pb.epoch() {
+        let samples = tts.synthesize(&text, move || pbk.epoch() == epoch);
+        if epoch != pb.epoch() {
             continue; // interrompido durante a síntese
         }
         match samples {
             Some(mut s) if !s.is_empty() => {
+                let tts_rate = tts.sample_rate();
                 if rate as i32 != tts_rate {
                     if resampler.as_ref().is_none_or(|(r, _)| *r != rate) {
                         resampler =
@@ -683,7 +691,7 @@ fn run(
     let (kws, vad, tts) = std::thread::scope(|s| {
         let k = s.spawn(|| models::load_kws(&dir, &cfg.keyword, cfg.kws_threshold, KWS_BOOST));
         let v = s.spawn(|| models::load_vad(&dir));
-        let t = s.spawn(|| Synthesizer::load(&dir));
+        let t = s.spawn(|| Synthesizer::load_voice(&dir, &cfg.tts_model));
         fn j<T>(r: std::thread::Result<Result<T, VoiceError>>) -> Result<T, VoiceError> {
             r.unwrap_or_else(|_| Err(VoiceError::Thread("falha ao carregar modelos".into())))
         }
@@ -691,7 +699,6 @@ fn run(
     });
     let (kws, vad, tts) = (kws?, vad?, tts?);
 
-    let tts = Arc::new(tts);
     {
         let (pb, events, dev) = (pb.clone(), events.clone(), cfg.output_device.clone());
         std::thread::Builder::new()
@@ -1228,7 +1235,8 @@ mod tests {
         // sem dispositivo de saída utilizável nos testes: usa um id que não existe E sem padrão não dá
         // para garantir; então só exercitamos o cancelamento, que independe do hardware.
         pb.enqueue(&jtx, vec!["a".into()]);
-        let job = jrx.recv().unwrap();
+        let epoch = pb.epoch();
+        assert!(matches!(jrx.recv().unwrap(), Job::Say { .. }));
         pb.stop(); // Esc
         let mut out = Output::new(None);
         let t = Instant::now();
@@ -1239,7 +1247,7 @@ mod tests {
                 let (tx, _rx) = std::sync::mpsc::channel();
                 tx
             },
-            job.epoch,
+            epoch,
         );
         if r.is_none() {
             assert!(
@@ -1257,7 +1265,7 @@ mod tests {
         pb.enqueue(&jtx, vec!["a".into(), "b".into()]);
         assert!(pb.busy());
         let j = jrx.recv().unwrap();
-        assert_eq!(j.epoch, 0);
+        assert!(matches!(j, Job::Say { epoch: 0, .. }));
         pb.finish_job(0);
         assert!(pb.busy()); // ainda falta uma
         pb.finish_job(0);

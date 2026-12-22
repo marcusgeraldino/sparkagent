@@ -72,6 +72,9 @@
               <button type="button" role="tab" class="nav-item" id="tab-audio" title="Áudio" aria-label="Áudio" aria-controls="page-audio" aria-selected="false" tabindex="-1">
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 8v4h3l4 3.500v-11L6 8zM13 7.500a4 4 0 0 1 0 5M15.300 5.500a7 7 0 0 1 0 9"/></svg><span>Áudio</span>
               </button>
+              <button type="button" role="tab" class="nav-item" id="tab-voice" title="Voz" aria-label="Voz" aria-controls="page-voice" aria-selected="false" tabindex="-1">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 8.500v3M6.500 6v8M10 3.500v13M13.500 6v8M17 8.500v3"/></svg><span>Voz</span>
+              </button>
               <button type="button" role="tab" class="nav-item" id="tab-vision" title="Visão" aria-label="Visão" aria-controls="page-vision" aria-selected="false" tabindex="-1">
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 10s3-5 8-5 8 5 8 5-3 5-8 5-8-5-8-5z"/><circle cx="10" cy="10" r="2.300"/></svg><span>Visão</span>
               </button>
@@ -188,6 +191,14 @@
                   <div class="page-foot">
                     <p class="inuse" id="audio-inuse">Em uso agora: —</p>
                     <button type="button" class="btn" id="audio-refresh">Atualizar lista</button>
+                  </div>
+                </section>
+
+                <section class="page" role="tabpanel" id="page-voice" aria-labelledby="tab-voice" tabindex="-1" hidden>
+                  <ul class="voice-list" id="voice-list" aria-label="Vozes do Spark"></ul>
+                  <div class="page-foot">
+                    <p class="inuse">As vozes funcionam no seu computador, sem internet, depois de baixadas.</p>
+                    <button type="button" class="btn" id="voice-test">Ouvir a voz atual</button>
                   </div>
                 </section>
 

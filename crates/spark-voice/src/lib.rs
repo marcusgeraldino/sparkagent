@@ -5,7 +5,7 @@
 //! * KWS (sherpa-onnx, zipformer 3.3M) escuta o microfone continuamente (barato);
 //! * Silero VAD delimita a frase depois da ativação;
 //! * NeMo parakeet-tdt-0.6b-v3 (int8) transcreve (pt-BR);
-//! * Piper VITS (pt_BR-faber-medium) fala, frase a frase, em fila.
+//! * Piper VITS (pt_BR, voz à escolha) fala, frase a frase, em fila.
 //!
 //! Nenhum áudio é gravado em disco e transcrições só são logadas em nível `debug`.
 
@@ -28,10 +28,12 @@ pub use devices::{
 };
 pub use models::{Synthesizer, Transcriber};
 
-/// Configuração. `models_dir` contém as pastas `kws-en/`, `vad/`, `asr-pt/` e `tts-pt/`.
+/// Configuração. `models_dir` contém as pastas `kws-en/`, `vad/`, `asr-pt/` e a da voz (`tts_model`).
 #[derive(Debug, Clone)]
 pub struct VoiceConfig {
     pub models_dir: PathBuf,
+    /// Pasta da voz sintética dentro de `models_dir`. Padrão: `tts-pt`.
+    pub tts_model: String,
     /// Palavra de ativação (ex.: "SPARK").
     pub keyword: String,
     /// Limiar do KWS (0..1). Menor = mais sensível (e mais falsos disparos). Padrão calibrado: 0.25.
@@ -66,6 +68,7 @@ impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             models_dir: PathBuf::new(),
+            tts_model: models::DEFAULT_TTS.into(),
             keyword: "SPARK".into(),
             kws_threshold: engine::DEFAULT_KWS_THRESHOLD,
             input_device: None,
@@ -173,7 +176,7 @@ impl Voice {
     /// Verifica os arquivos de modelo (síncrono, barato) e inicia as threads. Os modelos carregam em
     /// segundo plano; `VoiceEvent::Ready` indica o fim. Retorna imediatamente.
     pub fn start(cfg: VoiceConfig, events: Sender<VoiceEvent>) -> Result<Voice, VoiceError> {
-        models::preflight(&cfg.models_dir)?;
+        models::preflight(&cfg.models_dir, &cfg.tts_model)?;
         let (tx, rx) = channel();
         let (jobs, jobs_rx) = channel();
         let playback = engine::Playback::new(events.clone());
@@ -242,6 +245,12 @@ impl Voice {
     /// Chame ao abrir o overlay: quando o usuário falar, o modelo já estará quente.
     pub fn preload(&self) {
         let _ = self.tx.send(engine::Msg::Preload);
+    }
+
+    /// Troca a voz sem reiniciar. As frases que já estavam na fila saem na voz anterior. Quem chama
+    /// carrega a voz antes ([`Synthesizer::load_voice`]), fora da thread de síntese, e trata a falha.
+    pub fn set_voice(&self, voice: Synthesizer) {
+        let _ = self.jobs.send(engine::Job::Voice(Box::new(voice)));
     }
 
     /// Troca a saída sem reiniciar (`None` = padrão do Windows, que passa a ser acompanhado). A troca

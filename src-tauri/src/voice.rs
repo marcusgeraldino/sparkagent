@@ -7,12 +7,18 @@
 use crate::island::{Appearance, Point};
 use crate::settings::{self, Settings, SettingsPatch};
 use serde::{Deserialize, Serialize};
-use spark_voice::{DeviceInUse, ErrorSource, Voice, VoiceConfig, VoiceEvent};
+use spark_voice::{DeviceInUse, ErrorSource, Synthesizer, Voice, VoiceConfig, VoiceEvent};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Listener, Manager, State};
 
-const MODEL_IDS: &[&str] = &["kws-en", "vad", "asr-pt", "tts-pt"];
+/// Modelos da voz: os fixos mais a voz sintética escolhida.
+fn model_ids(voice: &'static str) -> [&'static str; 4] {
+    ["kws-en", "vad", "asr-pt", voice]
+}
+
 /// Ferramenta MCP que o modelo chama quando o usuário encerra a conversa por voz.
 const END_TOOL: &str = "mcp__spark__encerrar_conversa";
 const SCREEN_TOOL: &str = "mcp__spark__ver_tela";
@@ -314,6 +320,8 @@ pub struct VoiceHub {
     settings: Mutex<Settings>,
     /// Dispositivos que o motor está usando agora (rótulos) e se caíram no padrão por falta do salvo.
     audio: Mutex<AudioInUse>,
+    /// Há uma troca de voz (download e carga) em andamento.
+    switching: AtomicBool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -442,6 +450,7 @@ pub fn setup(app: &AppHandle) {
                 .unwrap_or_default(),
         ),
         audio: Mutex::new(AudioInUse::default()),
+        switching: AtomicBool::new(false),
     });
     listen_engine(app);
     let app = app.clone();
@@ -454,52 +463,64 @@ fn download_message(missing: &[&spark_models::ModelSpec]) -> String {
     format!("Baixando modelos de voz (~{mb} MB)…")
 }
 
+fn models_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map(|d| d.join("models"))
+        .map_err(|e| format!("Sem pasta de dados: {e}"))
+}
+
+/// Baixa o que faltar de `ids`, publicando o progresso em `spark://models`.
+async fn download(app: &AppHandle, dir: &Path, ids: &[&str]) -> Result<(), String> {
+    let progress_app = app.clone();
+    let res = spark_models::ensure_all(dir, ids, move |p| {
+        let _ = progress_app.emit(
+            "spark://models",
+            ModelsProgress {
+                id: &p.id,
+                downloaded: p.downloaded,
+                total: p.total,
+                done: false,
+            },
+        );
+    })
+    .await;
+    let _ = app.emit(
+        "spark://models",
+        ModelsProgress {
+            id: "",
+            downloaded: 0,
+            total: None,
+            done: true,
+        },
+    );
+    res.map_err(|e| e.to_string())
+}
+
 async fn init(app: AppHandle) {
     let Some(h) = hub(&app) else { return };
-    let models_dir = match app.path().app_data_dir() {
-        Ok(d) => d.join("models"),
+    let models_dir = match models_dir(&app) {
+        Ok(d) => d,
         Err(e) => {
-            h.set_status(
-                &app,
-                VoiceState::Off,
-                Some(format!("Sem pasta de dados: {e}")),
-            );
+            h.set_status(&app, VoiceState::Off, Some(e));
             return;
         }
     };
+    // Instância única: um lock que já existe é de um download interrompido.
+    spark_models::clear_abandoned_locks(&models_dir);
 
-    let missing: Vec<_> = MODEL_IDS
+    let voice_id = lock(&h.settings).voice_id();
+    let ids = model_ids(voice_id);
+    let missing: Vec<_> = ids
         .iter()
         .filter_map(|id| spark_models::spec(id))
         .filter(|s| !spark_models::is_ready(&models_dir, s))
         .collect();
     if !missing.is_empty() {
         h.set_status(&app, VoiceState::Loading, Some(download_message(&missing)));
-        let progress_app = app.clone();
-        let res = spark_models::ensure_all(&models_dir, MODEL_IDS, move |p| {
-            let _ = progress_app.emit(
-                "spark://models",
-                ModelsProgress {
-                    id: &p.id,
-                    downloaded: p.downloaded,
-                    total: p.total,
-                    done: false,
-                },
-            );
-        })
-        .await;
-        let _ = app.emit(
-            "spark://models",
-            ModelsProgress {
-                id: "",
-                downloaded: 0,
-                total: None,
-                done: true,
-            },
-        );
-        if let Err(e) = res {
+        if let Err(e) = download(&app, &models_dir, &ids).await {
             log::warn!("falha ao baixar modelos de voz: {e}");
-            let (state, detail) = download_failure(&e.to_string());
+            let (state, detail) = download_failure(&e);
             h.set_status(&app, state, Some(detail));
             return;
         }
@@ -512,6 +533,7 @@ async fn init(app: AppHandle) {
     );
     let (tx, rx) = std::sync::mpsc::channel();
     let mut cfg = VoiceConfig::new(models_dir);
+    cfg.tts_model = voice_id.into();
     {
         let st = lock(&h.settings);
         cfg.output_device = st.output_device.clone();
@@ -1221,6 +1243,109 @@ pub async fn set_settings(
     Ok(())
 }
 
+// ───────────────────────── voz do Spark ─────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VoiceOption {
+    id: &'static str,
+    name: &'static str,
+    description: &'static str,
+    /// Tamanho do download.
+    size_mb: u32,
+    installed: bool,
+    current: bool,
+}
+
+/// Vozes disponíveis, com o que já foi baixado e qual está em uso.
+#[tauri::command]
+pub async fn voice_options(
+    app: AppHandle,
+    state: State<'_, VoiceHub>,
+) -> Result<Vec<VoiceOption>, String> {
+    let dir = models_dir(&app)?;
+    let current = lock(&state.settings).voice_id();
+    Ok(spark_models::VOICES
+        .iter()
+        .filter_map(|v| {
+            let spec = spark_models::spec(v.id)?;
+            Some(VoiceOption {
+                id: v.id,
+                name: v.name,
+                description: v.description,
+                size_mb: spec.size_hint_mb,
+                installed: spark_models::is_ready(&dir, spec),
+                current: v.id == current,
+            })
+        })
+        .collect())
+}
+
+/// Marca a troca de voz em andamento; desmarca ao sair de escopo, inclusive em erro.
+struct Switching<'a>(&'a AtomicBool);
+
+impl<'a> Switching<'a> {
+    fn begin(flag: &'a AtomicBool) -> Option<Self> {
+        // `then`, não `then_some`: um guarda criado à toa desmarcaria a troca em andamento.
+        (!flag.swap(true, Ordering::SeqCst)).then(|| Self(flag))
+    }
+}
+
+impl Drop for Switching<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Troca a voz do Spark: baixa se faltar, carrega, grava e aplica, sem reiniciar. Só grava depois de a
+/// voz carregar; qualquer falha deixa a anterior valendo. Sem conversa em curso, diz uma frase na nova.
+#[tauri::command]
+pub async fn set_voice(
+    app: AppHandle,
+    state: State<'_, VoiceHub>,
+    id: String,
+) -> Result<(), String> {
+    let voice = spark_models::voice(&id).ok_or("Essa voz não existe.")?;
+    let _switching =
+        Switching::begin(&state.switching).ok_or("Já há uma troca de voz em andamento.")?;
+    // A partida lê a voz uma vez e pode estar baixando modelos.
+    if state.state() == VoiceState::Loading {
+        return Err("A voz ainda está sendo preparada; tente de novo em instantes.".into());
+    }
+    let dir = models_dir(&app)?;
+    download(&app, &dir, &[voice.id])
+        .await
+        .map_err(|e| format!("Não foi possível baixar a voz: {e}"))?;
+
+    let engine = state.voice();
+    let loaded = if engine.is_some() {
+        let synth =
+            tauri::async_runtime::spawn_blocking(move || Synthesizer::load_voice(&dir, voice.id))
+                .await
+                .map_err(|e| format!("falha ao carregar a voz: {e}"))?
+                .map_err(|e| e.to_string())?;
+        Some(synth)
+    } else {
+        None // o motor não iniciou: vale na próxima partida
+    };
+
+    let saver = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        change_settings(&saver, |s| s.voice = Some(voice.id.into()))
+    })
+    .await
+    .map_err(|e| format!("falha ao salvar as configurações: {e}"))??;
+    log::info!("voz: trocada para {}", voice.id);
+
+    if let (Some(v), Some(synth)) = (engine, loaded) {
+        v.set_voice(synth);
+        if available(&app) && !interaction_active(&app) {
+            v.speak("Oi! Agora eu falo assim. ");
+            v.speak_end();
+        }
+    }
+    Ok(())
+}
+
 /// Fala uma frase curta no dispositivo de saída atual.
 #[tauri::command]
 pub fn test_output(app: AppHandle) -> Result<(), String> {
@@ -1256,6 +1381,18 @@ mod tests {
     }
 
     #[test]
+    fn only_one_voice_switch_at_a_time() {
+        let flag = AtomicBool::new(false);
+        let first = Switching::begin(&flag);
+        assert!(first.is_some());
+        assert!(Switching::begin(&flag).is_none());
+        // A tentativa recusada não libera a que está em andamento.
+        assert!(Switching::begin(&flag).is_none());
+        drop(first);
+        assert!(Switching::begin(&flag).is_some());
+    }
+
+    #[test]
     fn download_message_sums_only_missing_models() {
         let kws = spark_models::spec("kws-en").unwrap();
         assert_eq!(
@@ -1263,7 +1400,7 @@ mod tests {
             "Baixando modelos de voz (~31 MB)…"
         );
 
-        let all: Vec<_> = MODEL_IDS
+        let all: Vec<_> = model_ids(spark_models::DEFAULT_VOICE)
             .iter()
             .map(|id| spark_models::spec(id).unwrap())
             .collect();

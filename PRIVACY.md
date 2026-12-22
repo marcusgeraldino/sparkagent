@@ -30,7 +30,7 @@ Os dados só saem por uma ação sua, e sempre por um destes caminhos:
    [política de privacidade da Anthropic](https://www.anthropic.com/legal/privacy) e o seu plano.
 2. **Pesquisas na web feitas pelo Claude.** Para responder, o Claude pode pesquisar e ler páginas (ferramentas
    `WebSearch`/`WebFetch`). Isso envia termos de busca e requisições a sites de terceiros, a partir do Claude.
-3. **Download dos modelos de voz, na primeira execução.** O Spark baixa arquivos públicos do GitHub, de
+3. **Download dos modelos de voz, na primeira execução e ao escolher uma voz nova.** O Spark baixa arquivos públicos do GitHub, de
    `https://github.com/k2-fsa/sherpa-onnx/releases/download/...` (palavra de ativação, detecção de voz, transcrição e
    voz sintética). O GitHub vê o seu endereço IP, como em qualquer download. Nada é enviado além da requisição. Os
    arquivos têm tamanho e formato verificados antes de serem usados. Não usamos o Hugging Face.

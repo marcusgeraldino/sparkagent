@@ -28,6 +28,8 @@ Código aberto, sem telemetria.
 - **Confirmação de ações:** quando o Claude leu a web ou a tela na conversa (conteúdo que pode conter instruções maliciosas),
   qualquer ação passa por uma confirmação, por clique, teclado ou voz. Detalhes em
   [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+- **Cinco vozes** em português (quatro masculinas e uma feminina), em Configurações → Voz. Cada voz nova é um download de
+  ~67 MB, feito uma vez. Dii e Miro têm licença só para uso não comercial ([detalhes](docs/LICENSES-MODELS.md)).
 - Respostas faladas frase a frase quando a pergunta foi feita por voz.
 
 ## Requisitos
@@ -102,10 +104,10 @@ desligar a proteção.
 Tudo em `%APPDATA%\com.spark.assistant` (normalmente `C:\Users\<você>\AppData\Roaming\com.spark.assistant`):
 
 - `config.json` (opcional): modelo (`"model": "haiku"`), caminho do Claude (`"claude_path"`), `confirmar_acoes`, etc.
-- `settings.json`: dispositivos de áudio e atualizações (`{ "output_device": null, "input_device": null, "wake_display": true, "screen_vision": false, "auto_update_check": true, "auto_update_install": false }`;
+- `settings.json`: dispositivos de áudio e atualizações (`{ "output_device": null, "input_device": null, "voice": null, "wake_display": true, "screen_vision": false, "auto_update_check": true, "auto_update_install": false }`;
   `null` = acompanhar o padrão do Windows; `wake_display` = acordar o monitor quando você chama o Spark, útil quando o som sai
   pelo monitor e ele desliga sozinho; `auto_update_check`/`auto_update_install` = as duas opções de *Atualizações*). Normalmente mudado pela interface; apague o arquivo para voltar ao padrão.
-- `models\`: modelos de voz (~740 MB). **Para liberar o espaço, apague essa pasta**; o Spark baixa de novo se precisar.
+- `models\`: modelos de voz (~740 MB, mais ~80 MB por voz extra, em `tts-pt-*`). **Para liberar o espaço, apague essa pasta**; o Spark baixa de novo se precisar.
 
 **Log**: `%LOCALAPPDATA%\com.spark.assistant\logs\spark.log` (até ~1 MB, com rotação). Mostra os dispositivos de áudio abertos
 e trocados e os erros; não grava o conteúdo das conversas. Anexe-o ao relatar um problema de som.

@@ -11,7 +11,7 @@ pub fn models_dir() -> PathBuf {
         let p = PathBuf::from(app)
             .join("com.spark.assistant")
             .join("models");
-        if spark_voice::models::preflight(&p).is_ok() {
+        if spark_voice::models::preflight(&p, spark_voice::models::DEFAULT_TTS).is_ok() {
             return p;
         }
     }

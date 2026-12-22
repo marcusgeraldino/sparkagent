@@ -1297,6 +1297,32 @@ input[type="range"]:disabled {
   outline-offset: 2px;
 }
 
+/* ---- vozes ---- */
+.voice-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.voice-list .card {
+  padding: 8px 14px;
+}
+.voice-list .card.current {
+  border-color: var(--accent-2);
+}
+.voice-list .btn[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: default;
+}
+.voice-list .voice-current {
+  font-size: 12px;
+  color: var(--accent-2);
+}
+.voice-list .voice-current:focus {
+  outline: none;
+}
 .page-foot {
   display: flex;
   align-items: center;
