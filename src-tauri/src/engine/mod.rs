@@ -633,13 +633,14 @@ impl Inner {
                         return Err(e);
                     }
                     c.busy = true;
+                    let first = !c.used;
                     let signals = c.turn.begin(turn_id);
                     crate::vision::freeze(turn_id);
                     if let Some(t) = &token {
                         self.confirm.begin_turn(turn_id, t, pid);
                     }
                     self.set_status(&mut c, EngineState::Busy, None);
-                    Ok((turn_id, io, signals, token))
+                    Ok((turn_id, io, signals, token, first))
                 }
                 None => {
                     need_warm = true;
@@ -657,7 +658,12 @@ impl Inner {
         if need_warm {
             self.kick_warm();
         }
-        let (turn_id, io, signals, token) = started?;
+        let (turn_id, io, signals, token, first) = started?;
+        let mut text = clock::with_clock(&text);
+        if first {
+            // Começo de conversa: o processo ainda não conhece a memória.
+            text.insert_str(0, &crate::memory::block(&self.app));
+        }
         let me = self.clone();
         tauri::async_runtime::spawn(
             async move { me.run_turn(turn_id, io, signals, token, text).await },
@@ -831,7 +837,7 @@ impl Inner {
         let work = async {
             // A escrita não é interrompível: abortar no meio corromperia a linha no stdin.
             // Uma interrupção pedida durante o envio é tratada logo depois dele.
-            match tokio::time::timeout_at(deadline, io.send(&clock::with_clock(text))).await {
+            match tokio::time::timeout_at(deadline, io.send(text)).await {
                 Err(_) => return Outcome::Fatal("tempo esgotado ao enviar a mensagem".into()),
                 Ok(Err(e)) => {
                     return Outcome::Fatal(format!("falha ao escrever no Claude CLI: {e}"));

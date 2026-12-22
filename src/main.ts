@@ -10,6 +10,7 @@ import {
   type EngineStatus,
   type Indicator,
   type Kind,
+  type MemoryEvent,
   type ModelEvent,
   type VoiceState,
   type VoiceStatus,
@@ -17,6 +18,7 @@ import {
   errorKey,
   indicator,
   indicatorReason,
+  memoryNote,
   isIdleOutputError,
   isNewTurn,
   isStaleConfirm,
@@ -31,6 +33,7 @@ import {
   onAudioDevice,
   toggleSettings,
 } from "./settings.js";
+import { loadMemory } from "./memory.js";
 import { initUpdates } from "./updates.js";
 
 // Contrato com o núcleo: ver docs/ARCHITECTURE.md (EngineStatus e VoiceStatus estão em state.ts).
@@ -42,7 +45,7 @@ type VoiceLevelEvent = { level: number };
 type VoiceTurnEvent = { turn_id: number; text: string };
 
 // Confirmação de ação sensível (contrato com o núcleo, ver docs/ARCHITECTURE.md).
-type ConfirmAction = "abrir_url" | "abrir_app" | "abrir_pasta" | "abrir_configuracoes" | "definir_volume";
+type ConfirmAction = "abrir_url" | "abrir_app" | "abrir_pasta" | "abrir_configuracoes" | "definir_volume" | "ver_tela" | "lembrar" | "esquecer";
 type ConfirmRequest = {
   id: number;
   turn_id: number;
@@ -119,6 +122,7 @@ const modelEl = el<HTMLElement>("model");
 const confirmCardEl = el<HTMLElement>("confirm-card");
 const confirmTitleEl = el<HTMLElement>("confirm-title");
 const confirmDetailEl = el<HTMLElement>("confirm-detail");
+const memoryNoteEl = el<HTMLElement>("memory-note");
 const confirmNoteEl = el<HTMLElement>("confirm-note");
 const confirmBarEl = el<HTMLElement>("confirm-bar");
 const confirmTimeEl = el<HTMLElement>("confirm-time");
@@ -144,6 +148,7 @@ interface Session {
   tool: string | null; // ferramenta em uso no turno atual
   question: string;
   answer: string;
+  memoryNotes: string[]; // o que o turno guardou ou apagou da memória
   errorMsg: string | null;
   errorSeq: number; // muda a cada ocorrência, para a ilha mostrar de novo um erro repetido
   errorInCapsule: boolean; // o erro do turno ainda é o aviso da cápsula (um de voz mais novo o tira de lá)
@@ -173,6 +178,7 @@ const session: Session = {
   tool: null,
   question: "",
   answer: "",
+  memoryNotes: [],
   errorMsg: null,
   errorSeq: 0,
   errorInCapsule: false,
@@ -356,6 +362,8 @@ function render(): void {
   questionEl.textContent = session.question;
   responseEl.textContent = session.answer;
   responseEl.classList.toggle("streaming", session.turnActive);
+  memoryNoteEl.hidden = session.memoryNotes.length === 0;
+  memoryNoteEl.textContent = session.memoryNotes.join("\n");
   errorEl.hidden = problem === "";
   errorEl.textContent = problem;
   modelEl.textContent = session.engine?.model ?? "";
@@ -385,7 +393,7 @@ function syncIsland(i: Indicator, calm: Indicator, download: ModelEvent | undefi
     kind: i.kind,
     label: i.label,
     question: session.question,
-    answer: session.answer,
+    answer: [session.answer, ...session.memoryNotes].filter(Boolean).join("\n"),
     canStop: isVoiceBusy(voiceView().state) || canStopVoice(),
     downloadPct,
     errorText: turnProblem() || indicatorReason(i),
@@ -435,6 +443,7 @@ async function sendQuestion(): Promise<void> {
   input.value = "";
   session.question = text;
   session.answer = "";
+  session.memoryNotes = [];
   session.tool = null;
   session.turnActive = true;
   session.turnId = null;
@@ -476,6 +485,7 @@ function adoptVoiceTurn(turnId: number, text: string): void {
   session.turnActive = true;
   session.question = text;
   session.answer = "";
+  session.memoryNotes = [];
   session.tool = null;
   session.errorMsg = null;
   endVoiceNotice();
@@ -494,6 +504,7 @@ async function resetConversation(): Promise<void> {
     session.tool = null;
     session.question = "";
     session.answer = "";
+    session.memoryNotes = [];
     session.errorMsg = null;
   } catch (err) {
     setError(errorText(err));
@@ -873,6 +884,12 @@ async function subscribe(): Promise<void> {
     listen<ConfirmEndEvent>("spark://confirm-end", (e) => {
       const p = e.payload;
       closeConfirm(p.id, p.aprovado, p.motivo);
+    }),
+
+    listen<MemoryEvent>("spark://memory", (e) => {
+      if (session.turnActive) session.memoryNotes.push(memoryNote(e.payload));
+      if (isSettingsOpen()) void loadMemory();
+      render();
     }),
 
     listen<ModelEvent>("spark://models", (e) => {

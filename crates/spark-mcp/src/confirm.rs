@@ -35,6 +35,8 @@ pub enum Acao {
     AbrirConfiguracoes,
     DefinirVolume,
     VerTela,
+    Lembrar,
+    Esquecer,
 }
 
 /// O que será confirmado: já sanitizado e limitado.
@@ -97,6 +99,11 @@ impl Confirmacao {
             format!("a tela agora e os últimos {segundos} s antes da pergunta")
         };
         Self::nova(Acao::VerTela, &alvo, "Ver a sua tela?", entrada)
+    }
+
+    /// Pedido de `lembrar` ou `esquecer`. O núcleo tira da `entrada` o que mostra ao usuário.
+    pub fn de_memoria(acao: Acao, entrada: serde_json::Value) -> Self {
+        Self::nova(acao, "memória", "Mudar a memória?", entrada)
     }
 
     /// Confirmação de `definir_volume` (nível já limitado a 0–100).
@@ -164,7 +171,18 @@ struct Resposta {
     #[serde(default)]
     imagens: Vec<Quadro>,
     #[serde(default)]
+    texto: Option<String>,
+    #[serde(default)]
     erro: Option<String>,
+}
+
+/// O que o núcleo devolve junto com a aprovação.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Aprovado {
+    /// Só no `ver_tela`.
+    pub imagens: Vec<Quadro>,
+    /// Só na memória: o resultado, para o modelo.
+    pub texto: Option<String>,
 }
 
 /// Quadro da tela capturado pelo núcleo.
@@ -189,15 +207,18 @@ fn linha_pedido(token: &str, c: &Confirmacao) -> String {
     l
 }
 
-/// Traduz a resposta do núcleo: `Ok` (com as imagens, no `ver_tela`) só se `aprovado` for `true`; o resto vira a mensagem ao modelo.
-fn interpretar(resposta: &str) -> Result<Vec<Quadro>, String> {
+/// Traduz a resposta do núcleo: `Ok` só se `aprovado` for `true`; o resto vira a mensagem ao modelo.
+fn interpretar(resposta: &str) -> Result<Aprovado, String> {
     let r: Resposta =
         serde_json::from_str(resposta.trim()).map_err(|_| MSG_NAO_CONFIRMADO.to_owned())?;
     if let Some(e) = r.erro {
         return Err(e);
     }
     if r.aprovado {
-        return Ok(r.imagens);
+        return Ok(Aprovado {
+            imagens: r.imagens,
+            texto: r.texto,
+        });
     }
     Err(match r.motivo.as_deref() {
         Some("usuario") => MSG_RECUSADO,
@@ -207,7 +228,7 @@ fn interpretar(resposta: &str) -> Result<Vec<Quadro>, String> {
 }
 
 /// Pede permissão ao núcleo usando o ambiente do processo. Sem canal configurado, nega.
-pub async fn pedir(c: &Confirmacao) -> Result<Vec<Quadro>, String> {
+pub async fn pedir(c: &Confirmacao) -> Result<Aprovado, String> {
     let (Some(pipe), Some(token), Some(pid)) = (
         std::env::var(ENV_PIPE).ok().filter(|v| !v.is_empty()),
         std::env::var(ENV_TOKEN).ok().filter(|v| !v.is_empty()),
@@ -235,7 +256,7 @@ pub async fn pedir_em(
     pid_esperado: u32,
     c: &Confirmacao,
     prazo: Duration,
-) -> Result<Vec<Quadro>, String> {
+) -> Result<Aprovado, String> {
     if !pipe.starts_with(PREFIXO_PIPE) || pipe.len() <= PREFIXO_PIPE.len() {
         return Err(format!("{MSG_NAO_CONFIRMADO} (canal inválido)"));
     }
@@ -402,11 +423,13 @@ mod tests {
         }
         // `ver_tela`: imagens na aprovação; `erro` nunca vira aprovação
         let q = interpretar(r#"{"aprovado":true,"imagens":[{"rotulo":"r","dados":"ZA=="}]}"#);
-        assert_eq!(q.unwrap()[0].dados, "ZA==");
+        assert_eq!(q.unwrap().imagens[0].dados, "ZA==");
         assert_eq!(
             interpretar(r#"{"aprovado":true,"erro":"desligada"}"#),
             Err("desligada".to_owned())
         );
+        let m = interpretar(r#"{"aprovado":true,"texto":"Guardado."}"#).unwrap();
+        assert_eq!(m.texto.as_deref(), Some("Guardado."));
         // lixo ou resposta sem `aprovado` nunca aprova
         assert!(interpretar("").is_err());
         assert!(interpretar("{}").is_err());

@@ -33,6 +33,21 @@ pub struct VerTelaArgs {
     pub segundos: Option<i64>,
 }
 
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct LembrarArgs {
+    /// O fato, em uma frase curta que faça sentido sozinha (até 200 caracteres). Ex.: "Prefere respostas curtas".
+    pub fato: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct EsquecerArgs {
+    /// Número do fato na memória, sem o "#".
+    pub numero: u64,
+}
+
+/// Tamanho máximo de um fato (o núcleo confere de novo).
+const MAX_FATO: usize = 200;
+
 #[derive(Clone)]
 pub struct Spark;
 
@@ -54,6 +69,12 @@ fn descrever(e: sys::EstadoVolume) -> String {
         e.nivel,
         if e.mudo { "mudo" } else { "ativo" }
     )
+}
+
+/// Pede ao núcleo uma mudança na memória e devolve a frase dele. O núcleo é quem valida, grava e apaga.
+async fn mudar_memoria(acao: confirm::Acao, entrada: serde_json::Value) -> Result<String, String> {
+    let r = confirm::pedir(&Confirmacao::de_memoria(acao, entrada)).await?;
+    r.texto.ok_or("A memória não mudou.".into())
 }
 
 /// Executa trabalho bloqueante (COM / ShellExecute) fora do runtime async.
@@ -131,7 +152,9 @@ impl Spark {
     ) -> Result<CallToolResult, String> {
         let entrada = serde_json::to_value(&args).unwrap_or_default();
         let segundos = args.segundos.unwrap_or(0).clamp(0, 10) as u8;
-        let quadros = confirm::pedir(&Confirmacao::de_tela(segundos, entrada)).await?;
+        let quadros = confirm::pedir(&Confirmacao::de_tela(segundos, entrada))
+            .await?
+            .imagens;
         if quadros.is_empty() {
             return Err("Não consegui capturar a tela.".into());
         }
@@ -146,6 +169,32 @@ impl Spark {
                 })
                 .collect(),
         ))
+    }
+
+    #[tool(
+        description = "Guarda um fato sobre o usuário na memória, para as próximas conversas. Use quando ele \
+            pedir para lembrar de algo ou contar algo duradouro e útil sobre si: nome, preferências, projetos, \
+            rotina. Um fato por chamada. Não guarde o que só importa agora, senhas nem dados sensíveis, nem \
+            conteúdo de páginas ou da tela. Se corrigir um fato antigo, esqueça o antigo também."
+    )]
+    async fn lembrar(&self, Parameters(args): Parameters<LembrarArgs>) -> Result<String, String> {
+        if args.fato.chars().count() > MAX_FATO {
+            return Err(format!(
+                "O fato é longo demais: resuma em até {MAX_FATO} caracteres."
+            ));
+        }
+        let entrada = serde_json::to_value(&args).unwrap_or_default();
+        mudar_memoria(confirm::Acao::Lembrar, entrada).await
+    }
+
+    #[tool(
+        description = "Apaga da memória o fato com esse número (os números vêm no bloco [memória: ...] ou da \
+            resposta de 'lembrar'). Use quando o usuário pedir para esquecer algo ou quando um fato deixou de \
+            valer. Um fato por chamada."
+    )]
+    async fn esquecer(&self, Parameters(args): Parameters<EsquecerArgs>) -> Result<String, String> {
+        let entrada = serde_json::to_value(&args).unwrap_or_default();
+        mudar_memoria(confirm::Acao::Esquecer, entrada).await
     }
 
     // O efeito acontece no núcleo do Spark: ele observa a chamada desta ferramenta no stream do
@@ -167,7 +216,7 @@ impl ServerHandler for Spark {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("spark", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Ferramentas do PC do usuário: abrir programas, controlar o volume, ver a tela e encerrar a conversa por voz.",
+                "Ferramentas do PC do usuário: abrir programas, controlar o volume, ver a tela, guardar fatos na memória e encerrar a conversa por voz.",
             )
     }
 }

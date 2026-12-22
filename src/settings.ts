@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { hideFeedback, saveFinished, saveStarted, showFeedback } from "./feedback.js";
 import { isFreshRead, queueWrite, withPending, type Write } from "./state.js";
 import { cancelCapture, initHotkey, loadHotkey } from "./hotkey.js";
+import { initMemory, loadMemory } from "./memory.js";
 import { initVoices, loadVoices } from "./voices.js";
 import { checkNow, describe, onUpdate, type UpdateStatus } from "./updates.js";
 
@@ -16,6 +17,7 @@ type AudioSettings = {
   input_device: string | null;
   wake_display: boolean;
   screen_vision: boolean;
+  memory: boolean;
   auto_update_check: boolean;
   auto_update_install: boolean;
 };
@@ -45,6 +47,7 @@ const outputSelect = byId<HTMLSelectElement>("audio-output");
 const inputSelect = byId<HTMLSelectElement>("audio-input");
 const wakeDisplayBox = byId<HTMLInputElement>("wake-display");
 const screenVisionBox = byId<HTMLInputElement>("screen-vision");
+const memoryBox = byId<HTMLInputElement>("memory-on");
 const autoCheckBox = byId<HTMLInputElement>("update-auto-check");
 const autoInstallBox = byId<HTMLInputElement>("update-auto-install");
 const updateInfoEl = byId<HTMLElement>("update-info");
@@ -64,6 +67,7 @@ let settings: AudioSettings = {
   input_device: null,
   wake_display: true,
   screen_vision: false,
+  memory: true,
   auto_update_check: true,
   auto_update_install: false,
 }; // último valor confirmado pelo núcleo
@@ -97,6 +101,7 @@ function syncControls(): void {
   inputSelect.disabled = !loaded;
   wakeDisplayBox.disabled = !loaded;
   screenVisionBox.disabled = !loaded;
+  memoryBox.disabled = !loaded;
   autoCheckBox.disabled = !loaded;
   autoInstallBox.disabled = !loaded;
   updateCheckBtn.disabled = checking;
@@ -148,6 +153,7 @@ function renderControls(): void {
   const shown = withPending(settings, pendingWrites());
   wakeDisplayBox.checked = shown.wake_display;
   screenVisionBox.checked = shown.screen_vision;
+  memoryBox.checked = shown.memory;
   autoCheckBox.checked = shown.auto_update_check;
   autoInstallBox.checked = shown.auto_update_install;
   renderVisionStatus();
@@ -316,9 +322,9 @@ async function playTest(): Promise<void> {
   }
 }
 
-export type PageId = "appearance" | "audio" | "voice" | "vision" | "shortcuts" | "updates";
+export type PageId = "appearance" | "audio" | "voice" | "vision" | "memory" | "shortcuts" | "updates";
 type NavId = "chat" | PageId;
-const PAGES: PageId[] = ["appearance", "audio", "voice", "vision", "shortcuts", "updates"];
+const PAGES: PageId[] = ["appearance", "audio", "voice", "vision", "memory", "shortcuts", "updates"];
 const NAV: NavId[] = ["chat", ...PAGES];
 
 // Marca o item do menu e o título da página.
@@ -364,6 +370,7 @@ export function openSettings(id: PageId = page): void {
   void loadInUse();
   void loadVoices();
   void loadHotkey();
+  void loadMemory();
 }
 
 export function closeSettings(): void {
@@ -418,6 +425,7 @@ export function initSettings(options: SettingsDeps): void {
   inputSelect.addEventListener("change", () => changeDevice("input"));
   wakeDisplayBox.addEventListener("change", () => savePatch("wake_display", { wake_display: wakeDisplayBox.checked }));
   screenVisionBox.addEventListener("change", () => savePatch("screen_vision", { screen_vision: screenVisionBox.checked }));
+  memoryBox.addEventListener("change", () => savePatch("memory", { memory: memoryBox.checked }));
   autoCheckBox.addEventListener("change", () =>
     changeUpdateOptions("auto_update_check", { auto_update_check: autoCheckBox.checked }),
   );
@@ -429,6 +437,7 @@ export function initSettings(options: SettingsDeps): void {
   testBtn.addEventListener("click", () => void playTest());
   initVoices();
   initHotkey();
+  initMemory();
   refreshBtn.addEventListener("click", () => {
     void loadSettings();
     void loadDevices(true);

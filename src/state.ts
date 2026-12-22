@@ -92,6 +92,12 @@ function ind(kind: Kind, label: string, title = ""): Indicator {
   return { kind, label, title };
 }
 
+const TOOL_LABELS: Record<string, string> = {
+  ver_tela: "vendo a sua tela",
+  lembrar: "guardando na memória",
+  esquecer: "apagando da memória",
+};
+
 // Prioridade: erro novo > ouvindo > transcrevendo > motor fora > aviso de voz > confirmação > ferramenta >
 // pensando > falando > voz indisponível > pronto. `skipVoiceError`: o que se veria sem o erro de voz.
 export function indicator(s: IndicatorInput, skipVoiceError = false): Indicator {
@@ -106,7 +112,7 @@ export function indicator(s: IndicatorInput, skipVoiceError = false): Indicator 
   if (voiceError !== null && s.voiceNotice) return voiceError;
   if (s.confirm) return ind("confirm", "aguardando confirmação");
   if (s.turnActive) {
-    if (s.tool !== null) return ind("tool", s.tool === "ver_tela" ? "vendo a sua tela" : `usando ferramenta ${s.tool}`);
+    if (s.tool !== null) return ind("tool", TOOL_LABELS[s.tool] ?? `usando ferramenta ${s.tool}`);
     return ind("thinking", "pensando");
   }
   if (v.state === "speaking") return ind("speaking", "falando");
@@ -137,6 +143,14 @@ export function isIdleOutputError(
 // Chave do erro transitório: a mesma mensagem numa nova ocorrência ganha outros 6 s.
 export function errorKey(seq: number, text: string): string {
   return `${seq}:${text}`;
+}
+
+// ---- memória ----
+
+export type MemoryEvent = { kind: "saved" | "forgotten"; text: string };
+
+export function memoryNote(e: MemoryEvent): string {
+  return `${e.kind === "saved" ? "Guardado na memória" : "Apagado da memória"}: ${e.text}`;
 }
 
 // ---- gravações das configurações ----

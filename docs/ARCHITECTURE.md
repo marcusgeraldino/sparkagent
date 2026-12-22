@@ -252,7 +252,7 @@ Configurações persistentes em `%APPDATA%\com.spark.assistant\settings.json` (s
 ausente ou corrompido = padrão do Windows):
 
 ```json
-{ "output_device": null, "input_device": null, "voice": null, "hotkey": null, "wake_display": true, "screen_vision": false,
+{ "output_device": null, "input_device": null, "voice": null, "hotkey": null, "wake_display": true, "screen_vision": false, "memory": true,
   "auto_update_check": true, "auto_update_install": false,
   "appearance": { "rest_mode": "capsule", "mascot_opacity": 0.45, "hide_in_fullscreen": true },
   "mascot_position": null }
@@ -282,7 +282,7 @@ Gravações do `settings.json` são uma por vez e fora da thread principal; as l
 |---|---|---|
 | `audio_devices` | — | `Promise<{ outputs: Dev[], inputs: Dev[] }>`, `Dev = { id: string, label: string, is_default: boolean }` |
 | `get_settings` | — | `Promise<Settings>`: o objeto do `settings.json` acima |
-| `set_settings` | `settings` (parcial: `output_device`, `input_device`, `wake_display`, `screen_vision`) | valida os ids enviados (erro legível se não existir), grava e aplica na hora, sem reiniciar |
+| `set_settings` | `settings` (parcial: `output_device`, `input_device`, `wake_display`, `screen_vision`, `memory`) | valida os ids enviados (erro legível se não existir), grava e aplica na hora, sem reiniciar |
 | `test_output` | — | fala "Teste de som do Spark." na saída atual; erro legível se a voz não carregou |
 | `voice_options` | — | `Promise<{ id, name, description, size_mb, installed, current }[]>`: vozes disponíveis |
 | `set_voice` | `id` | baixa a voz se faltar, carrega, grava e aplica na hora; só responde no fim (ver "Voz do Spark") |
@@ -353,7 +353,7 @@ ao usuário (ilha ou voz). `obter_volume` e `encerrar_conversa` não passam pelo
   O núcleo só atende o token do worker **ativo com turno em andamento**; qualquer outro → `sem_turno`. O arquivo é
   apagado quando o worker é descartado (e os restos de execuções anteriores, na inicialização).
 - Protocolo: uma requisição por conexão, JSON por linha (máx. 4 KB, leitura em até 2 s).
-  - pedido: `{"token":"..","acao":"abrir_url"|"abrir_app"|"abrir_pasta"|"abrir_configuracoes"|"definir_volume"|"ver_tela","alvo":"<texto canônico>","descricao":"<frase curta pt-BR>"}`
+  - pedido: `{"token":"..","acao":"abrir_url"|"abrir_app"|"abrir_pasta"|"abrir_configuracoes"|"definir_volume"|"ver_tela"|"lembrar"|"esquecer","alvo":"<texto canônico>","descricao":"<frase curta pt-BR>"}`
   - resposta: `{"aprovado":true}` ou `{"aprovado":false,"motivo":"usuario"|"tempo"|"cancelado"|"sem_turno"|"invalido"}`
 - `alvo` e `descricao` são gerados pelo `spark-mcp` a partir do alvo **já classificado** (URL: host em destaque +
   URL normalizada, ex. `exemplo.com — https://exemplo.com/x`), nunca de texto livre do modelo; são limitados a 300
@@ -389,6 +389,22 @@ eventos tardios do `drive` antigo não recriam estado.
 
 **Autenticação do cliente:** além do token, o servidor lê `GetNamedPipeClientProcessId` e exige que o processo seja
 descendente (cadeia de pais via Toolhelp) do processo `claude` do worker dono do token; senão → `invalido`.
+
+### Memória (`lembrar` e `esquecer`, `src-tauri/src/memory.rs`)
+
+- Fatos curtos (até 200 caracteres cada, 2.000 no total) em `%APPDATA%\com.spark.assistant\memory.json`, com escrita atômica.
+  O número de um fato nunca é reaproveitado. Arquivo ilegível é posto de lado (`memory-ilegivel-*.json`), nunca sobrescrito.
+- **Leitura:** o motor põe o bloco `[memória: ...]` antes da **primeira** mensagem de cada conversa. No prompt de sistema
+  não serve: o processo reserva já está aquecido e ficaria com uma versão antiga.
+- **Escrita:** `lembrar {fato}` e `esquecer {numero}` passam pelo canal, com token, PID, barreira e política. Depois da web
+  ou da tela, perguntam: sem isso, uma página poderia plantar uma instrução que valeria em todas as conversas. O
+  cartão mostra (e a voz lê) o fato tirado da `entrada` ou da própria memória, não o `alvo` mandado pelo cliente.
+- Quem grava é o núcleo. A resposta traz `"texto"` (resultado para o modelo) ou `"erro"`.
+- Os fatos ficam numa linha, sem controles nem colchetes, para não fechar o bloco. O prompt os trata como anotações, nunca ordens.
+- `settings.json`: `memory` (padrão `true`). Desligada, nada é enviado nem gravado; a lista continua no disco.
+- Comandos: `memory_list` → `{ id, text, created }[]`, `memory_forget { id }`, `memory_clear`. Evento: `spark://memory`
+  `{ kind: "saved" | "forgotten", text }`, que a conversa mostra sob a resposta. O que o usuário apaga na página continua
+  no contexto da conversa em andamento e some na próxima.
 
 ### Visão da tela (`ver_tela`, `src-tauri/src/vision.rs`)
 

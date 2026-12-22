@@ -1007,6 +1007,11 @@ pub fn screen_vision_enabled(app: &AppHandle) -> bool {
     hub(app).is_some_and(|h| lock(&h.settings).screen_vision)
 }
 
+/// A opção "memória" está ligada?
+pub fn memory_enabled(app: &AppHandle) -> bool {
+    hub(app).is_some_and(|h| lock(&h.settings).memory)
+}
+
 /// Opções de atualização: (verificar sozinho, instalar sem perguntar).
 pub fn update_options(app: &AppHandle) -> (bool, bool) {
     hub(app).map_or((true, false), |h| {

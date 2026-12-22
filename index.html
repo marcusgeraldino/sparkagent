@@ -78,6 +78,9 @@
               <button type="button" role="tab" class="nav-item" id="tab-vision" title="Visão" aria-label="Visão" aria-controls="page-vision" aria-selected="false" tabindex="-1">
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 10s3-5 8-5 8 5 8 5-3 5-8 5-8-5-8-5z"/><circle cx="10" cy="10" r="2.300"/></svg><span>Visão</span>
               </button>
+              <button type="button" role="tab" class="nav-item" id="tab-memory" title="Memória" aria-label="Memória" aria-controls="page-memory" aria-selected="false" tabindex="-1">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5.500 3h9v14L10 13.500 5.500 17z"/></svg><span>Memória</span>
+              </button>
               <button type="button" role="tab" class="nav-item" id="tab-shortcuts" title="Atalhos" aria-label="Atalhos" aria-controls="page-shortcuts" aria-selected="false" tabindex="-1">
                 <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="5" width="16" height="10" rx="2"/><path d="M5.500 8.500h.01M8.500 8.500h.01M11.500 8.500h.01M14.500 8.500h.01M6.500 12h7"/></svg><span>Atalhos</span>
               </button>
@@ -110,6 +113,7 @@
                 <div class="turn" id="turn" hidden>
                   <div class="question" id="question"></div>
                   <div class="response" id="response"></div>
+                  <div class="memory-note" id="memory-note" role="status" hidden></div>
                   <div class="error-box" id="error" role="alert" hidden></div>
                 </div>
               </section>
@@ -215,6 +219,24 @@
                       <p class="row-status" id="screen-vision-status" role="status" hidden></p>
                     </div>
                     <div class="row-control"><input type="checkbox" role="switch" class="switch" id="screen-vision" aria-describedby="screen-vision-help" /></div>
+                  </div>
+                </section>
+
+                <section class="page" role="tabpanel" id="page-memory" aria-labelledby="tab-memory" tabindex="-1" hidden>
+                  <div class="card row">
+                    <div class="row-text">
+                      <label class="row-title" for="memory-on">Lembrar entre conversas</label>
+                      <p class="row-help" id="memory-on-help">
+                        O Spark guarda fatos sobre você neste computador e os envia à Anthropic no começo de cada conversa. Desligar não apaga a lista.
+                      </p>
+                    </div>
+                    <div class="row-control"><input type="checkbox" role="switch" class="switch" id="memory-on" aria-describedby="memory-on-help" /></div>
+                  </div>
+                  <ul class="voice-list memory-list" id="memory-list" aria-label="O que o Spark lembra"></ul>
+                  <p class="inuse" id="memory-empty" hidden>Nada guardado ainda. Diga, por exemplo: “lembra que eu prefiro respostas curtas”.</p>
+                  <div class="page-foot">
+                    <p class="inuse">O que você apagar aqui deixa de valer na próxima conversa.</p>
+                    <button type="button" class="btn" id="memory-clear">Apagar tudo</button>
                   </div>
                 </section>
 
