@@ -112,8 +112,12 @@ Valores padrão no código, sobrescritos opcionalmente por `%APPDATA%\com.spark.
   `package.json` de `@anthropic-ai/claude-code` (`.exe` nativo ou `node` + JS). Último recurso: `npm root -g`.
 - **NSIS:** instalação por usuário (`currentUser`), pt-BR e inglês, atalho no menu Iniciar. O desinstalador remove só o
   que o instalador pôs; `%APPDATA%\com.spark.assistant` (config e modelos) é mantido.
-- **CI/Release:** `.github/workflows/build.yml`: verificação em push/PR; em tag `v*`, se passar, Release em rascunho com `.sig` e `latest.json` do atualizador (ver "Atualizações"). Assinatura SignPath ainda
-  não ativa (passos documentados no `build.yml`).
+- **CI/Release:** `.github/workflows/build.yml` só roda em PR para a `main`; commit direto na `main` e push de tag não
+  disparam nada. PR aberto ou atualizado: verificação. PR mesclado com versão nova (sem tag `vX.Y.Z` publicada): Release em
+  rascunho com `.sig` e `latest.json` do atualizador (ver "Atualizações"). Assinatura SignPath ainda não ativa (passos
+  documentados no `build.yml`).
+- **Lançar versão:** no PR, subir a versão em `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `Cargo.toml` e
+  `Cargo.lock`; mesclar; revisar e publicar o rascunho. Não criar a tag à mão: ela nasce na publicação, no commit do merge.
 
 ## Atualizações (`src-tauri/src/updater.rs`, `tauri-plugin-updater`)
 

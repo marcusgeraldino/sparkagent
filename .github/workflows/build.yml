@@ -1,8 +1,10 @@
 name: CI e Release
 
-# - push/PR em main: verificação (fmt, clippy, testes, build da interface).
-# - push de tag vX.Y.Z: a mesma verificação e, se passar, o instalador NSIS numa Release EM RASCUNHO,
-#   com o `.sig` e o `latest.json` do atualizador (tauri-plugin-updater).
+# Só PRs para a main disparam este workflow. Commit direto na main e push de tag não rodam nada.
+# - PR aberto/atualizado: verificação (fmt, clippy, testes, build da interface).
+# - PR mesclado: se a versão do app ainda não foi publicada (não existe a tag vX.Y.Z), o instalador NSIS
+#   numa Release EM RASCUNHO, com o `.sig` e o `latest.json` do atualizador (tauri-plugin-updater).
+#   Sem versão nova, nada é gerado. A tag nasce quando o rascunho é publicado.
 #
 # Chave do atualizador: os secrets TAURI_SIGNING_PRIVATE_KEY e TAURI_SIGNING_PRIVATE_KEY_PASSWORD só são
 # lidos pelo passo de build do job `release`. O job `check` não tem acesso a eles e NÃO roda `tauri build`
@@ -10,21 +12,21 @@ name: CI e Release
 # fork, que não recebem secrets, passam normalmente. (`bundle.createUpdaterArtifacts` só pesa no
 # `tauri build`, onde a assinatura é obrigatória.)
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, closed]
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  # Commit novo no PR cancela a verificação anterior; o merge espera a que estiver em andamento.
+  group: build-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: ${{ github.event.action != 'closed' }}
 
 jobs:
   check:
+    if: github.event.action != 'closed'
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -68,28 +70,64 @@ jobs:
       - name: Frontend
         run: npm run build
 
-  release:
-    # Só em tags vX.Y.Z, e só se o job de verificação passou.
-    needs: check
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: windows-latest
-    timeout-minutes: 90
+  versao:
+    # PR mesclado: decide se há versão nova e confere se a verificação do PR passou (não a repete).
+    if: github.event.action == 'closed' && github.event.pull_request.merged
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
-      contents: write # só este job: criar/atualizar a release e anexar o instalador
+      contents: read
+      checks: read
+    outputs:
+      nova: ${{ steps.versao.outputs.nova }}
+      tag: ${{ steps.versao.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
 
-      - name: Conferir que a tag bate com a versão do app
-        shell: bash
+      - name: Conferir a versão
+        id: versao
         env:
-          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           pkg=$(node -p "require('./package.json').version")
           conf=$(node -p "require('./src-tauri/tauri.conf.json').version")
           crate=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
-          echo "tag=$TAG package.json=$pkg tauri.conf.json=$conf Cargo.toml=$crate"
-          [ "$TAG" = "v$pkg" ] && [ "$pkg" = "$conf" ] && [ "$pkg" = "$crate" ] \
-            || { echo "::error::tag e versões (package.json, tauri.conf.json, Cargo.toml) precisam ser iguais"; exit 1; }
+          echo "package.json=$pkg tauri.conf.json=$conf Cargo.toml=$crate"
+          [ "$pkg" = "$conf" ] && [ "$pkg" = "$crate" ] \
+            || { echo "::error::as versões (package.json, tauri.conf.json, Cargo.toml) precisam ser iguais"; exit 1; }
+          tag="v$pkg"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # matching-refs devolve lista vazia (e não 404) quando a tag não existe: erro de rede não vira "versão nova".
+          existe=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq "any(.[]; .ref == \"refs/tags/$tag\")")
+          if [ "$existe" = "true" ]; then
+            echo "::notice::$tag já foi publicada; nenhuma versão nova neste PR"
+            echo "nova=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          passou=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/check-runs?check_name=check" \
+            --jq 'any(.check_runs[]; .conclusion == "success")')
+          [ "$passou" = "true" ] \
+            || { echo "::error::a verificação (check) não passou no último commit do PR; $tag não será gerada"; exit 1; }
+          echo "nova=true" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: versao
+    if: needs.versao.outputs.nova == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    # Uma release por vez: dois merges seguidos não disputam o mesmo rascunho.
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    permissions:
+      contents: write # só este job: criar/atualizar a release e anexar o instalador
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -130,8 +168,9 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "Spark ${{ github.ref_name }}"
+          tagName: ${{ needs.versao.outputs.tag }}
+          releaseCommitish: ${{ github.event.pull_request.merge_commit_sha }}
+          releaseName: "Spark ${{ needs.versao.outputs.tag }}"
           releaseBody: |
             Instalador do Spark para Windows 10/11 (x64). Instalação por usuário, sem administrador.
 
@@ -143,6 +182,15 @@ jobs:
           uploadUpdaterJson: true
           updaterJsonPreferNsis: true
           uploadUpdaterSignatures: true
+
+      # Se já havia rascunho desta versão, a action troca os arquivos mas mantém o commit antigo da tag.
+      - name: Apontar o rascunho para este commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.versao.outputs.tag }}
+          SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --draft
 
       # ───────────────────────── Assinatura (SignPath) — AINDA NÃO ATIVA ─────────────────────────
       # Quando a SignPath Foundation aprovar o projeto (ainda não temos conta), o fluxo muda para:
