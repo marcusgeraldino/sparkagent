@@ -11,43 +11,42 @@ use piper_phonemize_sys as sys;
 
 use crate::VoiceError;
 
-/// O espeak-ng guarda tudo em variáveis globais: uma chamada por vez. O valor diz se já foi iniciado.
-/// A primeira pasta de dados vale para o processo inteiro.
-static ESPEAK: Mutex<bool> = Mutex::new(false);
+/// O espeak-ng guarda tudo em variáveis globais: uma chamada por vez. O valor é o resultado da única
+/// inicialização (`None` = ainda não houve). A primeira pasta de dados vale para o processo inteiro.
+static ESPEAK: Mutex<Option<bool>> = Mutex::new(None);
 
-fn lock() -> MutexGuard<'static, bool> {
+fn lock() -> MutexGuard<'static, Option<bool>> {
     ESPEAK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Carrega os dados do espeak-ng. Chamadas seguintes não fazem nada.
+/// Carrega os dados do espeak-ng. Chamadas seguintes só repetem o resultado da primeira que chegou à
+/// biblioteca: ela não tenta de novo e devolveria sucesso mesmo depois de falhar (`std::call_once`).
 pub(crate) fn init(data_dir: &Path) -> Result<(), VoiceError> {
-    let mut ready = lock();
-    if *ready {
-        return Ok(());
-    }
+    let mut state = lock();
     let fail = || VoiceError::ModelLoad(format!("espeak-ng: {}", data_dir.display()));
+    if let Some(ok) = *state {
+        return if ok { Ok(()) } else { Err(fail()) };
+    }
     // Sem `phontab` o espeak-ng pode encerrar o processo em vez de devolver erro.
     if !data_dir.join("phontab").is_file() {
         return Err(fail());
     }
     let dir = c_path(data_dir).ok_or_else(fail)?;
     // SAFETY: `dir` é uma string C válida durante a chamada e o lock garante acesso exclusivo.
-    if unsafe { sys::PiperPhonemizeInitialize(dir.as_ptr()) } < 0 {
-        return Err(fail());
-    }
-    *ready = true;
-    Ok(())
+    let ok = unsafe { sys::PiperPhonemizeInitialize(dir.as_ptr()) } >= 0;
+    *state = Some(ok);
+    if ok { Ok(()) } else { Err(fail()) }
 }
 
 /// Fonemas de `text` (code points Unicode), uma lista por frase. Vazio se não houver o que falar,
-/// se a voz não existir ou se [`init`] não tiver sido chamado.
+/// se a voz não existir ou se [`init`] não tiver dado certo.
 pub(crate) fn phonemize(text: &str, voice: &str) -> Vec<Vec<i32>> {
-    let ready = lock();
+    let state = lock();
     // NUL no meio do texto viraria fim de string em C.
     let (Ok(text), Ok(voice)) = (CString::new(text.replace('\0', " ")), CString::new(voice)) else {
         return Vec::new();
     };
-    if !*ready {
+    if *state != Some(true) {
         return Vec::new();
     }
     // SAFETY: strings C válidas; o lock garante acesso exclusivo; o resultado só é lido enquanto existe
@@ -114,5 +113,15 @@ mod tests {
     fn missing_data_is_an_error_and_not_a_crash() {
         assert!(init(Path::new("nao/existe/João")).is_err());
         assert!(phonemize("olá", "pt-br").is_empty());
+    }
+
+    #[test]
+    fn a_failed_start_keeps_failing() {
+        let dir = std::env::temp_dir().join(format!("spark-espeak-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("phontab"), []).unwrap(); // dados incompletos
+        let tries = [init(&dir).is_err(), init(&dir).is_err()];
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(tries, [true, true]);
     }
 }
