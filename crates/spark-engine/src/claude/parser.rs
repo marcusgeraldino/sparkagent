@@ -2,55 +2,35 @@
 
 use serde_json::Value;
 
-/// Resultado final de um turno (evento `result`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct TurnResult {
-    pub ok: bool,
-    /// Texto final (`ok`) ou mensagem de erro legível (`!ok`).
-    pub text: String,
-    pub duration_ms: Option<u64>,
-}
-
-/// Eventos relevantes para o motor; o resto vira [`Parsed::Other`].
-#[derive(Debug, Clone, PartialEq)]
-pub enum Parsed {
-    Init,
-    Delta(String),
-    ToolStart(String),
-    /// Mensagem `assistant` completa: os `tool_use` (nome, `input` completo) dela. Sai no stdout ANTES de
-    /// o claude executar a ferramenta (verificado no stream real: vem antes do `tool_result`).
-    ToolCalls(Vec<(String, Value)>),
-    Result(TurnResult),
-    Other,
-}
+use crate::{Event, TurnResult};
 
 /// Interpreta uma linha. Linhas vazias, inválidas ou desconhecidas viram `Other`.
-pub fn parse_line(line: &str) -> Parsed {
+pub fn parse_line(line: &str) -> Event {
     let line = line.trim();
     if line.is_empty() {
-        return Parsed::Other;
+        return Event::Other;
     }
     let Ok(v) = serde_json::from_str::<Value>(line) else {
-        return Parsed::Other;
+        return Event::Other;
     };
     match v.get("type").and_then(Value::as_str) {
         Some("system") => {
             if v.get("subtype").and_then(Value::as_str) == Some("init") {
-                Parsed::Init
+                Event::Init
             } else {
-                Parsed::Other
+                Event::Other
             }
         }
         Some("stream_event") => parse_stream_event(v.get("event")),
-        Some("result") => Parsed::Result(parse_result(&v)),
+        Some("result") => Event::Result(parse_result(&v)),
         Some("assistant") => parse_assistant(&v),
-        _ => Parsed::Other,
+        _ => Event::Other,
     }
 }
 
-fn parse_stream_event(event: Option<&Value>) -> Parsed {
+fn parse_stream_event(event: Option<&Value>) -> Event {
     let Some(ev) = event else {
-        return Parsed::Other;
+        return Event::Other;
     };
     match ev.get("type").and_then(Value::as_str) {
         Some("content_block_delta") => {
@@ -58,8 +38,8 @@ fn parse_stream_event(event: Option<&Value>) -> Parsed {
             let is_text =
                 delta.and_then(|d| d.get("type")).and_then(Value::as_str) == Some("text_delta");
             match delta.and_then(|d| d.get("text")).and_then(Value::as_str) {
-                Some(t) if is_text && !t.is_empty() => Parsed::Delta(t.to_owned()),
-                _ => Parsed::Other,
+                Some(t) if is_text && !t.is_empty() => Event::Delta(t.to_owned()),
+                _ => Event::Other,
             }
         }
         Some("content_block_start") => {
@@ -67,15 +47,15 @@ fn parse_stream_event(event: Option<&Value>) -> Parsed {
             let is_tool =
                 block.and_then(|b| b.get("type")).and_then(Value::as_str) == Some("tool_use");
             match block.and_then(|b| b.get("name")).and_then(Value::as_str) {
-                Some(name) if is_tool => Parsed::ToolStart(name.to_owned()),
-                _ => Parsed::Other,
+                Some(name) if is_tool => Event::ToolStart(name.to_owned()),
+                _ => Event::Other,
             }
         }
-        _ => Parsed::Other,
+        _ => Event::Other,
     }
 }
 
-fn parse_assistant(v: &Value) -> Parsed {
+fn parse_assistant(v: &Value) -> Event {
     let calls: Vec<(String, Value)> = v
         .pointer("/message/content")
         .and_then(Value::as_array)
@@ -89,9 +69,9 @@ fn parse_assistant(v: &Value) -> Parsed {
         })
         .collect();
     if calls.is_empty() {
-        Parsed::Other
+        Event::Other
     } else {
-        Parsed::ToolCalls(calls)
+        Event::ToolCalls(calls)
     }
 }
 
@@ -121,15 +101,15 @@ mod tests {
     #[test]
     fn text_delta() {
         let l = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Olá"}}}"#;
-        assert_eq!(parse_line(l), Parsed::Delta("Olá".into()));
+        assert_eq!(parse_line(l), Event::Delta("Olá".into()));
     }
 
     #[test]
     fn non_text_delta_ignored() {
         let l = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{"}}}"#;
-        assert_eq!(parse_line(l), Parsed::Other);
+        assert_eq!(parse_line(l), Event::Other);
         let l = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":""}}}"#;
-        assert_eq!(parse_line(l), Parsed::Other);
+        assert_eq!(parse_line(l), Event::Other);
     }
 
     #[test]
@@ -137,10 +117,10 @@ mod tests {
         let l = r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"mcp__spark__abrir_app","input":{}}}}"#;
         assert_eq!(
             parse_line(l),
-            Parsed::ToolStart("mcp__spark__abrir_app".into())
+            Event::ToolStart("mcp__spark__abrir_app".into())
         );
         let l = r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text","text":""}}}"#;
-        assert_eq!(parse_line(l), Parsed::Other);
+        assert_eq!(parse_line(l), Event::Other);
     }
 
     #[test]
@@ -148,7 +128,7 @@ mod tests {
         let l = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"},{"type":"tool_use","id":"t1","name":"mcp__spark__abrir_app","input":{"alvo":"https://exemplo.com"}},{"type":"tool_use","id":"t2","name":"WebFetch","input":{"url":"u"}}]}}"#;
         assert_eq!(
             parse_line(l),
-            Parsed::ToolCalls(vec![
+            Event::ToolCalls(vec![
                 (
                     "mcp__spark__abrir_app".into(),
                     serde_json::json!({"alvo":"https://exemplo.com"})
@@ -157,7 +137,7 @@ mod tests {
             ])
         );
         let l = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"oi"}]}}"#;
-        assert_eq!(parse_line(l), Parsed::Other);
+        assert_eq!(parse_line(l), Event::Other);
     }
 
     #[test]
@@ -165,7 +145,7 @@ mod tests {
         let l = r#"{"type":"result","subtype":"success","is_error":false,"result":"Pronto.","duration_ms":812}"#;
         assert_eq!(
             parse_line(l),
-            Parsed::Result(TurnResult {
+            Event::Result(TurnResult {
                 ok: true,
                 text: "Pronto.".into(),
                 duration_ms: Some(812)
@@ -177,7 +157,7 @@ mod tests {
     fn result_error() {
         let l = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"duration_ms":5}"#;
         match parse_line(l) {
-            Parsed::Result(r) => {
+            Event::Result(r) => {
                 assert!(!r.ok);
                 assert!(r.text.contains("error_during_execution"));
             }
@@ -185,7 +165,7 @@ mod tests {
         }
         let l = r#"{"type":"result","subtype":"success","is_error":true,"result":"Not logged in"}"#;
         match parse_line(l) {
-            Parsed::Result(r) => {
+            Event::Result(r) => {
                 assert!(!r.ok);
                 assert_eq!(r.text, "Not logged in");
                 assert_eq!(r.duration_ms, None);
@@ -198,11 +178,11 @@ mod tests {
     fn init() {
         assert_eq!(
             parse_line(r#"{"type":"system","subtype":"init","model":"x"}"#),
-            Parsed::Init
+            Event::Init
         );
         assert_eq!(
             parse_line(r#"{"type":"system","subtype":"hook_started"}"#),
-            Parsed::Other
+            Event::Other
         );
     }
 
@@ -220,7 +200,7 @@ mod tests {
             r#"{"type":"stream_event"}"#,
             r#"{"type":"stream_event","event":{"type":"ping"}}"#,
         ] {
-            assert_eq!(parse_line(l), Parsed::Other, "linha: {l:?}");
+            assert_eq!(parse_line(l), Event::Other, "linha: {l:?}");
         }
     }
 }

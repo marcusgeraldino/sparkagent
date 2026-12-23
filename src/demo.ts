@@ -2,7 +2,7 @@
 // Exemplos: /?demo=listening   /?demo=panel&bg=light   /?demo=settings-audio   /?demo=rest&rest=line
 // Sequências com verificação (resultado em window.__seq): /?demo=seq-download, seq-settings, seq-confirm,
 // seq-transition, seq-error, seq-duplicates, seq-idle-error, seq-privacy, seq-persistent, seq-appearance,
-// seq-clip, seq-card, seq-source, seq-side, seq-hotkey, seq-memory. `maxh=400` simula uma área útil baixa.
+// seq-clip, seq-card, seq-source, seq-side, seq-hotkey, seq-memory, seq-engine. `maxh=400` simula uma área útil baixa.
 // Este módulo só é importado dentro de `if (import.meta.env.DEV)` em main.ts e não entra no build.
 import type { Appearance, RestMode } from "./island.js";
 import * as island from "./island-view.js";
@@ -56,6 +56,94 @@ let voiceOptions = [
   { id: "tts-pt-jeff", name: "Jeff", description: "Masculina.", size_mb: 67, installed: false, current: false },
 ];
 
+type DemoProviderId = "claude" | "codex" | "opencode" | "antigravity" | "openrouter";
+type DemoEngineProvider = {
+  id: DemoProviderId;
+  name: string;
+  kind: "cli" | "api";
+  available: boolean;
+  detail: string | null;
+  model: string;
+};
+
+const OPENROUTER_NO_KEY = "Adicione uma chave do OpenRouter para usar este motor.";
+const openRouterReadyParam = params.get("openrouter") === "1";
+
+let engineCurrent: DemoProviderId = openRouterReadyParam ? "openrouter" : "claude";
+let engineProviders: DemoEngineProvider[] = [
+  { id: "claude", name: "Claude Code", kind: "cli", available: true, detail: null, model: "haiku" },
+  { id: "codex", name: "Codex", kind: "cli", available: false, detail: "Codex não encontrado no computador.", model: "" },
+  { id: "opencode", name: "OpenCode", kind: "cli", available: true, detail: null, model: "" },
+  { id: "antigravity", name: "Antigravity", kind: "cli", available: true, detail: null, model: "modelo-antigo-fora-da-lista" },
+  {
+    id: "openrouter",
+    name: "OpenRouter",
+    kind: "api",
+    available: openRouterReadyParam,
+    detail: openRouterReadyParam ? null : OPENROUTER_NO_KEY,
+    model: openRouterReadyParam ? "openrouter/auto" : "",
+  },
+];
+
+const openRouterCatalog = [
+  { id: "openrouter/auto", name: "Auto (OpenRouter)", detail: "Escolhe o melhor modelo automaticamente" },
+  { id: "anthropic/claude-sonnet-4", name: "Claude Sonnet 4", detail: "Anthropic" },
+  { id: "anthropic/claude-haiku-4.5", name: "Claude Haiku 4.5", detail: "Anthropic" },
+  { id: "openai/gpt-4.1-mini", name: "GPT-4.1 Mini", detail: "OpenAI" },
+  { id: "google/gemini-2.5-flash", name: "Gemini 2.5 Flash", detail: "Google" },
+  ...Array.from({ length: 245 }, (_, i) => {
+    const vendors = ["openai", "anthropic", "google", "meta-llama", "mistralai", "deepseek", "qwen"];
+    const v = vendors[i % vendors.length];
+    return {
+      id: `${v}/modelo-catalogo-${String(i + 1).padStart(3, "0")}`,
+      name: `${v.toUpperCase()} Modelo ${i + 1}`,
+      detail: i % 3 === 0 ? "Rápido" : null,
+    };
+  }),
+];
+
+const engineCatalog: Record<DemoProviderId, { id: string; name: string; detail: string | null }[]> = {
+  claude: [
+    { id: "haiku", name: "Claude Haiku", detail: "Rápido, padrão do Spark" },
+    { id: "sonnet", name: "Claude Sonnet", detail: "Equilibrado" },
+    { id: "opus", name: "Claude Opus", detail: "Mais capaz" },
+  ],
+  codex: [
+    { id: "gpt-5-codex", name: "GPT-5 Codex", detail: null },
+  ],
+  opencode: [
+    { id: "opencode/big-pickle", name: "Big Pickle", detail: "Gratuito" },
+    { id: "anthropic/claude-sonnet-4", name: "Claude Sonnet 4", detail: null },
+    { id: "openai/gpt-4.1", name: "GPT-4.1", detail: null },
+  ],
+  antigravity: [
+    { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", detail: null },
+    { id: "gemini-2.5-flash", name: "Gemini 2.5 Flash", detail: null },
+  ],
+  openrouter: openRouterCatalog,
+};
+
+function currentEngineStatus(): {
+  provider: DemoProviderId;
+  provider_name: string;
+  state: "ready" | "unavailable";
+  model: string;
+  detail: string | null;
+} {
+  const cur = engineProviders.find((p) => p.id === engineCurrent) ?? engineProviders[0];
+  return {
+    provider: cur.id,
+    provider_name: cur.name,
+    state: cur.available ? "ready" : "unavailable",
+    model: cur.model,
+    detail: cur.available ? null : cur.detail,
+  };
+}
+
+function engineOptionsSnapshot(): { current: DemoProviderId; providers: DemoEngineProvider[] } {
+  return { current: engineCurrent, providers: engineProviders.map((p) => ({ ...p })) };
+}
+
 let historyCount = 128;
 let facts = [
   { id: 1, text: "Prefere respostas curtas e diretas.", created: "20/12/2026" },
@@ -107,7 +195,41 @@ function emit(event: string, payload: unknown): void {
 }
 
 const commands: Record<string, Handler> = {
-  engine_status: () => ({ state: "ready", model: "claude-sonnet", detail: null }),
+  engine_status: () => currentEngineStatus(),
+  engine_options: () => engineOptionsSnapshot(),
+  engine_models: (a) => {
+    const provider = a.provider as DemoProviderId;
+    if (!(provider in engineCatalog)) throw "Motor desconhecido.";
+    return engineCatalog[provider].map((m) => ({ ...m }));
+  },
+  set_engine: (a) => {
+    const provider = a.provider as DemoProviderId;
+    const model = String(a.model ?? "").trim();
+    const target = engineProviders.find((p) => p.id === provider);
+    if (target === undefined) throw "Motor desconhecido.";
+    if (!target.available) throw target.detail ?? "Motor indisponível.";
+    engineCurrent = provider;
+    engineProviders = engineProviders.map((p) => (p.id === provider ? { ...p, model } : p));
+    window.setTimeout(() => emit("spark://status", currentEngineStatus()), 0);
+    return engineOptionsSnapshot();
+  },
+  set_api_key: (a) => {
+    const provider = a.provider as DemoProviderId;
+    if (provider !== "openrouter") throw "Este motor não usa chave de API.";
+    const key = a.key as string | null;
+    if (key !== null) {
+      if (key.trim() === "" || key === "chave-invalida") throw "O OpenRouter não aceitou a chave.";
+      engineProviders = engineProviders.map((p) => (p.id === "openrouter" ? { ...p, available: true, detail: null } : p));
+    } else {
+      engineProviders = engineProviders.map((p) =>
+        p.id === "openrouter" ? { ...p, available: false, detail: OPENROUTER_NO_KEY } : p,
+      );
+    }
+    if (engineCurrent === "openrouter") {
+      window.setTimeout(() => emit("spark://status", currentEngineStatus()), 0);
+    }
+    return engineOptionsSnapshot();
+  },
   voice_status: () => ({ state: "idle", detail: null, conversation: false, error_source: null }),
   get_appearance: () => appearance,
   set_appearance: (a) => {
@@ -1158,14 +1280,27 @@ async function seqSide(): Promise<void> {
   const size = box();
   check("painel: tamanho fixo e foco no campo", size === "720x430" && document.activeElement === $("prompt"), size);
   w.__layoutLog = [];
-  for (const [id, title] of [["appearance", "Aparência"], ["audio", "Áudio"], ["voice", "Voz"], ["vision", "Visão"], ["updates", "Atualizações"]]) {
+  for (const [id, title] of [
+    ["engine", "Motor"],
+    ["appearance", "Aparência"],
+    ["audio", "Áudio"],
+    ["voice", "Voz"],
+    ["vision", "Visão"],
+    ["memory", "Memória"],
+    ["shortcuts", "Atalhos"],
+    ["updates", "Atualizações"],
+  ]) {
     $(`tab-${id}`).click();
     await sleep(80);
     check(`menu: ${title}`, $("page-title").textContent === title && !$(`page-${id}`).hidden && Boolean($("chat-view").hidden) && box() === size, box());
   }
+  const nav = document.querySelector(".nav") as HTMLElement;
+  check("menu: os 9 itens cabem sem rolagem em 720x430", nav.scrollHeight <= nav.clientHeight + 1, `${nav.scrollHeight}/${nav.clientHeight}`);
   check("trocar de página não pede recorte ao núcleo", w.__layoutLog.length === 0, w.__layoutLog);
   key("ArrowDown"); // da última volta à Conversa
   check("seta: dá a volta até a Conversa e fica no menu", !$("chat-view").hidden && document.activeElement === $("tab-chat"), document.activeElement?.id);
+  key("ArrowDown");
+  check("seta: segue para Motor", !$("page-engine").hidden && document.activeElement === $("tab-engine"), document.activeElement?.id);
   key("ArrowDown");
   check("seta: segue para Aparência", !$("page-appearance").hidden && document.activeElement === $("tab-appearance"), document.activeElement?.id);
   for (const theme of ["light", "dark"] as const) {
@@ -1227,6 +1362,156 @@ async function seqVoices(): Promise<void> {
   check("falha: a anterior continua e o motivo aparece", button("tts-pt-jeff") === null && button("tts-pt-cadu") !== null && $("settings-feedback").className.includes("error"), $("settings-feedback").textContent);
 }
 
+async function seqEngine(): Promise<void> {
+  const card = (id: DemoProviderId): HTMLElement => document.querySelector(`[data-engine="${id}"]`) as HTMLElement;
+  const useBtn = (id: DemoProviderId): HTMLButtonElement => card(id).querySelector(".engine-use") as HTMLButtonElement;
+  const expandBtn = (id: DemoProviderId): HTMLButtonElement => card(id).querySelector(".engine-expand") as HTMLButtonElement;
+
+  emit("spark://overlay-shown", { reason: "text" });
+  await sleep(200);
+  // Abrir outra página não busca engine_models antes da hora.
+  openSettings("audio");
+  await sleep(200);
+  check("motor: abrir Áudio não busca modelos", calls("engine_models").length === 0, calls("engine_models"));
+
+  // Ao abrir Motor, lista os cinco e busca modelos só do atual (claude).
+  selectPage("engine", true);
+  await sleep(200);
+  check("motor: lista os cinco motores", document.querySelectorAll("[data-engine]").length === 5);
+  check(
+    "motor: indisponível mostra o motivo e não oferece Usar",
+    card("codex").querySelector(".engine-detail")?.textContent === "Codex não encontrado no computador." && Boolean(useBtn("codex").hidden),
+  );
+  check(
+    "motor: busca modelos só do motor em uso",
+    calls("engine_models").length === 1 && calls("engine_models")[0].provider === "claude",
+    calls("engine_models"),
+  );
+  check("motor: rodapé mostra motor e modelo", $("model").textContent === "Claude Code · haiku", $("model").textContent);
+
+  // Modelo salvo fora da lista (antigravity) continua aparecendo ao expandir.
+  expandBtn("antigravity").click();
+  await sleep(200);
+  const savedOpt = card("antigravity").querySelector('[data-model="modelo-antigo-fora-da-lista"]');
+  check("motor: modelo salvo fora da lista aparece selecionado", savedOpt?.getAttribute("aria-selected") === "true");
+
+  // Erro ao listar modelos mostra motivo e "Tentar de novo" recupera.
+  failures.add("engine_models");
+  expandBtn("opencode").click();
+  await sleep(200);
+  const errWrap = card("opencode").querySelector(".engine-model-error") as HTMLElement;
+  check("motor: erro de modelos aparece com Tentar de novo", !errWrap.hidden && errWrap.textContent?.includes("falha simulada") === true);
+  failures.delete("engine_models");
+  (card("opencode").querySelector(".engine-model-retry") as HTMLButtonElement).click();
+  await sleep(200);
+  check("motor: Tentar de novo carrega os modelos", Boolean(errWrap.hidden) && card("opencode").querySelectorAll(".model-opt").length === 4);
+
+  // Uma troca por vez + foco vai para "Em uso" + textos de privacidade atualizam.
+  hold("set_engine");
+  useBtn("opencode").focus();
+  useBtn("opencode").click();
+  await sleep(100);
+  check("motor: troca mostra Trocando… e bloqueia outra junto", useBtn("opencode").textContent === "Trocando…");
+  useBtn("antigravity").click();
+  await sleep(50);
+  check("motor: segunda troca simultânea ignorada", calls("set_engine").length === 1, calls("set_engine"));
+  release("set_engine");
+  await sleep(200);
+  check(
+    "motor: novo motor fica em uso com foco e atualiza destino",
+    card("opencode").classList.contains("current") &&
+      document.activeElement === card("opencode").querySelector(".engine-current") &&
+      $("screen-vision-help").textContent?.includes("o serviço de IA do OpenCode") === true &&
+      $("memory-on-help").textContent?.includes("o serviço de IA do OpenCode") === true &&
+      $("history-on-help").textContent?.includes("o serviço de IA do OpenCode") === true,
+    $("screen-vision-help").textContent,
+  );
+  check("motor: rodapé sem modelo escolhido mostra só o motor", $("model").textContent === "OpenCode", $("model").textContent);
+
+  // Trocar o modelo do motor em uso recria a lista, mas o foco do teclado fica na opção escolhida.
+  const nextModel = Array.from(card("opencode").querySelectorAll<HTMLButtonElement>(".model-opt")).pop()!;
+  const nextId = nextModel.dataset.model;
+  nextModel.focus();
+  nextModel.click();
+  await sleep(200);
+  const focusedOpt = document.activeElement as HTMLElement;
+  check(
+    "motor: trocar de modelo mantém o foco na opção escolhida",
+    focusedOpt.dataset.model === nextId && focusedOpt.getAttribute("aria-selected") === "true" && focusedOpt.tabIndex === 0,
+    focusedOpt.tagName,
+  );
+
+  // Chave do OpenRouter: recusada mantém o campo; aceita limpa o campo e libera o motor.
+  const keyInput = card("openrouter").querySelector(".engine-key-input") as HTMLInputElement;
+  const keySave = card("openrouter").querySelector(".engine-key-save") as HTMLButtonElement;
+  const keyDel = card("openrouter").querySelector(".engine-key-delete") as HTMLButtonElement;
+  check("openrouter: campo de senha com autocomplete off", keyInput.type === "password" && keyInput.autocomplete === "off" && keyDel.disabled);
+  keyInput.value = "chave-invalida";
+  keySave.click();
+  await sleep(200);
+  check("openrouter: chave recusada mostra erro", $("settings-feedback").classList.contains("error") && card("openrouter").classList.contains("unavailable"));
+  selectPage("audio");
+  check("openrouter: sair da página apaga a chave recusada do campo", keyInput.value === "");
+  selectPage("engine");
+  const secret = "sk-or-v1-demo-segredo";
+  keyInput.value = secret;
+  keySave.click();
+  await sleep(200);
+  check(
+    "openrouter: chave aceita limpa o campo, libera e não vaza no DOM",
+    keyInput.value === "" && !card("openrouter").classList.contains("unavailable") && !document.body.innerHTML.includes(secret) && !keyDel.disabled,
+  );
+
+  // Resposta atrasada de engine_models de um motor não aparece em outro; lista longa com filtro funciona.
+  hold("engine_models");
+  expandBtn("openrouter").click();
+  await sleep(100);
+  check("openrouter: mostra Carregando… enquanto busca", !(card("openrouter").querySelector(".engine-model-state") as HTMLElement).hidden);
+  // Enquanto o OpenRouter busca, OpenCode (em uso) continua exibindo os próprios modelos.
+  const openCodeBefore = Array.from(card("opencode").querySelectorAll<HTMLElement>(".model-opt")).map((b) => b.dataset.model);
+  release("engine_models");
+  await sleep(200);
+  const openCodeAfter = Array.from(card("opencode").querySelectorAll<HTMLElement>(".model-opt")).map((b) => b.dataset.model);
+  check("motor: resposta atrasada do OpenRouter não altera modelos do OpenCode", JSON.stringify(openCodeBefore) === JSON.stringify(openCodeAfter));
+  const initialOpts = card("openrouter").querySelectorAll(".model-opt").length;
+  check("openrouter: lista longa renderiza em lotes sem travar", initialOpts === 60 && !(card("openrouter").querySelector(".model-more") as HTMLElement).hidden, initialOpts);
+  const filter = card("openrouter").querySelector(".engine-filter") as HTMLInputElement;
+  filter.focus();
+  filter.value = "modelo-catalogo-240";
+  filter.dispatchEvent(new Event("input"));
+  await sleep(50);
+  const filteredOpts = card("openrouter").querySelectorAll(".model-opt");
+  check("openrouter: filtro encontra item no fim da lista mantendo o foco", filteredOpts.length === 1 && document.activeElement === filter, filteredOpts.length);
+  (filteredOpts[0] as HTMLButtonElement).click();
+  useBtn("openrouter").click();
+  await sleep(200);
+  check(
+    "openrouter: em uso atualiza rodapé e privacidade para o OpenRouter",
+    $("model").textContent === "OpenRouter · anthropic/modelo-catalogo-240" &&
+      $("screen-vision-help").textContent?.includes("para o OpenRouter apenas") === true &&
+      $("memory-on-help").textContent?.includes("para o OpenRouter no começo") === true &&
+      $("history-on-help").textContent?.includes("para o OpenRouter só quando") === true,
+    `${$("model").textContent} | ${$("screen-vision-help").textContent}`,
+  );
+
+  // Apagar chave pede confirmação, cancela ao sair do foco e deixa o motor indisponível.
+  keyDel.focus();
+  keyDel.click();
+  check("openrouter: apagar chave pede confirmação", keyDel.textContent === "Apagar chave mesmo?");
+  keyDel.blur();
+  check("openrouter: sair do foco cancela confirmação", keyDel.textContent === "Apagar chave");
+  keyDel.focus();
+  keyDel.click();
+  keyDel.click();
+  await sleep(200);
+  check("openrouter: chave apagada deixa o motor indisponível", card("openrouter").classList.contains("unavailable") && keyDel.disabled);
+
+  // Evento spark://status atualiza a página de motor.
+  emit("spark://status", { provider: "claude", provider_name: "Claude Code", state: "ready", model: "sonnet", detail: null });
+  await sleep(100);
+  check("motor: spark://status atualiza o motor em uso", card("claude").classList.contains("current") && $("model").textContent === "Claude Code · sonnet", $("model").textContent);
+}
+
 const SEQUENCES: Record<string, () => Promise<void>> = {
   "seq-download": seqDownload,
   "seq-settings": seqSettings,
@@ -1245,6 +1530,7 @@ const SEQUENCES: Record<string, () => Promise<void>> = {
   "seq-hotkey": seqHotkey,
   "seq-voices": seqVoices,
   "seq-memory": seqMemory,
+  "seq-engine": seqEngine,
 };
 
 export async function start(): Promise<void> {

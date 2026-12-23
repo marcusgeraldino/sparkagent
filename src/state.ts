@@ -47,8 +47,69 @@ export function reconcileDeadline(deadline: number, now: number, expiraMs: numbe
 
 // ---- indicador ----
 
+export type ProviderId = "claude" | "codex" | "opencode" | "antigravity" | "openrouter";
 export type EngineState = "starting" | "ready" | "busy" | "error" | "unavailable";
-export type EngineStatus = { state: EngineState; model: string; detail: string | null; warning?: string | null };
+export type EngineStatus = {
+  provider?: ProviderId;
+  provider_name?: string;
+  state: EngineState;
+  model: string;
+  detail: string | null;
+  warning?: string | null;
+};
+
+const PROVIDER_NAMES: Record<ProviderId, string> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  opencode: "OpenCode",
+  antigravity: "Antigravity",
+  openrouter: "OpenRouter",
+};
+
+// Nome curto do motor e modelo para o rodapé do menu lateral.
+export function engineLabel(status: EngineStatus | null): string {
+  if (status === null) return "";
+  const name = status.provider_name?.trim() || (status.provider ? PROVIDER_NAMES[status.provider] : "");
+  const model = status.model.trim();
+  if (name !== "" && model !== "") return `${name} · ${model}`;
+  return name || model;
+}
+
+// Destino citado nos avisos de privacidade (visão, memória, histórico), conforme o motor em uso.
+export function engineDestination(provider?: ProviderId, providerName?: string): string {
+  if (provider === "openrouter") return "o OpenRouter";
+  const name = providerName?.trim() || (provider ? PROVIDER_NAMES[provider] : "") || "Claude Code";
+  return `o serviço de IA do ${name}`;
+}
+
+// ---- modelos do motor ----
+
+export type ModelInfo = { id: string; name: string; detail: string | null };
+export type ModelChoice = { id: string; name: string; detail: string | null; synthetic?: "default" | "saved" };
+
+function foldText(s: string): string {
+  return s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+}
+
+// Monta a lista do seletor: "Padrão do motor", modelo salvo fora da lista (se houver) e os modelos do provedor.
+export function buildModelChoices(models: ModelInfo[], savedModel: string, filter: string): ModelChoice[] {
+  const query = foldText(filter.trim());
+  const matches = (...parts: (string | null)[]): boolean =>
+    query === "" || parts.some((p) => p !== null && foldText(p).includes(query));
+
+  const out: ModelChoice[] = [];
+  if (matches("Padrão do motor")) {
+    out.push({ id: "", name: "Padrão do motor", detail: null, synthetic: "default" });
+  }
+  const saved = savedModel.trim();
+  if (saved !== "" && !models.some((m) => m.id === saved) && matches(saved, "Modelo salvo fora da lista")) {
+    out.push({ id: saved, name: saved, detail: "Modelo salvo fora da lista", synthetic: "saved" });
+  }
+  for (const m of models) {
+    if (matches(m.name, m.id, m.detail)) out.push(m);
+  }
+  return out;
+}
 
 export type VoiceState = "loading" | "idle" | "listening" | "transcribing" | "speaking" | "off" | "error";
 // `conversation`: há sessão de voz em andamento, mesmo em "idle" (esperando o modelo ou na pausa).

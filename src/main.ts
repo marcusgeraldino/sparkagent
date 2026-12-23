@@ -15,6 +15,7 @@ import {
   type VoiceState,
   type VoiceStatus,
   applyModelEvent,
+  engineLabel,
   errorKey,
   indicator,
   indicatorReason,
@@ -33,6 +34,7 @@ import {
   onAudioDevice,
   toggleSettings,
 } from "./settings.js";
+import { onEngineStatus, updateEngineDestinations } from "./engines.js";
 import { loadMemory } from "./memory.js";
 import { initUpdates } from "./updates.js";
 
@@ -366,7 +368,10 @@ function render(): void {
   memoryNoteEl.textContent = session.memoryNotes.join("\n");
   errorEl.hidden = problem === "";
   errorEl.textContent = problem;
-  modelEl.textContent = session.engine?.model ?? "";
+  const label = engineLabel(session.engine);
+  modelEl.textContent = label;
+  modelEl.title = label;
+  updateEngineDestinations(session.engine?.provider, session.engine?.provider_name);
 
   renderConfirm();
 
@@ -800,6 +805,7 @@ async function subscribe(): Promise<void> {
   await Promise.all([
     listen<EngineStatus>("spark://status", (e) => {
       session.engine = e.payload;
+      onEngineStatus(e.payload);
       render();
     }),
 
@@ -949,7 +955,10 @@ async function init(): Promise<void> {
     try {
       const status = await invoke<EngineStatus>("engine_status");
       // Um spark://status recebido antes desta resposta é mais recente.
-      if (session.engine === null) session.engine = status;
+      if (session.engine === null) {
+        session.engine = status;
+        onEngineStatus(status);
+      }
     } catch (err) {
       session.engine = { state: "unavailable", model: "", detail: errorText(err) };
     }

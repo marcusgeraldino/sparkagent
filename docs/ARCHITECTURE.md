@@ -1,33 +1,38 @@
 # Spark — Arquitetura (Fase 0)
 
 Spark é um assistente de IA para desktop, leve e modular. Núcleo em Rust (Tauri 2),
-interface em HTML/CSS/TS (WebView2), motor de IA = **Claude CLI** (`claude`) rodando
-**Haiku**, mantido **aquecido** em segundo plano. Ações do sistema são expostas ao
-modelo como um servidor **MCP** (`spark-mcp`).
+interface em HTML/CSS/TS (WebView2), motor de IA escolhível (`crates/spark-engine`): um CLI
+local (**Claude Code** com **Haiku** por padrão, **Codex**, **OpenCode** ou **Antigravity**)
+ou API HTTP (**OpenRouter**), mantido **aquecido** em segundo plano. Ações do sistema são
+expostas ao modelo como um servidor **MCP** (`spark-mcp`). Contrato de seleção de motor:
+[MOTORES.md](MOTORES.md).
 
 ```
 Ctrl+Espaço / bandeja ──► ilha (src/)    ──invoke("ask")──► engine (src-tauri/src/engine)
-                                                              │ stdin  (stream-json)
+                                                              │ spark-engine (Io / Event)
                                                               ▼
-                                               claude -p --model haiku ... (processo quente)
+                                               motor ativo: claude | codex | opencode | agy | OpenRouter
                                                               │ MCP stdio
                                                               ▼
                                                       spark-mcp.exe (crates/spark-mcp)
                                                       abrir_app, volume, ...
-ilha    ◄── eventos spark://delta | spark://done | ... ◄─────┘ stdout (stream-json)
+ilha    ◄── eventos spark://delta | spark://done | ... ◄─────┘
 ```
 
 ## Layout do repositório
 
 | Caminho | Dono | Conteúdo |
 |---|---|---|
-| `Cargo.toml` | núcleo | workspace (`src-tauri`, `crates/spark-mcp`), perfil release |
+| `Cargo.toml` | núcleo | workspace (`src-tauri`, `crates/spark-mcp`, `crates/spark-engine`, `crates/spark-voice`, `crates/spark-models`), perfil release |
 | `src-tauri/src/lib.rs`, `main.rs` | núcleo | builder Tauri, bandeja, o que o atalho global faz (toque, segurar) |
 | `src-tauri/src/shortcut.rs` | núcleo | qual é o atalho global: validação, registro e troca |
 | `src-tauri/src/island.rs` | núcleo | janela `overlay` (a "ilha"): geometria, visibilidade, foco, aparência |
-| `src-tauri/src/engine/**` | engine | gerência do processo `claude`, parser stream-json, comandos Tauri |
+| `src-tauri/src/secrets.rs` | núcleo | chave do OpenRouter no Gerenciador de Credenciais do Windows |
+| `src-tauri/src/engine/**` | engine | ciclo de vida dos workers, turnos, seleção de motor (`options.rs`) e comandos Tauri |
+| `crates/spark-engine/**` | engine | contrato comum e drivers dos cinco motores (sem Tauri) |
 | `crates/spark-mcp/**` | módulos | servidor MCP stdio com as ferramentas do Spark |
-| `src/**`, `index.html` | interface | a ilha |
+| `crates/spark-voice/**`, `crates/spark-models/**` | voz | áudio, KWS/VAD/ASR/TTS offline e download dos modelos |
+| `src/**`, `index.html` | interface | a ilha (página Motor em `src/engines.ts`) |
 
 ## Janela (a "ilha")
 
@@ -59,7 +64,8 @@ fica só como o núcleo (`src-tauri/src/island.rs`) cumpre.
 | `hide_overlay` | — | `Promise<void>` (recolhe a ilha para o repouso; nega confirmação pendente) | núcleo (lib.rs) |
 
 Os demais comandos da ilha (`island_layout`, `island_open`, `island_drag`, `get_appearance`, `set_appearance`) estão em
-[INTERFACE.md](INTERFACE.md).
+[INTERFACE.md](INTERFACE.md). Os comandos de escolha de motor, modelos e chave de API (`engine_options`,
+`engine_models`, `set_engine`, `set_api_key`) estão em [MOTORES.md](MOTORES.md).
 
 `ask` rejeita (string de erro) se o motor estiver ocupado ou indisponível.
 
@@ -78,9 +84,12 @@ Os demais comandos da ilha (`island_layout`, `island_open`, `island_drag`, `get_
 
 ```ts
 type EngineStatus = {
+  provider: "claude" | "codex" | "opencode" | "antigravity" | "openrouter";
+  provider_name: string;  // "Claude Code", "Codex", ...
   state: "starting" | "ready" | "busy" | "error" | "unavailable";
-  model: string;          // ex.: "haiku"
-  detail: string | null;  // mensagem legível (erro, "claude não encontrado", ...)
+  model: string;          // ex.: "haiku"; "" = padrão do motor
+  detail: string | null;  // mensagem legível (erro, CLI não encontrado, ...)
+  warning: string | null; // aviso que não impede o uso (ex.: spark-mcp.exe ausente)
 };
 ```
 
@@ -88,7 +97,29 @@ Payloads em `snake_case` (serde padrão).
 
 ## Motor (engine)
 
-Processo quente:
+As 7 regras do contrato comum (`Worker`, `Io`, `Event`) ficam no topo de `crates/spark-engine/src/lib.rs`; os comandos
+de seleção de motor e as regras de segurança compartilhadas estão em [MOTORES.md](MOTORES.md).
+
+- **Núcleo (`src-tauri/src/engine/`):** `mod.rs` mantém o worker `active` (e um `spare` já aquecido onde
+  `Provider::keeps_spare()` permite: Claude Code e OpenRouter; nos demais CLIs há só o `active`, pelo custo em memória),
+  governa o turno (`turn.rs`), prefixa cada mensagem com `[agora: ...]` (`src-tauri/src/engine/clock.rs`) e a 1ª da
+  conversa com `[memória: ...]`, e adapta o `system_prompt` (`config.rs`) fora do Claude. `options.rs` expõe a consulta e
+  a troca de motor/modelo e valida a chave do OpenRouter (guardada via `src-tauri/src/secrets.rs`).
+  `reset_conversation`, queda do processo ou inatividade > `idle_reset_minutes` descarta o ativo (promovendo o `spare`
+  quando existe, ou reciclando pelo `watchdog`) e aquece outro em segundo plano. Na voz, o núcleo fala "Vou pesquisar."
+  quando `WebSearch`/`WebFetch` começa, se ainda não disse nada no turno.
+- **Processos e árvore (`crates/spark-engine/src/proc.rs`, `crates/spark-engine/src/job.rs`):** no Windows, todo
+  processo filho sobe com `CREATE_NO_WINDOW` (sem console piscando), tem as últimas linhas do `stderr` drenadas em
+  memória e entra num Job Object do worker aninhado no Job do app (`KILL_ON_JOB_CLOSE | BREAKAWAY_OK`: matar o worker
+  mata toda a árvore dele, mas apps abertos pelo `spark-mcp` sobrevivem). Pasta de trabalho vazia: `%TEMP%\spark-motor`
+  (`workdir()`).
+- **`spark-mcp.exe`:** procurado ao lado do executável atual (`current_exe().parent()`). Com o workspace,
+  `target/<perfil>/` contém os dois binários. Se não existir, o motor sobe sem MCP e registra aviso em
+  `EngineStatus.warning`.
+
+### Claude Code (`crates/spark-engine/src/claude/`)
+
+Processo quente (`crates/spark-engine/src/claude/mod.rs` e `crates/spark-engine/src/claude/parser.rs`):
 
 ```
 claude -p --model <model> --tools "WebSearch,WebFetch" --system-prompt <prompt>
@@ -99,21 +130,81 @@ claude -p --model <model> --tools "WebSearch,WebFetch" --system-prompt <prompt>
        --allowedTools "WebSearch,WebFetch[,mcp__spark__*]"
 ```
 
-- Entrada (uma linha por mensagem): `{"type":"user","message":{"role":"user","content":"[agora: domingo, 20/12/2026 18:42, UTC-03:00] <texto>"}}`
-  (o carimbo de data/hora local vai em toda mensagem: `engine/clock.rs`)
-- Pesquisa na web: ferramentas embutidas `WebSearch`/`WebFetch` do Claude Code (sem Bash, sem arquivos). Na voz, o núcleo
-  fala "Vou pesquisar." quando a pesquisa começa, se ainda não disse nada no turno.
+- Entrada (uma linha por mensagem direto no `stdin`, `Input::Claude`):
+  `{"type":"user","message":{"role":"user","content":"[agora: domingo, 20/12/2026 18:42, UTC-03:00] <texto>"}}`;
+  interrupção do turno mantendo a sessão via `control_request` (`subtype: "interrupt"`).
+- Pesquisa na web: ferramentas embutidas `WebSearch`/`WebFetch` do Claude Code (sem Bash, sem arquivos).
 - Saída relevante:
   - `{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"..."}}}`
   - `{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"..."}}}`
   - `{"type":"result","subtype":"success"|...,"is_error":bool,"result":"...","duration_ms":n}` → fim do turno
-- **Não usar `--bare`**: ele ignora o login OAuth da assinatura.
+- **Não usar `--bare`**: ele ignora o login OAuth da assinatura. O Claude não emite `init` antes da 1ª mensagem:
+  `warm_up` aguarda uma janela curta (`CLAUDE_GRACE`) conferindo se o processo segue vivo.
 - Medido (Haiku 5.5): ~0,8 s até a 1ª palavra com o processo quente, contra ~2,2 s com processo frio.
-- Um processo **principal** e um **reserva** já aquecido. `reset_conversation`, queda do processo
-  ou inatividade > `idle_reset_minutes` → promove o reserva e aquece outro em segundo plano.
-- No Windows, os processos filhos sobem com `CREATE_NO_WINDOW` (sem console piscando).
-- `spark-mcp.exe` é procurado ao lado do executável atual (`current_exe().parent()`). Com o workspace,
-  `target/<perfil>/` contém os dois binários. Se não existir, o motor sobe sem MCP e registra aviso.
+
+### Codex (`crates/spark-engine/src/codex.rs`, `crates/spark-engine/src/codex/`)
+
+- Sobe `codex app-server --stdio` (JSON-RPC por linha) com `approval_policy='never'`, `sandbox_mode='read-only'`,
+  telemetria/OTel desligadas, `RUST_LOG=off`, um arquivo temporário bloqueando `--log-dir` (desativa o banco de
+  diagnóstico em disco) e `--disable` nas ferramentas internas (shell, browser, computer use, subagentes, memórias,
+  plugins etc.).
+- Lê `account/read` e `config/read` antes de `thread/start` (`ephemeral: true`, `environments: []`, `web_search: "live"`):
+  desativa todos os MCPs da configuração do usuário, registra só o `spark` (recusa iniciar se já existir um MCP `spark`
+  do usuário ou se o servidor não confirmar `readOnly` + `approvalPolicy: "never"`) e nega em `server_reply` qualquer
+  pedido de aprovação fora dele. `crates/spark-engine/src/codex/turn.rs` traduz as notificações do turno sem I/O;
+  `list_models` pagina `model/list`.
+
+### OpenCode e Antigravity (`crates/spark-engine/src/acp.rs`, `crates/spark-engine/src/acp/`)
+
+- Falam Agent Client Protocol (JSON-RPC por linha, `fs` e `terminal` negados em `clientCapabilities`).
+  `crates/spark-engine/src/acp/session.rs` é a máquina de estados pura (`initialize` → `session/new` →
+  `session/set_mode` ou `session/set_model` → `session/prompt`, cancelamento por `session/cancel`);
+  `crates/spark-engine/src/acp/config.rs` isola cada CLI; `crates/spark-engine/src/acp/errors.rs` traduz erros de cota,
+  login e modelo.
+- **OpenCode 1.x** (`opencode --pure acp --print-logs --log-level ERROR`): a pasta pessoal e `XDG_CONFIG_HOME` apontam
+  para uma pasta nova por processo em `%TEMP%\spark-opencode` (já com o `@opencode-ai/plugin` declarado, para o OpenCode não instalar nada por npm), desligando configurações de projeto, skills externas e
+  MCPs do usuário (mantidas as credenciais), e `OPENCODE_CONFIG_CONTENT` define um agente exclusivo de nome aleatório
+  com permissão que nega tudo, menos as 8 ferramentas do `spark-mcp` (servidor MCP de nome aleatório por sessão),
+  `websearch` e `webfetch` fora da rede local (`crates/spark-engine/src/acp/guard.rs`; um nome de DNS que resolva para
+  IP local ainda passa). O ambiente injetado é limpo ao subir o `spark-mcp`. `OPENCODE_ENABLE_EXA=1` habilita
+  `websearch`, então a pesquisa na web do OpenCode passa pela Exa. O driver também lê o `stderr` para encerrar quando
+  o CLI repete em silêncio um erro do provedor. Limitação: o OpenCode pode manter o próprio histórico de sessões em
+  `~/.local/share/opencode`. Modelos via `opencode --pure models`.
+- **OpenCode 2.x**: aceita a 2.6.7 ou mais nova (`@opencode/cli`); a 1.x (`opencode-ai`) continua, e as demais são
+  recusadas com aviso. `launcher.rs` segue o pacote que o atalho do npm chama e guarda a versão. `opencode acp` sobe
+  um servidor privado, filho do worker, sem usar nem iniciar o serviço em segundo plano do usuário; a listagem usa
+  `models --standalone`, com configuração própria igualmente isolada. As proteções são as mesmas da 1.x, no formato da
+  2.x: o MCP do Spark vai na configuração (`codemode: false`), políticas negam todo plugin externo (`plugin.use`) e
+  todo MCP que não seja o do Spark (`mcp.use`), e automações e aquecimento de cache ficam desligados.
+- **OpenCode com configuração remota** (`crates/spark-engine/src/acp/remote.rs`): as políticas de um `opencode auth
+  login <url>` vencem as do Spark e poderiam liberar programas externos; por isso o Spark recusa abrir e listar o
+  OpenCode quando há uma (na 1.x, também com uma organização do Console ativa), ou quando não consegue conferir. A
+  conferência só lê `auth.json` e o banco do OpenCode, a cada abertura. Limites na 2.x: o banco (logins e sessões) é o
+  do usuário; uma automação do usuário já disparada e pendente pode ser retomada pelo servidor do Spark, mesmo com
+  `automations: false`; e uma organização do Console com política própria poderia fazer o OpenCode contatar o MCP
+  dela, cujas ferramentas seguem negadas.
+- **Antigravity** (`agy --no-server acp --gemini-dir <dir> --include-default-customizations=false`): cria uma pasta
+  `.gemini` por worker em `%TEMP%\spark-agy`, com `toolPermission: "strict"`, `allowNonWorkspaceAccess: false`, `deny`
+  para `command`/`write_file`/`execute_url`/`unsandboxed` e um hook `PreToolUse` (regex complementar) que só deixa
+  chegar ao pedido de permissão `call_mcp_tool`, `search_web`, `read_url_content` e `read_file`. Na sessão, o driver
+  só aprova `spark`, `search_web`, `read_url_content` (só páginas fora da rede local) e `read_file` dos schemas das 8
+  ferramentas e do `instructions.md` do `spark-mcp` dentro dessa `.gemini`; qualquer outra ferramenta que chegue a
+  completar encerra a sessão. Limitações: o bloqueio de leitura de arquivos depende do próprio CLI respeitar o modo
+  `strict` e o hook; e o CLI grava o histórico da sessão em `%TEMP%\spark-agy` (apagado quando o worker termina, com
+  limpeza das pastas de processos que já não existem). Modelos via `agy models`.
+
+### OpenRouter (`crates/spark-engine/src/openrouter/`)
+
+- Cliente HTTPS direto (`crates/spark-engine/src/openrouter/mod.rs`, `reqwest` + `rustls`/`ring`,
+  `https://openrouter.ai/api/v1`, sem redirecionamentos nem cabeçalhos de atribuição). Valida a chave em `GET /key`,
+  lista modelos com ferramentas em `GET /models?supported_parameters=tools` (padrão `openrouter/auto`) e faz streaming
+  SSE de `POST /chat/completions` (`crates/spark-engine/src/openrouter/sse.rs`).
+- O próprio driver sobe um `spark-mcp.exe` por worker e fala MCP stdio via `rmcp`
+  (`crates/spark-engine/src/openrouter/mcp.rs`), expondo apenas `mcp__spark__<ferramenta>` e a pesquisa de servidor
+  `openrouter:web_search`, até 8 rodadas de ferramentas por turno.
+- `crates/spark-engine/src/openrouter/history.rs` mantém até 20 turnos (~120 mil caracteres) em memória, descartando
+  turnos inteiros e removendo imagens de `ver_tela` ao fim do turno. `crates/spark-engine/src/openrouter/error.rs`
+  classifica erros HTTP/stream e mascara a chave se ecoada.
 
 ## Configuração (Fase 0)
 
@@ -124,7 +215,11 @@ Valores padrão no código, sobrescritos opcionalmente por `%APPDATA%\com.spark.
   "turn_timeout_secs": 120, "confirmar_acoes": "auto" }
 ```
 
-## Distribuição (instalador, sidecar, Claude via npm)
+`claude_path` e `model` seguem valendo para o Claude Code quando não há modelo escolhido para ele em `settings.json`
+(campo `engine`, ver [MOTORES.md](MOTORES.md)). A chave do OpenRouter fica no Gerenciador de Credenciais do Windows
+(`Spark/openrouter`, `src-tauri/src/secrets.rs`).
+
+## Distribuição (instalador, sidecar, CLIs)
 
 - **Sidecar `spark-mcp`:** declarado em `bundle.externalBin` (`binaries/spark-mcp`). `npm run build:sidecar`
   (`scripts/build-sidecar.mjs`) compila `spark-mcp` em release e copia para `src-tauri/binaries/spark-mcp-<triple>.exe`
@@ -132,9 +227,11 @@ Valores padrão no código, sobrescritos opcionalmente por `%APPDATA%\com.spark.
   `cargo check/clippy/test`, então rode `npm run build:sidecar` uma vez depois de clonar. O instalador coloca o sidecar
   como `spark-mcp.exe` **ao lado do `spark.exe`**, que é onde `find_mcp_exe` procura. Se não achar, o motor segue sem
   ferramentas MCP e `EngineStatus.warning` leva o aviso à interface (indicador "sem ferramentas").
-- **Claude via npm:** `engine/claude_path.rs` resolve `claude_path` para um `Launcher` (programa + argumentos iniciais):
-  `claude.exe` nativo (PATH, `%APPDATA%\npm`, `~\.local\bin`) ou, para os shims `.cmd/.ps1` do npm, o `bin` do
-  `package.json` de `@anthropic-ai/claude-code` (`.exe` nativo ou `node` + JS). Último recurso: `npm root -g`.
+- **Resolução dos CLIs:** `crates/spark-engine/src/launcher.rs` resolve `claude` (`claude_path`), `codex`, `opencode` e
+  `agy` para um `Launcher` (programa + argumentos iniciais): `.exe` nativo (`PATH`, `%APPDATA%\npm`, `~\.local\bin` e
+  pastas em `%LOCALAPPDATA%`, como `Programs\OpenAI\Codex\bin` e `agy\bin`) ou, para os shims `.cmd`/`.ps1`/`.bat` do
+  npm (`@anthropic-ai/claude-code`, `@openai/codex`, `opencode-ai`), o `bin` do `package.json` (`.exe` nativo ou `node`
+  + JS). Último recurso: `npm root -g` (omitido na consulta rápida `engine_options`).
 - **NSIS:** instalação por usuário (`currentUser`), pt-BR e inglês, atalho no menu Iniciar. O desinstalador remove só o
   que o instalador pôs; `%APPDATA%\com.spark.assistant` (config e modelos) é mantido.
 - **CI/Release:** `.github/workflows/build.yml` só roda em PR para a `main`; commit direto na `main` e push de tag não
@@ -252,18 +349,20 @@ Configurações persistentes em `%APPDATA%\com.spark.assistant\settings.json` (s
 ausente ou corrompido = padrão do Windows):
 
 ```json
-{ "output_device": null, "input_device": null, "voice": null, "hotkey": null, "wake_display": true, "screen_vision": false, "memory": true, "history": false,
+{ "engine": { "provider": "claude", "models": {} },
+  "output_device": null, "input_device": null, "voice": null, "hotkey": null, "wake_display": true, "screen_vision": false, "memory": true, "history": false,
   "auto_update_check": true, "auto_update_install": false,
   "appearance": { "rest_mode": "capsule", "mascot_opacity": 0.45, "hide_in_fullscreen": true },
   "mascot_position": null }
 ```
 `wake_display` (padrão `true`; arquivos antigos sem o campo ficam ligados): acordar o monitor ao chamar o Spark (abaixo).
 `auto_update_check` (padrão `true`) e `auto_update_install` (padrão `false`): ver "Atualizações". Arquivos antigos sem esses
-campos ficam com os padrões. `appearance` é a aparência da ilha (tipo em [INTERFACE.md](INTERFACE.md)) e
-`mascot_position` o centro do mascote em px físicos (`null` = topo central); um valor inválido em um deles vira o padrão
-sem descartar o resto do arquivo. `set_settings` aceita um objeto **parcial** (campo ausente fica como está; `null` em
-dispositivo = padrão do Windows) e **não muda** a voz, o atalho, as opções de atualização, a aparência nem a posição, mesmo se
-vierem: elas só mudam por `set_voice`, `set_hotkey`, `set_update_options`, `set_appearance` e o arrasto do mascote.
+campos ficam com os padrões. `engine` guarda o motor e o modelo por motor (ver [MOTORES.md](MOTORES.md)), `appearance` é
+a aparência da ilha (tipo em [INTERFACE.md](INTERFACE.md)) e `mascot_position` o centro do mascote em px físicos
+(`null` = topo central); um valor inválido em um deles vira o padrão sem descartar o resto do arquivo. `set_settings`
+aceita um objeto **parcial** (campo ausente fica como está; `null` em dispositivo = padrão do Windows) e **não muda** o
+motor, a voz, o atalho, as opções de atualização, a aparência nem a posição, mesmo se vierem: elas só mudam por
+`set_engine`, `set_voice`, `set_hotkey`, `set_update_options`, `set_appearance` e o arrasto do mascote.
 
 **Voz do Spark:** `voice` é o id de uma voz de `spark_models::VOICES` (`null` ou desconhecido = a padrão, `tts-pt`). Só a
 escolhida é baixada. `set_voice` baixa e carrega **antes** de gravar, então uma falha deixa a anterior valendo; a troca passa
@@ -346,10 +445,10 @@ ao usuário (ilha ou voz). `obter_volume` e `encerrar_conversa` não passam pelo
 
 - Pipe nomeado `\\.\pipe\spark-confirm-<128 bits em hex>` (nome aleatório por execução), 1ª instância com
   `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS` e DACL protegida (`D:P(A;;GA;;;SY)(A;;GA;;;OW)`: só
-  SYSTEM e o usuário que roda o Spark). Uma instância nova fica sempre esperando (um `spark-mcp` por processo claude).
-- **Token por worker**: cada processo claude (principal e reserva) tem seu arquivo de config MCP
-  (`%TEMP%\spark-mcp-<worker>-<rand>.json`) com `env` = `SPARK_CONFIRM_PIPE`, `SPARK_CONFIRM_TOKEN` (aleatório, só dele)
-  e `SPARK_CONFIRM_PID` (PID do núcleo).
+  SYSTEM e o usuário que roda o Spark). Uma instância nova fica sempre esperando (um `spark-mcp` por worker).
+- **Token por worker**: cada worker passa ao seu `spark-mcp` (no Claude, via arquivo `%TEMP%\spark-mcp-<worker>-<rand>.json`;
+  nos demais CLIs, na config MCP da sessão; no OpenRouter, direto no processo) `env` = `SPARK_CONFIRM_PIPE`,
+  `SPARK_CONFIRM_TOKEN` (aleatório, só dele) e `SPARK_CONFIRM_PID` (PID do núcleo).
   O núcleo só atende o token do worker **ativo com turno em andamento**; qualquer outro → `sem_turno`. O arquivo é
   apagado quando o worker é descartado (e os restos de execuções anteriores, na inicialização).
 - Protocolo: uma requisição por conexão, JSON por linha (máx. 4 KB, leitura em até 2 s).
@@ -388,7 +487,8 @@ crítica do lock do Hub. Sem correspondência em 3 s → **pergunta** (nunca apr
 eventos tardios do `drive` antigo não recriam estado.
 
 **Autenticação do cliente:** além do token, o servidor lê `GetNamedPipeClientProcessId` e exige que o processo seja
-descendente (cadeia de pais via Toolhelp) do processo `claude` do worker dono do token; senão → `invalido`.
+descendente (cadeia de pais via Toolhelp) do processo do motor do worker dono do token (ou do próprio Spark, no
+OpenRouter); senão → `invalido`.
 
 ### Memória (`lembrar` e `esquecer`, `src-tauri/src/memory.rs`)
 

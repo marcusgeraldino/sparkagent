@@ -66,6 +66,9 @@
               <button type="button" role="tab" class="nav-item" id="tab-chat" title="Conversa" aria-label="Conversa" aria-controls="chat-view" aria-selected="true" tabindex="0">
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4.500h14v9H9l-4 3v-3H3z"/></svg><span>Conversa</span>
               </button>
+              <button type="button" role="tab" class="nav-item" id="tab-engine" title="Motor" aria-label="Motor" aria-controls="page-engine" aria-selected="false" tabindex="-1">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="5.500" y="5.500" width="9" height="9" rx="1.500"/><path d="M8 2.500v3M12 2.500v3M8 14.500v3M12 14.500v3M2.500 8h3M2.500 12h3M14.500 8h3M14.500 12h3"/></svg><span>Motor</span>
+              </button>
               <button type="button" role="tab" class="nav-item" id="tab-appearance" title="Aparência" aria-label="Aparência" aria-controls="page-appearance" aria-selected="false" tabindex="-1">
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16.500 3.500 9 11M9 11c-3-.5-4 1.500-4 3.500 0 1-1 1.500-2 1.500 3 1.500 7.500.5 7.500-3z"/></svg><span>Aparência</span>
               </button>
@@ -144,7 +147,14 @@
             <!-- Configurações, em páginas -->
             <section class="view settings-view" id="settings" aria-labelledby="page-title" hidden>
               <div class="pages">
-                <section class="page" role="tabpanel" id="page-appearance" aria-labelledby="tab-appearance" tabindex="-1">
+                <section class="page" role="tabpanel" id="page-engine" aria-labelledby="tab-engine" tabindex="-1">
+                  <ul class="voice-list engine-list" id="engine-list" aria-label="Motores de IA"></ul>
+                  <div class="page-foot">
+                    <p class="inuse">Trocar de motor ou modelo começa uma conversa nova.</p>
+                  </div>
+                </section>
+
+                <section class="page" role="tabpanel" id="page-appearance" aria-labelledby="tab-appearance" tabindex="-1" hidden>
                   <div class="card row">
                     <div class="row-text"><h3 class="row-title" id="theme-title">Tema</h3></div>
                     <div class="row-control segmented" role="radiogroup" aria-labelledby="theme-title">
@@ -214,7 +224,7 @@
                     <div class="row-text">
                       <label class="row-title" for="screen-vision">Deixar o Spark ver a tela</label>
                       <p class="row-help" id="screen-vision-help">
-                        Guarda os últimos 10 s só na memória. As imagens vão para a Anthropic apenas quando o Spark olha a tela para responder.
+                        Guarda os últimos 10 s só na memória. As imagens vão para <span data-engine-dest>o serviço de IA do Claude Code</span> apenas quando o Spark olha a tela para responder.
                       </p>
                       <p class="row-status" id="screen-vision-status" role="status" hidden></p>
                     </div>
@@ -227,7 +237,7 @@
                     <div class="row-text">
                       <label class="row-title" for="memory-on">Lembrar entre conversas</label>
                       <p class="row-help" id="memory-on-help">
-                        O Spark guarda fatos sobre você neste computador e os envia à Anthropic no começo de cada conversa. Desligar não apaga a lista.
+                        O Spark guarda fatos sobre você neste computador e os envia para <span data-engine-dest>o serviço de IA do Claude Code</span> no começo de cada conversa. Desligar não apaga a lista.
                       </p>
                     </div>
                     <div class="row-control"><input type="checkbox" role="switch" class="switch" id="memory-on" aria-describedby="memory-on-help" /></div>
@@ -242,7 +252,7 @@
                     <div class="row-text">
                       <label class="row-title" for="history-on">Guardar o histórico das conversas</label>
                       <p class="row-help" id="history-on-help">
-                        Guarda o texto das perguntas e respostas neste computador por 90 dias. Trechos vão à Anthropic só quando o Spark procura neles. Desligar não apaga o que já foi guardado.
+                        Guarda o texto das perguntas e respostas neste computador por 90 dias. Trechos vão para <span data-engine-dest>o serviço de IA do Claude Code</span> só quando o Spark procura neles. Desligar não apaga o que já foi guardado.
                       </p>
                     </div>
                     <div class="row-control"><input type="checkbox" role="switch" class="switch" id="history-on" aria-describedby="history-on-help" /></div>

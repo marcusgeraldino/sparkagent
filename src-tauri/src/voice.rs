@@ -432,7 +432,13 @@ fn hub(app: &AppHandle) -> Option<tauri::State<'_, VoiceHub>> {
 
 // ───────────────────────── setup ─────────────────────────
 
-pub fn setup(app: &AppHandle) {
+pub fn load_settings(app: &AppHandle) -> Settings {
+    settings_path(app)
+        .map(|p| settings::load(&p))
+        .unwrap_or_default()
+}
+
+pub fn setup(app: &AppHandle, settings: Settings) {
     app.manage(VoiceHub {
         voice: Mutex::new(None),
         status: Mutex::new(VoiceStatus {
@@ -444,11 +450,7 @@ pub fn setup(app: &AppHandle) {
         publishing: Mutex::new(()),
         writing: Mutex::new(()),
         conv: Mutex::new(Conv::default()),
-        settings: Mutex::new(
-            settings_path(app)
-                .map(|p| settings::load(&p))
-                .unwrap_or_default(),
-        ),
+        settings: Mutex::new(settings),
         audio: Mutex::new(AudioInUse::default()),
         switching: AtomicBool::new(false),
     });
@@ -739,7 +741,6 @@ fn on_transcript(app: &AppHandle, h: &VoiceHub, text: String) {
         h.publish_conversation(app);
         return;
     }
-    log::debug!("transcrição: {text}");
     // O motor chama o callback sob o lock dele, antes de executar o turno: o dono da fala é
     // registrado (e a sessão revalidada) sem janela para perder delta/tool/done.
     let res = crate::engine::ask_text(app, text.clone(), |turn_id| {
@@ -1040,6 +1041,10 @@ fn change_settings(app: &AppHandle, f: impl FnOnce(&mut Settings)) -> Result<(),
         },
     )
     .map(|_| ())
+}
+
+pub fn save_engine(app: &AppHandle, engine: settings::EngineSettings) -> Result<(), String> {
+    change_settings(app, |s| s.engine = engine)
 }
 
 /// Grava as opções de atualização, sem mexer no resto.

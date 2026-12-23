@@ -7,6 +7,7 @@ mod engine;
 mod history;
 mod island;
 mod memory;
+mod secrets;
 mod settings;
 mod shortcut;
 mod updater;
@@ -391,8 +392,8 @@ pub fn run() {
             }
             memory::setup(app.handle()); // antes do motor, que a consulta
             history::setup(app.handle());
-            engine::setup(app.handle())?;
-            voice::setup(app.handle());
+            let settings = engine::setup(app.handle())?;
+            voice::setup(app.handle(), settings);
             shortcut::setup(app.handle()); // depois da voz, que carrega o settings.json
             island::setup(app.handle()); // idem
             display::setup(app.handle());
@@ -411,6 +412,10 @@ pub fn run() {
             engine::ask,
             engine::reset_conversation,
             engine::engine_status,
+            engine::options::engine_options,
+            engine::options::engine_models,
+            engine::options::set_engine,
+            engine::options::set_api_key,
             confirm::confirm_action,
             voice::voice_listen,
             voice::voice_cancel,

@@ -3,13 +3,67 @@
 
 use crate::island::{Appearance, Point};
 use serde::{Deserialize, Serialize};
+use spark_engine::Provider;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EngineSettings {
+    pub provider: Provider,
+    pub models: BTreeMap<Provider, String>,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        Self {
+            provider: Provider::Claude,
+            models: BTreeMap::new(),
+        }
+    }
+}
+
+pub fn valid_model(model: &str) -> bool {
+    !model.trim_start().starts_with('-')
+        && !model.chars().any(char::is_control)
+        && model.chars().count() <= 200
+}
+
+impl EngineSettings {
+    fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(d)?;
+        let mut choice = Self::default();
+        if let Some(provider) = value["provider"].as_str().and_then(Provider::from_id) {
+            choice.provider = provider;
+        }
+        for provider in Provider::ALL {
+            if let Some(model) = value["models"][provider.id()]
+                .as_str()
+                .filter(|s| valid_model(s))
+            {
+                choice.models.insert(provider, model.trim().into());
+            }
+        }
+        Ok(choice)
+    }
+
+    pub fn model(&self, provider: Provider, claude_model: &str) -> String {
+        self.models.get(&provider).cloned().unwrap_or_else(|| {
+            if provider == Provider::Claude && valid_model(claude_model) {
+                claude_model.to_owned()
+            } else {
+                provider.default_model().to_owned()
+            }
+        })
+    }
+}
 
 /// `null` = acompanhar o dispositivo padrão do Windows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(deserialize_with = "EngineSettings::lenient")]
+    pub engine: EngineSettings,
     pub output_device: Option<String>,
     pub input_device: Option<String>,
     /// Voz do Spark (id em `spark_models::VOICES`); `null` ou desconhecida = a padrão.
@@ -41,6 +95,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            engine: EngineSettings::default(),
             output_device: None,
             input_device: None,
             voice: None,
@@ -82,7 +137,7 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<Strin
     Option::<String>::deserialize(d).map(Some)
 }
 
-/// O que `set_settings` recebe: só o que muda. As opções de atualização, a voz, o atalho, a aparência e a posição
+/// O que `set_settings` recebe: só o que muda. O motor, as opções de atualização, a voz, o atalho, a aparência e a posição
 /// do mascote têm comandos próprios e são ignoradas aqui, mesmo se vierem.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -203,6 +258,45 @@ mod tests {
             assert_eq!(s.output_device, None, "{json}");
             assert_eq!(s.input_device.as_deref(), Some("m"));
             assert!(s.screen_vision);
+        }
+    }
+
+    #[test]
+    fn engine_roundtrip_and_patch() {
+        let p = tmp("engine");
+        let mut s = Settings::default();
+        assert_eq!(s.engine.model(Provider::Claude, "sonnet"), "sonnet");
+        s.engine.provider = Provider::Codex;
+        s.engine.models.insert(Provider::Codex, "luna".into());
+        s.engine.models.insert(Provider::Claude, String::new());
+        save(&p, &s).unwrap();
+        assert_eq!(load(&p), s);
+        assert_eq!(s.engine.model(Provider::Claude, "sonnet"), "");
+        assert_eq!(patch(r#"{"engine":{"provider":"claude"}}"#).apply(&s), s);
+    }
+
+    #[test]
+    fn engine_ignores_only_invalid_values() {
+        for raw in ["null", "42", r#"{"provider":"x","models":false}"#] {
+            let s: Settings = serde_json::from_value(serde_json::json!({
+                "wake_display": false, "engine": serde_json::from_str::<serde_json::Value>(raw).unwrap()
+            })).unwrap();
+            assert!(!s.wake_display);
+            assert_eq!(s.engine, EngineSettings::default());
+        }
+        let s: Settings = serde_json::from_str(
+            r#"{"engine":{"provider":4,"models":{
+            "codex":"luna","claude":false,"opencode":"-x","outro":"x"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(s.engine.provider, Provider::Claude);
+        assert_eq!(
+            s.engine.models,
+            BTreeMap::from([(Provider::Codex, "luna".into())])
+        );
+        assert!(valid_model(&"é".repeat(200)));
+        for bad in [" --help", "-x", "a\nb", "abc\0", &"a".repeat(201)] {
+            assert!(!valid_model(bad));
         }
     }
 

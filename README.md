@@ -1,10 +1,11 @@
 # Spark
 
-**English summary.** Spark is an open-source, voice-controlled AI assistant for the Windows desktop. It runs on top of
-the [Claude Code](https://claude.com/claude-code) CLI that you already have installed and logged in (your own account),
-and adds a global hotkey (Ctrl+Space), a local wake word ("Spark"), fully offline speech recognition and text-to-speech,
-and a few safe system actions (open an app/site/folder, change the volume), each one confirmed before it runs when needed.
-Requirements: Windows 10/11 x64 and Claude Code installed and logged in; a microphone is optional. Download the installer
+**English summary.** Spark is an open-source, voice-controlled AI assistant for the Windows desktop. It uses one AI
+engine of your choice: an installed, logged-in CLI ([Claude Code](https://claude.com/claude-code) with Haiku by default,
+Codex, OpenCode, or Antigravity) or [OpenRouter](https://openrouter.ai/) with an API key stored in Windows Credential
+Manager. It adds a global hotkey (Ctrl+Space), a local wake word ("Spark"), fully offline speech recognition and
+text-to-speech, and a few safe system actions (open an app/site/folder, change the volume), each one confirmed before it
+runs when needed. Requirements: Windows 10/11 x64 and one of those engines; a microphone is optional. Download the installer
 from the [Releases](https://github.com/marcusgeraldino/sparkagent/releases) page. The installer is **not yet code-signed**
 (see [Code signing policy](#code-signing-policy)), so Windows SmartScreen will warn you: click *More info → Run anyway*.
 Spark collects no telemetry ([PRIVACY.md](PRIVACY.md)). License: GPL-3.0-or-later. The rest of this document is in
@@ -12,8 +13,8 @@ Brazilian Portuguese.
 
 ---
 
-Assistente de IA para o desktop, controlado por voz, que usa o **Claude Code** instalado na sua máquina como cérebro.
-Código aberto, sem telemetria.
+Assistente de IA para o desktop, controlado por voz. Usa o motor de IA que você escolher: **Claude Code** (padrão, com
+Haiku), **Codex**, **OpenCode**, **Antigravity** ou **OpenRouter** com chave de API. Código aberto, sem telemetria.
 
 ## Recursos
 
@@ -29,7 +30,9 @@ Código aberto, sem telemetria.
   você pede ("lembra que..."). Veja, apague ou desligue em Configurações → Memória.
 - **Histórico das conversas** (desligado por padrão; ligue em Configurações → Memória)**:** pergunte "o que falamos ontem?"
   ou "qual era aquele filme?". O texto fica no seu computador por 90 dias. A busca é por palavras.
-- **Confirmação de ações:** quando o Claude leu a web ou a tela na conversa (conteúdo que pode conter instruções maliciosas),
+- **Cinco motores de IA** em Configurações → Motor: um CLI instalado e logado (Claude Code com Haiku por padrão, Codex,
+  OpenCode ou Antigravity) ou uma chave de API do OpenRouter.
+- **Confirmação de ações:** quando o motor leu a web ou a tela na conversa (conteúdo que pode conter instruções maliciosas),
   qualquer ação passa por uma confirmação, por clique, teclado ou voz. Detalhes em
   [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 - **Três vozes** em português (Faber, Cadu e Jeff), em Configurações → Voz. Cada voz nova é um download de
@@ -39,11 +42,15 @@ Código aberto, sem telemetria.
 ## Requisitos
 
 - **Windows 10 ou 11 (x64).**
-- **Claude Code instalado e logado** com a sua conta (rode `claude` uma vez no terminal e faça o login). O Spark usa o
-  seu Claude Code, sujeito ao seu plano e aos termos da Anthropic; ele não embute nem pede credenciais. Funciona com a
-  instalação nativa (`claude.exe`) e com a instalação via npm (`npm i -g @anthropic-ai/claude-code`, que exige o Node.js).
+- **Um motor de IA** (o padrão é o Claude Code com Haiku; troque em **Configurações → Motor**):
+  - **Claude Code** instalado e logado (rode `claude` uma vez no terminal; aceita `claude.exe` nativo e `@anthropic-ai/claude-code` via npm, que exige o Node.js);
+  - **Codex** instalado e logado (`codex login`);
+  - **OpenCode** 1.x, ou 2.6.7 em diante, instalado e autenticado (`opencode auth login`);
+  - **Antigravity** instalado e logado (`agy login`); ou
+  - **OpenRouter**, com uma chave de API salva em **Configurações → Motor** (guardada no Gerenciador de Credenciais do Windows).
+  O Spark usa a sua conta ou chave, sujeita ao plano, aos custos e aos termos do provedor escolhido; ele não embute credenciais.
 - Microfone (opcional): sem ele, o Spark funciona só por texto.
-- Conexão com a internet (o Claude precisa dela; os modelos de voz são baixados uma vez).
+- Conexão com a internet (o motor precisa dela; os modelos de voz são baixados uma vez).
 
 ## Instalação
 
@@ -93,6 +100,7 @@ enquanto isso. Se o download falhar, ele tenta de novo na próxima abertura.
 | Cancelar a escuta/fala | Diga "Spark" de novo, ou **Esc** |
 | Confirmar uma ação | Botões do overlay / teclado, ou diga "sim", "pode", "confirma"… Qualquer outra resposta nega |
 | Lembrar ou esquecer algo | Diga "lembra que eu..." ou "esquece que eu..."; a lista fica em *Memória*, no menu do painel |
+| Trocar de motor ou modelo | *Motor*, no menu do painel (Configurações → Motor); começa uma conversa nova |
 | Trocar o atalho | *Atalhos*, no menu do painel: clique no atalho e aperte a nova combinação |
 | Encerrar a conversa | Diga "tchau" ou "pode parar" |
 
@@ -100,7 +108,7 @@ O ícone na bandeja do sistema mantém o Spark rodando em segundo plano.
 
 ### Confirmação de ações
 
-Abrir um app, site ou pasta e mudar o volume é seguro quando o pedido vem de você. Mas se o Claude leu uma página da web
+Abrir um app, site ou pasta e mudar o volume é seguro quando o pedido vem de você. Mas se o motor leu uma página da web
 na conversa, o texto dela poderia tentar induzir uma ação. Por isso, nessa situação **toda** ação pede confirmação
 (30 s sem resposta = negado). Em `config.json`, `"confirmar_acoes": "sempre"` pede confirmação sempre; não há como
 desligar a proteção.
@@ -109,13 +117,17 @@ desligar a proteção.
 
 Tudo em `%APPDATA%\com.spark.assistant` (normalmente `C:\Users\<você>\AppData\Roaming\com.spark.assistant`):
 
-- `config.json` (opcional): modelo (`"model": "haiku"`), caminho do Claude (`"claude_path"`), `confirmar_acoes`, etc.
-- `settings.json`: dispositivos de áudio, atalho e atualizações (`{ "output_device": null, "input_device": null, "voice": null, "hotkey": null, "wake_display": true, "screen_vision": false, "memory": true, "history": false, "auto_update_check": true, "auto_update_install": false }`;
+- `config.json` (opcional): modelo padrão do Claude (`"model": "haiku"`, usado quando não há modelo escolhido para ele em `settings.json`), caminho do Claude (`"claude_path"`), `confirmar_acoes`, etc.
+- `settings.json`: motor de IA, dispositivos de áudio, atalho e atualizações (`{ "engine": { "provider": "claude", "models": {} }, "output_device": null, "input_device": null, "voice": null, "hotkey": null, "wake_display": true, "screen_vision": false, "memory": true, "history": false, "auto_update_check": true, "auto_update_install": false }`;
+  em `engine`, `provider` é `"claude"`, `"codex"`, `"opencode"`, `"antigravity"` ou `"openrouter"`, e `models` guarda o modelo escolhido por motor, como `{ "claude": "sonnet" }`, ou `""`/ausente para o padrão do motor;
   `null` = o padrão (nos dispositivos, o do Windows; no atalho, Ctrl+Espaço); `wake_display` = acordar o monitor quando você chama o Spark, útil quando o som sai
   pelo monitor e ele desliga sozinho; `auto_update_check`/`auto_update_install` = as duas opções de *Atualizações*). Normalmente mudado pela interface; apague o arquivo para voltar ao padrão.
 - `memory.json`: os fatos que o Spark guardou sobre você. Mudado pela conversa e pela página *Memória*.
 - `history\`: o histórico das conversas, um arquivo por dia, só se você ligar.
 - `models\`: modelos de voz (~740 MB, mais ~80 MB por voz extra, em `tts-pt-*`). **Para liberar o espaço, apague essa pasta**; o Spark baixa de novo se precisar.
+
+**Chave do OpenRouter** (quando configurada em Configurações → Motor): fica no **Gerenciador de Credenciais do Windows**
+(credencial genérica `Spark/openrouter`), nunca em `settings.json`, `config.json` ou no log.
 
 **Log**: `%LOCALAPPDATA%\com.spark.assistant\logs\spark.log` (até ~1 MB, com rotação). Mostra os dispositivos de áudio abertos
 e trocados e os erros; não grava o conteúdo das conversas. Anexe-o ao relatar um problema de som.
