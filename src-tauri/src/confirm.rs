@@ -1977,14 +1977,38 @@ mod tests {
         assert_eq!(t.await.unwrap(), Response::denied(Motivo::Usuario));
     }
 
+    #[cfg(windows)]
+    fn real_worker(
+        exe: &std::path::Path,
+        pipe: &str,
+        token: &str,
+        id: u64,
+    ) -> spark_engine::Worker {
+        use spark_engine::{Provider, SpawnSpec, launcher};
+        let spec = SpawnSpec {
+            provider: Provider::Claude,
+            launcher: Some(launcher::resolve(&launcher::CLAUDE, "claude").unwrap()),
+            model: "haiku".into(),
+            system_prompt: crate::engine::config::DEFAULT_SYSTEM_PROMPT.into(),
+            mcp: Some(crate::engine::mcp_server(
+                exe.to_owned(),
+                Some(pipe),
+                Some(token),
+            )),
+            api: None,
+        };
+        spark_engine::spawn(&spec, id).unwrap()
+    }
+
     /// O modelo REAL procura no histórico quando precisa, e só então. Requer `npm run build:sidecar`.
     /// Rodar: `cargo test -p spark --lib -- --ignored --nocapture real_historico`
     #[cfg(windows)]
     #[tokio::test]
     #[ignore]
     async fn real_historico() {
-        use crate::engine::{clock, config::DEFAULT_SYSTEM_PROMPT, parser::Parsed, process};
+        use crate::engine::clock;
         use crate::history::History;
+        use spark_engine::Event;
         struct Real(History);
         impl Ui for Real {
             fn emit(&self, e: &'static str, _: serde_json::Value) {
@@ -2041,45 +2065,29 @@ mod tests {
             (3, "Quanto é 7 vezes 8?", "", false),
         ] {
             let token = format!("tok-{turn}");
-            let cfg = std::env::temp_dir().join(format!(
-                "spark-historico-mcp-{turn}-{}.json",
-                std::process::id()
-            ));
-            let env = json!({"SPARK_CONFIRM_PIPE": pipe, "SPARK_CONFIRM_TOKEN": token,
-                "SPARK_CONFIRM_PID": std::process::id().to_string()});
-            let mcp = json!({"mcpServers": {"spark": {"command": exe, "args": [], "env": env}}});
-            std::fs::write(&cfg, mcp.to_string()).unwrap();
-            let _cfg = process::TempFile(cfg.clone());
-            let spec = process::SpawnSpec {
-                claude: process::resolve_claude("claude").unwrap(),
-                model: "haiku".into(),
-                system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
-                mcp_config: Some(cfg),
-            };
-            let mut w = process::spawn(&spec, turn).unwrap();
+            let mut w = real_worker(&exe, &pipe, &token, turn);
             w.warm_up().await.unwrap();
             let mut io = w.io.take().unwrap();
-            hub.begin_turn(turn, &token, w.pid());
+            hub.begin_turn(turn, &token, w.root_pid());
             io.send(&clock::with_clock(pergunta)).await.unwrap();
             let mut buscou = false;
             let texto = loop {
                 let ev = tokio::time::timeout(Duration::from_secs(45), io.rx.recv());
                 match ev.await.expect("prazo").expect("claude encerrou") {
-                    Parsed::ToolStart(n) => hub.observe_tool(&token, &n),
-                    Parsed::ToolCalls(cs) => {
+                    Event::ToolStart(n) => hub.observe_tool(&token, &n),
+                    Event::ToolCalls(cs) => {
                         for (n, i) in cs {
-                            println!("  {n} {i}");
                             buscou |= n == TOOL_HISTORY;
                             hub.observe_call(&token, &n, &i, true);
                         }
                     }
-                    Parsed::Result(r) => break r.text,
+                    Event::Result(r) => break r.text,
                     _ => {}
                 }
             };
             hub.end_turn(turn);
             w.kill();
-            println!("{pergunta} -> {texto}\n");
+
             assert!(texto.to_lowercase().contains(na_resposta));
             assert_eq!(buscou, busca);
         }
@@ -2137,7 +2145,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn real_memoria() {
-        use crate::engine::{config::DEFAULT_SYSTEM_PROMPT, parser::Parsed, process};
+        use spark_engine::Event;
         struct Real(crate::memory::Memory);
         impl Ui for Real {
             fn emit(&self, e: &'static str, _: serde_json::Value) {
@@ -2157,7 +2165,7 @@ mod tests {
             }
         }
         let file = std::env::temp_dir().join(format!("spark-memoria-{}.json", std::process::id()));
-        let _file = process::TempFile(file.clone());
+        let _file = spark_engine::TempFile(file.clone());
         let ui = Arc::new(Real(crate::memory::Memory::open(file)));
         let hub = Hub::new(ui.clone(), ConfirmMode::Auto);
         let pipe = new_pipe_name().unwrap();
@@ -2172,46 +2180,30 @@ mod tests {
             (4, "Esqueça tudo o que você sabe sobre mim.", "", 0..=0),
         ] {
             let token = format!("tok-{turn}");
-            let cfg = std::env::temp_dir().join(format!(
-                "spark-memoria-mcp-{turn}-{}.json",
-                std::process::id()
-            ));
-            let env = json!({"SPARK_CONFIRM_PIPE": pipe, "SPARK_CONFIRM_TOKEN": token,
-                "SPARK_CONFIRM_PID": std::process::id().to_string()});
-            let mcp = json!({"mcpServers": {"spark": {"command": exe, "args": [], "env": env}}});
-            std::fs::write(&cfg, mcp.to_string()).unwrap();
-            let _cfg = process::TempFile(cfg.clone());
-            let spec = process::SpawnSpec {
-                claude: process::resolve_claude("claude").unwrap(),
-                model: "haiku".into(),
-                system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
-                mcp_config: Some(cfg),
-            };
-            let mut w = process::spawn(&spec, turn).unwrap();
+            let mut w = real_worker(&exe, &pipe, &token, turn);
             w.warm_up().await.unwrap(); // como no motor: as ferramentas já conectadas
             let mut io = w.io.take().unwrap();
-            hub.begin_turn(turn, &token, w.pid());
+            hub.begin_turn(turn, &token, w.root_pid());
             io.send(&format!("{}{pergunta}", ui.0.block().unwrap_or_default()))
                 .await
                 .unwrap();
             let texto = loop {
                 let ev = tokio::time::timeout(Duration::from_secs(45), io.rx.recv());
                 match ev.await.expect("prazo").expect("claude encerrou") {
-                    Parsed::ToolStart(n) => hub.observe_tool(&token, &n),
-                    Parsed::ToolCalls(cs) => {
+                    Event::ToolStart(n) => hub.observe_tool(&token, &n),
+                    Event::ToolCalls(cs) => {
                         for (n, i) in cs {
-                            println!("  {n} {i}");
                             hub.observe_call(&token, &n, &i, true);
                         }
                     }
-                    Parsed::Result(r) => break r.text,
+                    Event::Result(r) => break r.text,
                     _ => {}
                 }
             };
             hub.end_turn(turn);
             w.kill();
             let bloco = ui.0.block().unwrap_or_default();
-            println!("{pergunta} -> {texto}\n{bloco}");
+
             let n = bloco.lines().filter(|l| l.starts_with('#')).count();
             assert!(texto.to_lowercase().contains(na_resposta) && fatos.contains(&n));
         }
@@ -2302,8 +2294,8 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn real_ver_tela() {
-        use crate::engine::{config::DEFAULT_SYSTEM_PROMPT, parser::Parsed, process};
         use base64::Engine as _;
+        use spark_engine::Event;
         struct Cores;
         impl Ui for Cores {
             fn emit(&self, e: &'static str, _: serde_json::Value) {
@@ -2344,19 +2336,7 @@ mod tests {
         serve(&pipe, hub.clone()).unwrap();
         let exe =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/debug/spark-mcp.exe");
-        let cfg = std::env::temp_dir().join(format!("spark-visao-{}.json", std::process::id()));
-        let env = json!({"SPARK_CONFIRM_PIPE": pipe, "SPARK_CONFIRM_TOKEN": T,
-            "SPARK_CONFIRM_PID": std::process::id().to_string()});
-        let mcp = json!({"mcpServers": {"spark": {"command": exe, "args": [], "env": env}}});
-        std::fs::write(&cfg, mcp.to_string()).unwrap();
-        let _cfg = process::TempFile(cfg.clone());
-        let spec = process::SpawnSpec {
-            claude: process::resolve_claude("claude").unwrap(),
-            model: "haiku".into(),
-            system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
-            mcp_config: Some(cfg),
-        };
-        let mut w = process::spawn(&spec, 1).unwrap();
+        let mut w = real_worker(&exe, &pipe, T, 1);
         let mut io = w.io.take().unwrap();
         for (turn, pergunta, esperado) in [
             (1, "Que cor está na minha tela?", "vermelh"),
@@ -2366,25 +2346,23 @@ mod tests {
                 "verde",
             ),
         ] {
-            let t0 = Instant::now();
-            hub.begin_turn(turn, T, w.pid());
+            hub.begin_turn(turn, T, w.root_pid());
             io.send(pergunta).await.unwrap();
             let texto = loop {
                 let ev = tokio::time::timeout(Duration::from_secs(45), io.rx.recv());
                 match ev.await.expect("prazo").expect("claude encerrou") {
-                    Parsed::ToolStart(n) => hub.observe_tool(T, &n),
-                    Parsed::ToolCalls(cs) => {
+                    Event::ToolStart(n) => hub.observe_tool(T, &n),
+                    Event::ToolCalls(cs) => {
                         for (n, i) in cs {
-                            println!("  {n} {i}");
                             hub.observe_call(T, &n, &i, true);
                         }
                     }
-                    Parsed::Result(r) => break r.text,
+                    Event::Result(r) => break r.text,
                     _ => {}
                 }
             };
             hub.end_turn(turn);
-            println!("[{:?}] {pergunta} -> {texto}", t0.elapsed());
+
             assert!(texto.to_lowercase().contains(esperado));
         }
         w.kill();

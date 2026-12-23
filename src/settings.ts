@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { hideFeedback, saveFinished, saveStarted, showFeedback } from "./feedback.js";
 import { isFreshRead, queueWrite, withPending, type Write } from "./state.js";
 import { cancelCapture, initHotkey, loadHotkey } from "./hotkey.js";
+import { clearUnsavedKey, initEngines, loadEngines, onEnginePageVisible } from "./engines.js";
 import { initMemory, loadHistory, loadMemory } from "./memory.js";
 import { initVoices, loadVoices } from "./voices.js";
 import { checkNow, describe, onUpdate, type UpdateStatus } from "./updates.js";
@@ -88,7 +89,7 @@ let idleWaiters: (() => void)[] = [];
 let visionError = "";
 let testing = false;
 let checking = false;
-let page: PageId = "appearance";
+let page: PageId = "engine";
 
 export function isSettingsOpen(): boolean {
   return isOpen;
@@ -327,9 +328,9 @@ async function playTest(): Promise<void> {
   }
 }
 
-export type PageId = "appearance" | "audio" | "voice" | "vision" | "memory" | "shortcuts" | "updates";
+export type PageId = "engine" | "appearance" | "audio" | "voice" | "vision" | "memory" | "shortcuts" | "updates";
 type NavId = "chat" | PageId;
-const PAGES: PageId[] = ["appearance", "audio", "voice", "vision", "memory", "shortcuts", "updates"];
+const PAGES: PageId[] = ["engine", "appearance", "audio", "voice", "vision", "memory", "shortcuts", "updates"];
 const NAV: NavId[] = ["chat", ...PAGES];
 
 // Marca o item do menu e o título da página.
@@ -357,6 +358,7 @@ export function selectPage(id: PageId, focusTab = false): void {
   cancelCapture();
   showNav(id, focusTab);
   for (const p of PAGES) byId<HTMLElement>(`page-${p}`).hidden = p !== id;
+  onEnginePageVisible(id === "engine");
   hideFeedback();
   deps?.onToggle();
 }
@@ -370,6 +372,7 @@ export function openSettings(id: PageId = page): void {
   chatView.hidden = true;
   panelEl.hidden = false;
   selectPage(id, true);
+  void loadEngines();
   void loadSettings();
   void loadDevices(false);
   void loadInUse();
@@ -383,6 +386,8 @@ export function closeSettings(): void {
   if (!isOpen) return;
   isOpen = false;
   cancelCapture();
+  onEnginePageVisible(false);
+  clearUnsavedKey();
   const active = document.activeElement;
   const hadFocus = panelEl.contains(active) || tabs.some((tab) => tab === active);
   panelEl.hidden = true;
@@ -442,6 +447,7 @@ export function initSettings(options: SettingsDeps): void {
   updateCheckBtn.addEventListener("click", () => void checkForUpdates());
   onUpdate(renderUpdateInfo);
   testBtn.addEventListener("click", () => void playTest());
+  initEngines();
   initVoices();
   initHotkey();
   initMemory();

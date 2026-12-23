@@ -3432,9 +3432,11 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "tracing",
  "unicode-general-category",
@@ -3772,6 +3774,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_path_to_error"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_repr"
 version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4005,7 +4018,7 @@ dependencies = [
 
 [[package]]
 name = "spark"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4013,6 +4026,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "spark-engine",
  "spark-models",
  "spark-voice",
  "tauri",
@@ -4027,8 +4041,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "spark-engine"
+version = "0.3.0"
+dependencies = [
+ "futures-util",
+ "log",
+ "reqwest 0.13.5",
+ "rmcp",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "spark-mcp"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "rmcp",
  "schemars 1.2.3",
@@ -4041,7 +4070,7 @@ dependencies = [
 
 [[package]]
 name = "spark-models"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "bzip2 0.5.2",
  "reqwest 0.12.28",
@@ -4054,7 +4083,7 @@ dependencies = [
 
 [[package]]
 name = "spark-voice"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "log",
@@ -4735,6 +4764,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
  "rustls",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-stream"
+version = "0.1.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
+dependencies = [
+ "futures-core",
+ "pin-project-lite",
  "tokio",
 ]
 

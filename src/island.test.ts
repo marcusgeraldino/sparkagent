@@ -16,6 +16,9 @@ import {
 } from "./island.ts";
 import {
   applyModelEvent,
+  buildModelChoices,
+  engineDestination,
+  engineLabel,
   errorKey,
   hotkeyFromEvent,
   indicator,
@@ -30,6 +33,7 @@ import {
   withPending,
   type IndicatorInput,
   type ModelEvent,
+  type ModelInfo,
 } from "./state.ts";
 
 let failures = 0;
@@ -223,6 +227,50 @@ eq("F9 sozinha", hotkeyFromEvent(keyInput("F9", "F9", 120)), "F9");
 eq("número com Shift", hotkeyFromEvent(keyInput("!", "Digit1", 49, { ctrlKey: true, shiftKey: true })), "control+shift+Digit1");
 eq("AZERTY: vale a letra, não a posição", hotkeyFromEvent(keyInput("a", "KeyQ", 65, { ctrlKey: true })), "control+KeyA");
 eq("teclado numérico não vira número", hotkeyFromEvent(keyInput("1", "Numpad1", 97, { ctrlKey: true })), "control+Numpad1");
+
+// ---- motor de IA ----
+eq("rótulo: motor e modelo", engineLabel({ provider: "claude", provider_name: "Claude Code", state: "ready", model: "haiku", detail: null }), "Claude Code · haiku");
+eq("rótulo: só motor quando modelo vazio", engineLabel({ provider: "codex", provider_name: "Codex", state: "ready", model: "", detail: null }), "Codex");
+eq("rótulo: só modelo sem provider_name", engineLabel({ state: "ready", model: "claude-sonnet", detail: null }), "claude-sonnet");
+eq("rótulo: sem estado", engineLabel(null), "");
+eq("destino CLI", engineDestination("codex", "Codex"), "o serviço de IA do Codex");
+eq("destino Claude padrão", engineDestination("claude", "Claude Code"), "o serviço de IA do Claude Code");
+eq("destino OpenRouter", engineDestination("openrouter", "OpenRouter"), "o OpenRouter");
+
+const sampleModels: ModelInfo[] = [
+  { id: "haiku", name: "Claude Haiku", detail: "Rápido" },
+  { id: "sonnet", name: "Claude Sonnet", detail: "Equilibrado" },
+];
+eq(
+  "modelos: padrão primeiro e lista em seguida",
+  buildModelChoices(sampleModels, "haiku", "").map((c) => c.id),
+  ["", "haiku", "sonnet"],
+);
+eq(
+  "modelos: salvo fora da lista continua aparecendo",
+  buildModelChoices(sampleModels, "custom/meu-modelo", "").map((c) => c.id),
+  ["", "custom/meu-modelo", "haiku", "sonnet"],
+);
+eq(
+  "modelos: filtro sem acento encontra Padrão",
+  buildModelChoices(sampleModels, "", "padrao").map((c) => c.id),
+  [""],
+);
+eq(
+  "modelos: filtro por id e detalhe",
+  buildModelChoices(sampleModels, "", "equilibrado").map((c) => c.id),
+  ["sonnet"],
+);
+const bigList: ModelInfo[] = Array.from({ length: 300 }, (_, i) => ({
+  id: `org/model-${i}`,
+  name: `Model ${i}`,
+  detail: null,
+}));
+eq(
+  "modelos: filtro em lista longa",
+  buildModelChoices(bigList, "", "model-299").map((c) => c.id),
+  ["org/model-299"],
+);
 
 if (failures > 0) {
   console.error(`${failures} falha(s)`);
